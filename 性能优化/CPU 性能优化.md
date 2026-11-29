@@ -54,7 +54,7 @@ $$
 
 ## **2. UE 中的主要线程**
 
-![[局部截取_20261129_014702.png]]
+<img width="740" height="752" alt="image" src="https://github.com/user-attachments/assets/8cffe7a4-a1c2-40ec-9cf6-e9367e0d0342" />
 
 |线程|主要职责|
 |---|---|
@@ -75,7 +75,7 @@ stat unit
 
 假设得到以下数据：
 
-![[局部截取_20261129_014720.png]]
+<img width="744" height="457" alt="image" src="https://github.com/user-attachments/assets/ae103523-4075-42db-999d-23c9d0b9f314" />
 
 此时应该优先排查 Game Thread，而不是降低阴影质量、纹理分辨率等主要影响 GPU 的设置。
 
@@ -141,7 +141,7 @@ SetActorTickEnabled(false);
 
 事件驱动指的是数据或者状态发生变化时，才通知相关模块进行处理。
 
-![[局部截取_20261129_014808.png]]
+<img width="744" height="457" alt="image" src="https://github.com/user-attachments/assets/54816afe-da31-417e-9459-270dab57b262" />
 
 UE 中常用 Delegate（委托）实现事件驱动：
 
@@ -221,7 +221,7 @@ Timer 也有管理和回调开销，并且通常由游戏线程处理，并不�
 
 如果同时执行检测，一帧就需要 10 ms。可以将这些 NPC 分组，在不同帧执行。
 
-![[局部截取_20261129_014837.png]]
+<img width="738" height="598" alt="image" src="https://github.com/user-attachments/assets/f4dfb0de-2765-4a17-a120-f151d0d8a827" />
 
 示例代码：
 
@@ -263,7 +263,7 @@ void UEnemyManager::TickEnemies()
 
 ## **1. 降低时间复杂度**
 
-![[局部截取_20261129_014919.png]]
+<img width="737" height="453" alt="image" src="https://github.com/user-attachments/assets/9f35ffbe-6f89-41a6-8a47-c2dbc8659073" />
 
 例如碰撞检测、AOE 范围检测、敌人索敌等功能，如果采用暴力遍历，在对象数量增加后，CPU 开销可能迅速增长。
 
@@ -277,7 +277,7 @@ $$
 
 ## **2. 空间划分（Spatial Partitioning）**
 
-![[局部截取_20261129_014940.png]]
+<img width="760" height="421" alt="image" src="https://github.com/user-attachments/assets/adaf7c9f-c933-4dfc-b984-951983f2d656" />
 
 常用空间划分算法：
 
@@ -353,7 +353,7 @@ CPU 优化中非常重要的一点是：**CPU 不一定慢在计算，而可能�
 
 ## **1. CPU 的多级缓存**
 
-![[局部截取_20261129_015009.png]]
+<img width="740" height="585" alt="image" src="https://github.com/user-attachments/assets/55256f2a-4618-4bee-994f-4ab652d33db4" />
 
 CPU 通常不会每次都直接从主内存读取数据，而是先检查缓存。
 
@@ -372,7 +372,7 @@ CPU 通常以 Cache Line 为单位加载缓存数据，而不是只加载单个�
 
 现代桌面 CPU 常见的 Cache Line 大小为 64 字节。
 
-![[局部截取_20261129_015034.png]]
+<img width="737" height="308" alt="image" src="https://github.com/user-attachments/assets/1256d9e0-41af-4a8c-93b9-6b354138d3b4" />
 
 假设数组起始地址与缓存行对齐，读取 `Array[0]` 时，相邻的 15 个 int 也可以随缓存行一起加载。
 
@@ -441,7 +441,7 @@ struct FEnemyData
 
 内存按照属性为单位组织。
 
-![[局部截取_20261129_015106.png]]
+<img width="742" height="586" alt="image" src="https://github.com/user-attachments/assets/05dbfe3a-c5c1-49c2-8963-cc2925ac4a97" />
 
 假设现在要更新 10000 个敌人的位置，但是完全不需要血量、攻击力等信息。
 
@@ -491,7 +491,7 @@ OOP（面向对象编程）关注对象如何组织，DOD 则更加关注 CPU �
 
 ## **1. 串行执行与并行执行**
 
-![[局部截取_20261129_015141.png]]
+<img width="739" height="626" alt="image" src="https://github.com/user-attachments/assets/2a1d53e2-06b2-4560-bb5e-31687f055050" />
 
 ## **2. UE 常见的多线程方案**
 
@@ -556,7 +556,7 @@ ParallelFor(Enemies.Num(), [&](int32 Index)
 
 正确的常用设计是：
 
-![[局部截取_20261129_015200.png]]
+<img width="743" height="519" alt="image" src="https://github.com/user-attachments/assets/f7516373-3c26-43b3-b94c-bc6869784c5e" />
 
 这种模式可以用于索敌评分、效用 AI、批量数学计算、部分寻路数据处理等场景。
 
@@ -595,7 +595,7 @@ void UpdateData()
 
 即使两个线程修改的是不同变量，也可能产生性能问题。
 
-![[局部截取_20261129_015224.png]]
+<img width="738" height="360" alt="image" src="https://github.com/user-attachments/assets/e6472057-9b39-4a42-8407-e0adf34ed23b" />
 
 CPU 缓存一致性协议通常以缓存行为粒度维护多核之间的数据一致性。
 
@@ -625,7 +625,7 @@ $$
 
 其中 P 为可以并行的比例，N 为处理器数量。
 
-![[局部截取_20261129_015303.png]]
+<img width="743" height="425" alt="image" src="https://github.com/user-attachments/assets/86361452-0e25-40e4-84e9-b0d0f92a626a" />
 
 这也是为什么 CPU 核心数量增加一倍，游戏帧率不一定增加一倍。
 
@@ -680,7 +680,7 @@ void Update()
 
 适用于子弹、飞行道具、伤害数字、特效、临时战斗对象等频繁创建销毁的对象。
 
-![[局部截取_20261129_015337.png]]
+<img width="744" height="417" alt="image" src="https://github.com/user-attachments/assets/b9ab6bf0-9ab6-4208-ad91-03e45dca575b" />
 
 UE 中 `SpawnActor` 的开销不仅是分配内存，还可能涉及对象构造、组件初始化、组件注册、物理对象创建、渲染状态创建等操作。
 
@@ -722,7 +722,7 @@ UE 的 UObject 使用垃圾回收机制进行生命周期管理。
 
 Draw Call 对 CPU 的开销主要来自渲染命令组织、资源绑定、渲染状态设置、底层 API 提交等过程。
 
-![[局部截取_20261129_015359.png]]
+<img width="741" height="383" alt="image" src="https://github.com/user-attachments/assets/c9a52a9b-42f4-406a-aeb9-7f25a51bc87a" />
 
 实际 Draw Call 数量还会受到材质 Section、LOD、渲染 Pass、阴影等因素影响。
 
@@ -765,7 +765,7 @@ UE 常用优化：
 
 一个角色的动画开销可能包括：
 
-![[局部截取_20261129_015418.png]]
+<img width="747" height="706" alt="image" src="https://github.com/user-attachments/assets/1bf0cbfc-3722-441e-9e93-6ba1ea2ea7e7" />
 
 ## **1. Animation LOD（动画细节层次）**
 
@@ -785,7 +785,7 @@ UE 常用优化：
 
 不需要所有角色每帧都重新计算动画。
 
-![[局部截取_20261129_015450.png]]
+<img width="742" height="341" alt="image" src="https://github.com/user-attachments/assets/6369fe2b-954c-433f-b93d-16f548582d14" />
 
 UE 中可以通过 URO 控制动画更新频率，也可以使用 Animation Budget Allocator（动画预算分配器），根据角色重要性和分配的时间预算动态调整更新质量。
 
@@ -812,13 +812,13 @@ UE 中可以通过 URO 控制动画更新频率，也可以使用 Animation Budg
 
 ## **1. 碰撞检测的基本流程**
 
-![[局部截取_20261129_015515.png]]
+<img width="743" height="554" alt="image" src="https://github.com/user-attachments/assets/7051e844-8fe4-4e6f-9aa1-a78ec9006295" />
 
 优化的重点是减少进入后续阶段的物体数量，以及降低精检测、物理解算的复杂度。
 
 ## **2. 使用简单碰撞体**
 
-![[局部截取_20261129_015533.png]]
+<img width="736" height="261" alt="image" src="https://github.com/user-attachments/assets/a87d25e9-dd34-4063-aa42-80bc5c8e2745" />
 
 通常简单几何碰撞体的检测成本低于复杂三角网格碰撞。
 
@@ -857,7 +857,7 @@ CollisionComponent->SetCollisionEnabled(
 
 可以利用 AnimNotifyState（动画通知状态）或者独立的战斗时间轴管理攻击有效窗口。
 
-![[局部截取_20261129_015545.png]]
+<img width="740" height="256" alt="image" src="https://github.com/user-attachments/assets/b12cf60a-2d7c-4b05-8c2a-8d0c46dce536" />
 
 另外还可以进行命中去重，避免同一次攻击反复对同一敌人执行伤害计算。
 
@@ -878,7 +878,7 @@ CollisionComponent->SetCollisionEnabled(
 
 ## **1. AI LOD（AI 细节层次）**
 
-![[局部截取_20261129_015607.png]]
+<img width="738" height="592" alt="image" src="https://github.com/user-attachments/assets/48ee683c-e1c1-4c3c-ab6f-32266801061a" />
 
 AI LOD 可以控制行为树更新频率、感知频率、寻路频率、动画复杂度和物理模拟等级。
 
@@ -947,7 +947,7 @@ HealthBar->SetPercent(Health / MaxHealth);
 
 将不经常变化的 UI 内容进行缓存，避免反复执行相关布局和绘制元素生成工作。
 
-![[局部截取_20261129_015643.png]]
+<img width="740" height="380" alt="image" src="https://github.com/user-attachments/assets/ee0a6557-8caf-46bb-b960-14ea616b1cf5" />
 
 UE 的 Invalidation 可以降低不经常变化的 Widget 的 CPU 开销，而 Retainer Box（保留框）可以通过渲染目标缓存 UI 输出、控制重绘频率，但会增加额外显存和渲染目标相关成本。
 
@@ -969,7 +969,7 @@ UE 的 Invalidation 可以降低不经常变化的 Widget 的 CPU 开销，而 R
 
 ## **1. 同步加载与异步加载**
 
-![[局部截取_20261129_015704.png]]
+<img width="739" height="404" alt="image" src="https://github.com/user-attachments/assets/005bb16a-ff09-4d3b-8d7c-d9415c083f64" />
 
 UE 常见方案是通过软引用配合 Asset Manager 和 Streamable Manager 进行按需加载。
 
@@ -1017,7 +1017,7 @@ World Partition（世界分区）、Level Streaming（关卡流送）、资源�
 
 传统标量计算每条相关计算指令处理一个数据元素，而 SIMD 可以使用一条向量指令同时处理多个元素。
 
-![[局部截取_20261129_015726.png]]
+<img width="742" height="426" alt="image" src="https://github.com/user-attachments/assets/697301a7-687a-472a-b34f-c47046713f9b" />
 
 常见指令集：
 
@@ -1095,7 +1095,7 @@ Unreal Insights 是 UE 中非常重要的性能分析工具，可以查看 CPU �
 
 #### **Unreal Insights CPU 时间线原理示意**
 
-![[局部截取_20261129_015818.png]]
+<img width="741" height="581" alt="image" src="https://github.com/user-attachments/assets/30f8b053-fbb8-424c-938c-35488adce67d" />
 
 重点关注以下指标：
 
@@ -1127,7 +1127,7 @@ void UCombatSystem::UpdateCombat()
 
 ## **3. 标准性能优化流程**
 
-![[局部截取_20261129_015835.png]]
+<img width="713" height="683" alt="image" src="https://github.com/user-attachments/assets/8164f2eb-831d-451c-a9ec-a36e6e50e395" />
 
 应该尽量在目标设备的打包版本中测试，而不是只看 PIE（编辑器内运行）性能。移动端还需要关注长时间运行后的温度、功耗和 CPU 降频。
 
@@ -1150,7 +1150,7 @@ void UCombatSystem::UpdateCombat()
 |其他|4.0 ms|4.0 ms|暂未优化|
 |**合计**|**26.0 ms**|**12.0 ms**||
 
-![[局部截取_20261129_015856.png]]
+<img width="743" height="587" alt="image" src="https://github.com/user-attachments/assets/6f73a6d2-5575-40a2-9587-61b4f936d01d" />
 
 在这个示例中，Game Thread 已经低于 60 FPS 的时间预算。但是如果 Render Thread 或 GPU 仍然超过 16.67 ms，游戏依然无法稳定达到 60 FPS。
 
@@ -1248,7 +1248,7 @@ SoA 按属性存储数据，适合大量对象的相同属性进行批量计算�
 
 因为平均 FPS 无法充分反映帧时间波动。
 
-![[局部截取_20261129_015925.png]]
+<img width="734" height="559" alt="image" src="https://github.com/user-attachments/assets/d254de42-948a-4e3c-941c-69974c229301" />
 
 即使平均帧率达到 60 FPS，只要部分帧出现 50 ms、100 ms 的耗时，玩家就会明显感受到卡顿。
 
