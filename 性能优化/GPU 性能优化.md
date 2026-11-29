@@ -29,7 +29,7 @@ GPU 优化并不只是减少 Draw Call（绘制调用）和模型面数，更重
 
 ## **2.1 GPU 渲染管线**
 
-![[局部截取_20261129_174751.png]]
+<img width="739" height="1138" alt="image" src="https://github.com/user-attachments/assets/59ff12c0-de01-424a-abd9-e6f2b0845374" />
 
 GPU 中不同阶段产生的瓶颈，对应不同的优化方案。
 
@@ -65,7 +65,7 @@ stat RHI        // 查看绘制调用、三角形等渲染统计
 
 ## **3.1 CPU 与 GPU 帧耗时**
 
-![[局部截取_20261129_174814.png]]
+<img width="741" height="412" alt="image" src="https://github.com/user-attachments/assets/eae47fd3-ce90-441a-9254-462d1b1b8c49" />
 
 由于 CPU 和 GPU 通常是流水线并行工作的，因此稳态帧时间可以粗略估算为：
 
@@ -135,7 +135,7 @@ UE 编辑器中还提供了多种可视化调试模式：
 
 根据物体在屏幕上的大小，选择不同精细程度的模型。
 
-![[局部截取_20261129_174856.png]]
+<img width="717" height="362" alt="image" src="https://github.com/user-attachments/assets/f8f2d08e-ea16-4c64-a86f-00ee5b0bfccf" />
 
 例如一个角色可以使用以下 LOD 配置（示例数值）：
 
@@ -163,7 +163,7 @@ LOD 可以减少：
 
 普通 LOD 是针对单个模型进行简化，而 HLOD 是针对一组物体进行合并、简化或者代理表示。
 
-![[局部截取_20261129_174935.png]]
+<img width="740" height="356" alt="image" src="https://github.com/user-attachments/assets/9b9e83cb-4062-49f9-bd01-68cb7e813749" />
 
 例如开放世界中有 100 栋建筑，每栋建筑有独立模型和材质。
 
@@ -187,7 +187,7 @@ Nanite 是 UE5 的虚拟化几何渲染技术。
 
 传统 LOD 一般需要提前生成若干完整模型。Nanite 则将模型划分为大量 Cluster（几何簇），构建层级结构，在运行时根据屏幕空间误差、可见性等条件选择合适的几何簇进行渲染。
 
-![[局部截取_20261129_174946.png]]
+<img width="739" height="544" alt="image" src="https://github.com/user-attachments/assets/4e39620d-5cb2-4d50-906d-c78e9215eb26" />
 
 Nanite 的核心优化机制包括：
 
@@ -216,13 +216,13 @@ Epic Developer Community+1
 
 ## **5.1 常用剔除方式**
 
-![[局部截取_20261129_175011.png]]
+<img width="749" height="547" alt="image" src="https://github.com/user-attachments/assets/aea89755-52ec-4b2f-ac7c-cb3688237e56" />
 
 ## **5.2 Hi-Z（Hierarchical Z，层级深度缓冲）**
 
 Hi-Z 将原始深度缓冲构建成多层低分辨率深度数据，用于快速判断一个区域内的物体是否被遮挡。
 
-![[局部截取_20261129_175022.png]]
+<img width="737" height="302" alt="image" src="https://github.com/user-attachments/assets/d9a714ea-7e72-4e66-90c4-17d83c4169ea" />
 
 例如：
 
@@ -267,7 +267,7 @@ Overdraw 是游戏 GPU 优化中非常重要的内容，特别是在移动端和
 
 一个屏幕像素位置在同一个渲染阶段可能被多个物体或多个三角形反复覆盖，这就是 Overdraw。
 
-![[局部截取_20261129_175044.png]]
+<img width="737" height="414" alt="image" src="https://github.com/user-attachments/assets/c89c54c6-0156-4655-a999-c1e7011d59ff" />
 
 假设一个像素位置依次被背景、角色、烟雾、火焰、技能光效覆盖。
 
@@ -279,7 +279,7 @@ $$
 像素着色开销\propto 渲染像素数量\times Overdraw\times 单次着色成本
 $$
 
-![[局部截取_20261129_175117.png]]
+<img width="738" height="443" alt="image" src="https://github.com/user-attachments/assets/76db85f4-262c-4733-9d2f-22665e056828" />
 
 ## **6.2 Early-Z（提前深度测试）**
 
@@ -287,7 +287,7 @@ $$
 
 Early-Z 尝试在执行 Pixel Shader 之前进行深度测试。
 
-![[局部截取_20261129_175204.png]]
+<img width="740" height="282" alt="image" src="https://github.com/user-attachments/assets/53218d36-6e16-48e8-88e7-edb2a7206c72" />
 
 假设场景中有 100 万个片元，其中 80 万个片元被其他物体遮挡。
 
@@ -472,7 +472,7 @@ else
 }
 ```
 
-![[局部截取_20261129_175306.png]]
+<img width="739" height="450" alt="image" src="https://github.com/user-attachments/assets/3db98bae-4a14-4899-bbb6-306b7d185ad3" />
 
 这会降低 GPU 的有效并行利用率。
 
@@ -497,7 +497,7 @@ UE 材质中的 Static Switch（静态开关）可以在编译阶段生成不同
 
 例如 PBR 材质中：
 
-![[局部截取_20261129_175324.png]]
+<img width="740" height="455" alt="image" src="https://github.com/user-attachments/assets/47649609-0644-4c92-b557-bf98daa82a99" />
 
 ```
 // 优化前：三次纹理采样
@@ -588,7 +588,7 @@ DrawIndexed(MeshC);
 
 ## **8.3 GPU Instancing（GPU 实例化）**
 
-![[局部截取_20261129_175347.png]]
+<img width="738" height="643" alt="image" src="https://github.com/user-attachments/assets/ba93867a-0258-4f1f-91b2-36a8d44be433" />
 
 例如场景中有 1,000 棵相同的树。
 
@@ -697,7 +697,7 @@ r.Streaming.MipBias     // 调整纹理 Mip 偏移
 
 以 2048×2048 的纹理为例，不包含 Mipmap：
 
-![[局部截取_20261129_175418.png]]
+<img width="737" height="339" alt="image" src="https://github.com/user-attachments/assets/42ef8715-d3a8-482a-baaa-9fcbd7c103cf" />
 
 GPU 纹理压缩能够减少显存占用、纹理读取带宽，并提高缓存利用率。
 
@@ -771,7 +771,7 @@ $$
 
 ## **11.1 Forward Rendering（前向渲染）**
 
-![[局部截取_20261129_175443.png]]
+<img width="741" height="246" alt="image" src="https://github.com/user-attachments/assets/10dba807-79e1-4119-be24-62d8f5264ffe" />
 
 前向渲染在绘制物体时直接计算材质和光照。
 
@@ -781,7 +781,7 @@ $$
 
 ## **11.2 Deferred Rendering（延迟渲染）**
 
-![[局部截取_20261129_175457.png]]
+<img width="744" height="338" alt="image" src="https://github.com/user-attachments/assets/dab7f50b-46cd-473e-9938-20e721addd52" />
 
 延迟渲染将材质计算与光照计算分离。
 
@@ -843,7 +843,7 @@ Max Draw Distance   // 最大绘制距离
 
 Tiled Lighting 将屏幕划分为若干 Tile（屏幕块），提前计算每个 Tile 可能受到哪些光源影响。
 
-![[局部截取_20261129_175521.png]]
+<img width="738" height="500" alt="image" src="https://github.com/user-attachments/assets/cb976bc6-9070-4dbc-9ac4-c71329ddc993" />
 
 例如屏幕中有 100 个光源，而一个 Tile 只受到其中 3 个光源影响，就没有必要让该 Tile 中的每个像素都遍历全部 100 个光源。
 
@@ -851,7 +851,7 @@ Tiled Lighting 将屏幕划分为若干 Tile（屏幕块），提前计算每个
 
 Clustered Lighting 在屏幕 XY 分块的基础上，进一步沿深度 Z 方向划分空间。
 
-![[局部截取_20261129_175536.png]]
+<img width="668" height="443" alt="image" src="https://github.com/user-attachments/assets/8eb5405a-7864-44a1-b8ad-0064e652cd12" />
 
 相比二维 Tiled Lighting，Clustered Lighting 可以更准确地排除虽然投影在同一区域、但深度相距很远的光源。
 
@@ -903,7 +903,7 @@ Lighting Pass / Shadow Projection
 
 CSM 将摄像机视锥划分成多个距离区间，近距离使用高精度阴影，远距离使用相对低精度阴影。
 
-![[局部截取_20261129_175605.png]]
+<img width="732" height="414" alt="image" src="https://github.com/user-attachments/assets/f34501d4-a76a-422d-84b4-6e4bf1dd144d" />
 
 主要优化手段：
 
@@ -922,7 +922,7 @@ CSM 将摄像机视锥划分成多个距离区间，近距离使用高精度阴�
 
 VSM 将大规模虚拟阴影贴图划分成大量 Page（页面），根据可见区域按需分配实际物理页面，并尝试复用之前帧中仍然有效的页面。
 
-![[局部截取_20261129_175621.png]]
+<img width="739" height="365" alt="image" src="https://github.com/user-attachments/assets/faa0a586-0d1a-4be8-9267-ccb0d04653ab" />
 
 VSM 优化的关键之一是 Cache（缓存）。
 
@@ -1043,7 +1043,7 @@ $$
 70\%\times70\%=49\%
 $$
 
-![[局部截取_20261129_175718.png]]
+<img width="739" height="733" alt="image" src="https://github.com/user-attachments/assets/d380da82-4a71-406c-89f1-ca7377325e6b" />
 
 ## **15.2 Dynamic Resolution（动态分辨率）**
 
@@ -1111,7 +1111,8 @@ Epic Developer Community
 
 例如 Bloom 不需要保留与原图一样精细的像素细节，可以先降低分辨率，再执行模糊计算。
 
-![[局部截取_20261129_175740.png]]
+<img width="742" height="334" alt="image" src="https://github.com/user-attachments/assets/b0c80f10-87d2-4c26-a2f6-a74e0737dfc8" />
+
 ## **16.2 Separable Filter（可分离滤波）**
 
 例如高斯模糊使用 9×9 的采样核。
@@ -1128,7 +1129,7 @@ $$
 9+9=18次采样
 $$
 
-![[局部截取_20261129_175812.png]]
+<img width="744" height="452" alt="image" src="https://github.com/user-attachments/assets/de0d4478-285a-4082-b012-bd4951359730" />
 
 虽然采样次数大幅下降，但可分离滤波还需要中间缓冲以及额外 Pass，应综合考虑带宽与计算开销。
 
@@ -1176,7 +1177,7 @@ GPU Graphics
 
 普通情况下，某些 Graphics Pass 和 Compute Pass 可能串行执行。
 
-![[局部截取_20261129_175834.png]]
+<img width="740" height="584" alt="image" src="https://github.com/user-attachments/assets/701e9f5d-33cd-4fca-abe5-d240e5992714" />
 
 适合异步计算的任务可能包括：
 
@@ -1221,7 +1222,7 @@ Pass B
 
 UE5 使用 RDG 管理渲染 Pass 和资源之间的依赖关系。
 
-![[局部截取_20261129_175901.png]]
+<img width="733" height="445" alt="image" src="https://github.com/user-attachments/assets/ae3c53c8-298f-44c7-8275-46ff66eb0b3b" />
 
 RDG 的主要作用：
 
@@ -1242,7 +1243,7 @@ RDG 是 UE 渲染开发和引擎源码优化中比较重要的知识点。
 
 ## **18.1 Immediate Mode 与 Tile-Based Rendering**
 
-**I![[局部截取_20261129_175914.png]]
+<img width="738" height="391" alt="image" src="https://github.com/user-attachments/assets/1ec20751-0b7d-4cf1-81a2-feece6bf9d49" />
 
 很多移动 GPU 使用 Tile-Based Rendering 或其变体。
 
@@ -1283,7 +1284,7 @@ UE 为移动设备提供了专门的渲染路径以及 Device Profile（设备�
 
 以下为假设的优化案例，并非《鸣潮》的真实项目数据。
 
-![[局部截取_20261129_175936.png]]
+<img width="740" height="727" alt="image" src="https://github.com/user-attachments/assets/fba87596-3331-4c6e-8d11-a573f15933d7" />
 
 ## **19.2 针对各模块进行优化**
 
@@ -1300,7 +1301,7 @@ UE 为移动设备提供了专门的渲染路径以及 Device Profile（设备�
 
 以 60 FPS 为目标，可以制定如下示例预算：
 
-![[局部截取_20261129_175950.png]]
+<img width="739" height="354" alt="image" src="https://github.com/user-attachments/assets/0fce765c-2824-400f-bfd9-8711b6c10b75" />
 
 性能预算需要根据目标设备、画面风格、游戏玩法和实际瓶颈进行调整。
 
@@ -1508,7 +1509,7 @@ GPU 利用率并不等于有效计算效率。
 
 # **二十二、GPU 优化知识体系总结**
 
-![[局部截取_20261129_180028.png]]
+![Uploading image.png…]()
 
 对于 UE 游戏客户端开发面试，建议优先掌握以下核心内容：
 
