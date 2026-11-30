@@ -32,7 +32,7 @@ int (*FuncPtr)(int, int) = &Add;
 int Result = FuncPtr(10, 20);  // 30
 ```
 
-![[局部截取_20261201_005422.png]]
+<img width="742" height="542" alt="image" src="https://github.com/user-attachments/assets/e80d0ee7-24b0-4fc8-8655-bd7d2a6da8e8" />
 
 |对比项|普通指针|普通函数指针|
 |---|---|---|
@@ -63,7 +63,7 @@ int (*FuncPtr)(int, float);
 
 逐部分解释：
 
-![[局部截取_20261201_005435.png]]
+<img width="737" height="325" alt="image" src="https://github.com/user-attachments/assets/7cb6d658-a156-43f5-a2cc-b3188ec6fdc6" />
 
 这表示 `FuncPtr` 是一个函数指针，它可以指向返回值为 `int`，第一个参数为 `int`，第二个参数为 `float` 的兼容函数。
 
@@ -294,7 +294,7 @@ auto FuncPtr = Add;
 
 在典型的 C++ 程序中，进程的虚拟地址空间包含以下区域：
 
-![[局部截取_20261201_005501.png]]
+<img width="738" height="692" alt="image" src="https://github.com/user-attachments/assets/4b2f328d-c072-4be5-a445-969598b97504" />
 
 典型进程内存布局的简化示意，实际布局由操作系统、编译器、链接器等决定。
 
@@ -352,7 +352,7 @@ mov rax, [FuncPtr]  ; 读取函数指针
 call rax           ; 间接调用目标函数
 ```
 
-![[局部截取_20261201_005524.png]]
+<img width="740" height="512" alt="image" src="https://github.com/user-attachments/assets/456eb1c8-f6c2-4877-a5b8-f047ecbdd929" />
 
 ## **3. 函数指针调用会影响性能吗？**
 
@@ -483,7 +483,7 @@ void (Character::*FuncPtr)(float)
 返回值类型 (类名::*指针变量名)(参数类型列表);
 ```
 
-![[局部截取_20261201_005547.png]]
+<img width="735" height="302" alt="image" src="https://github.com/user-attachments/assets/eaf7bde1-cecb-4dd7-bbb3-e2e8141807a2" />
 
 也可以使用 `using`：
 
@@ -580,7 +580,7 @@ void TakeDamage_Internal(Character* This, float Damage)
 
 因此，单独知道调用哪个成员函数还不够，还需要知道是哪个对象执行该函数。
 
-![[局部截取_20261201_005615.png]]
+<img width="739" height="628" alt="image" src="https://github.com/user-attachments/assets/fe8234e0-92ea-4e7e-b1ee-f8c46ecb1897" />
 
 同一个成员函数指针，可以对不同的对象进行调用：
 
@@ -701,7 +701,7 @@ Boss攻击
 
 虽然成员函数指针绑定的是 `Character::Attack`，但是调用时仍然遵循虚函数的动态分派规则，最终执行 `Boss::Attack`。
 
-![[局部截取_20261201_005629.png]]
+<img width="739" height="502" alt="image" src="https://github.com/user-attachments/assets/d13374d9-f188-4502-afd2-fd9fa2d4e15e" />
 
 因此，成员函数指针和虚函数机制并不冲突。
 
@@ -751,7 +751,7 @@ int main()
 
 回调函数不一定是异步执行的。上面的例子就是同步回调。
 
-![[局部截取_20261201_005645.png]]
+<img width="736" height="395" alt="image" src="https://github.com/user-attachments/assets/1dde6d2b-521b-438e-9ea4-a9251547c38c" />
 
 ## **2. 游戏中的伤害回调**
 
@@ -935,7 +935,7 @@ public:
 };
 ```
 
-![[局部截取_20261201_005716.png]]
+<img width="738" height="622" alt="image" src="https://github.com/user-attachments/assets/7ac34cf7-1fb4-47f7-ba99-edde31e9cc5d" />
 
 这种方案可以用来实现状态逻辑的快速分派，避免编写大量 `if-else` 或 `switch-case`。
 
@@ -1192,7 +1192,7 @@ LambdaClosure Func(100);
 Func(20);  // 120
 ```
 
-![[局部截取_20261201_005747.png]]
+<img width="735" height="269" alt="image" src="https://github.com/user-attachments/assets/a9f8c891-509a-411f-a45a-16b1230d1140" />
 
 普通函数指针无法携带这些额外的对象状态，因此无法直接保存有捕获的 Lambda。
 
@@ -1289,7 +1289,7 @@ Callback(20.0f);
 
 它将不同类型的可调用对象封装在统一的调用接口下，使调用者不需要知道具体保存的是普通函数指针、Lambda 还是仿函数。
 
-![[局部截取_20261201_005811.png]]
+<img width="734" height="512" alt="image" src="https://github.com/user-attachments/assets/bf812a49-9cf4-401e-9b20-e7f389c68622" />
 
 它通常还会使用 SBO（Small Buffer Optimization，小缓冲区优化），将满足条件的小型可调用对象直接存储在内部缓冲区，减少堆内存分配。
 
@@ -1407,7 +1407,7 @@ void (AMyCharacter::*)(float)
 
 UE 委托需要同时记录对象信息与成员函数信息，才能正确调用对应对象的成员函数。
 
-![[局部截取_20261201_005833.png]]
+<img width="738" height="530" alt="image" src="https://github.com/user-attachments/assets/ee4baf6f-7526-4533-add6-0f6ee4b0cbc0" />
 
 可以用下面的代码模拟其核心思想：
 
@@ -1693,7 +1693,7 @@ Ptr();
 
 # **十六、核心知识总结**
 
-![[局部截取_20261201_005913.png]]
+![Uploading image.png…]()
 
 最后，对于 UE C++ 游戏客户端开发，最需要记住下面这几种写法：
 
