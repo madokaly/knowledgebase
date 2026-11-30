@@ -60,7 +60,7 @@ void AMyCharacter::TakeDamageInternal(float Damage)
 
 其他模块只需要提前绑定 `OnHealthChanged` 委托，就可以在血量变化时收到通知。
 
-![[局部截取_20261201_005948.png]]
+<img width="735" height="608" alt="image" src="https://github.com/user-attachments/assets/ffb2f193-4c30-44f3-b85c-4d4b5c16d708" />
 
 这就是委托的核心作用：**将事件的触发者与事件的处理者解耦。**
 
@@ -73,7 +73,7 @@ UE 委托可以从两个维度进行分类：
 - **单播与多播**：能够绑定一个函数，还是多个函数。
 - **普通与动态**：是否支持 UE 反射系统和序列化。
 
-![[局部截取_20261201_010011.png]]
+<img width="741" height="484" alt="image" src="https://github.com/user-attachments/assets/ded583ed-2ae4-443e-a68e-9a2f09adf294" />
 
 |特性|普通单播|普通多播|动态单播|动态多播|
 |---|---|---|---|---|
@@ -228,7 +228,8 @@ Delegate.BindUObject(
 );
 ```
 
-![[局部截取_20261201_010034.png]]
+<img width="734" height="458" alt="image" src="https://github.com/user-attachments/assets/098c5cee-a1e3-4f82-a0ef-2f7943523924" />
+
 ## **4. Execute 和 ExecuteIfBound 的区别**
 
 ```
@@ -446,7 +447,7 @@ Calculator = nullptr;
 Delegate.ExecuteIfBound(100.0f);
 ```
 
-![[局部截取_20261201_010112.png]]
+<img width="739" height="417" alt="image" src="https://github.com/user-attachments/assets/6490576a-c9cd-4226-ac56-b583943e3ef7" />
 
 BindRaw 不具备生命周期管理能力，委托不知道对象是否已经销毁。
 
@@ -503,7 +504,7 @@ void ExecuteIfBound(float Damage)
 }
 ```
 
-![[局部截取_20261201_010129.png]]
+<img width="738" height="462" alt="image" src="https://github.com/user-attachments/assets/d73769b0-de60-4b6c-882a-3ac6c7f841cd" />
 
 需要注意：
 
@@ -764,7 +765,7 @@ OnHealthChanged.AddLambda(
 OnHealthChanged.Broadcast(100.0f, 80.0f);
 ```
 
-![[局部截取_20261201_010158.png]]
+<img width="742" height="487" alt="image" src="https://github.com/user-attachments/assets/73ecefe0-6464-4675-ae7f-4fd32032e5dc" />
 
 多播委托内部维护一个调用列表。当执行 `Broadcast()` 时，就会遍历列表并执行其中有效的回调。
 
@@ -1021,7 +1022,7 @@ FOnHealthChanged OnHealthChanged;
 
 动态多播委托对应蓝图中的 Event Dispatcher（事件分发器）。
 
-![[局部截取_20261201_010240.png]]
+<img width="741" height="550" alt="image" src="https://github.com/user-attachments/assets/6c4ace40-2cfe-42fb-b6ea-e06396fa26c3" />
 
 当 C++ 执行：
 
@@ -1085,7 +1086,7 @@ Delegate.BindLambda([](float Damage)
 
 UE 通过模板和类型擦除机制，将不同类型的回调包装为具有统一执行接口的委托实例。
 
-![[局部截取_20261201_010256.png]]
+<img width="737" height="590" alt="image" src="https://github.com/user-attachments/assets/28458011-5be2-4edd-af60-d04f52eb99eb" />
 
 ## **3. 简化实现一个普通委托**
 
@@ -1250,7 +1251,7 @@ struct FScriptDelegate
 
 执行时，利用 UObject 反射系统获取对应的 `UFunction`，再通过 `ProcessEvent()` 调用。
 
-![[局部截取_20261201_010321.png]]
+<img width="736" height="404" alt="image" src="https://github.com/user-attachments/assets/c9d3eec2-3547-48ab-b518-b53ad8df872e" />
 
 动态委托之所以能够序列化，是因为 UObject 引用与函数名称可以通过 UE 的序列化机制进行处理，而普通 C++ 函数指针的内存地址不适合作为持久化的函数标识。
 
@@ -1310,7 +1311,7 @@ DamageDelegate.ExecuteIfBound(50.0f);
 HandleDamage(50.0f, 1001, true);
 ```
 
-![[局部截取_20261201_010340.png]]
+<img width="737" height="240" alt="image" src="https://github.com/user-attachments/assets/3bd5e898-b1e3-4dfa-a310-850bf369abc0" />
 
 注意：Payload 参数必须放在委托声明参数的后面，动态委托不支持普通委托这种绑定时附加参数机制。
 
@@ -1393,7 +1394,7 @@ Manager->Delegate.BindLambda([Manager]()
 
 引用关系：
 
-![[局部截取_20261201_010502.png]]
+<img width="743" height="323" alt="image" src="https://github.com/user-attachments/assets/ce530b84-903c-4d6a-a6a2-7642cfd0b788" />
 
 可以通过捕获弱引用来解决：
 
@@ -1439,7 +1440,7 @@ void Func2()
 
 可能的执行结果如下：
 
-![[局部截取_20261201_010519.png]]
+<img width="739" height="570" alt="image" src="https://github.com/user-attachments/assets/56fb4752-15ab-41e5-81e1-175c4f3593ea" />
 
 因此：
 
@@ -1474,7 +1475,7 @@ UE 的异步加载完成回调之所以表现为异步，原因是资源加载�
 
 ## **1. 整体架构**
 
-![[局部截取_20261201_010530.png]]
+<img width="738" height="718" alt="image" src="https://github.com/user-attachments/assets/c0ef9d73-0781-4fea-b680-376d1c533eae" />
 
 ## **2. HealthComponent.h**
 
@@ -1755,7 +1756,7 @@ void UMyHealthWidget::OnHealthChanged(
 }
 ```
 
-![[局部截取_20261201_010549.png]]
+<img width="737" height="649" alt="image" src="https://github.com/user-attachments/assets/24676e3f-6f61-4284-98f8-eafc032d0de2" />
 
 事件驱动非常适合不连续变化的数据，例如血量、金币、背包、任务、装备、技能冷却结束等。
 
