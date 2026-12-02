@@ -12,7 +12,7 @@
 - **线程（Thread）：** 操作系统进行 CPU 调度和执行的基本单位。
 - **协程（Coroutine）：** 可以主动挂起、保留执行状态，并在之后恢复执行的程序执行单元，通常由应用程序或运行时管理。
 
-![[局部截取_20261129_013918.png]]
+<img width="739" height="602" alt="image" src="https://github.com/user-attachments/assets/11ae50ba-6c5d-401b-a644-adb1bada54b5" />
 
 例如，一个 UE 游戏进程中可能存在：
 
@@ -44,7 +44,7 @@
 
 **线程共享资源：** 堆内存、全局变量、静态变量、代码段、进程打开的文件等。
 
-![[局部截取_20261129_013928.png]]
+<img width="740" height="520" alt="image" src="https://github.com/user-attachments/assets/20146a07-0e36-448b-8c0e-699cbde3f615" />
 
 这也是多线程为什么会出现数据竞争（Data Race）的原因：多个线程可能同时访问并修改同一块共享内存。
 
@@ -55,7 +55,7 @@
 - **Concurrency（并发）：** 多个任务在同一时间段内交替推进。
 - **Parallelism（并行）：** 多个任务在同一时刻真正同时执行。
 
-![[局部截取_20261129_013947.png]]
+<img width="734" height="451" alt="image" src="https://github.com/user-attachments/assets/1427d324-4a53-466c-8a3e-b68081dda430" />
 
 单核 CPU 通过快速切换线程实现并发，多核 CPU 则可以让多个线程真正并行执行。
 
@@ -63,7 +63,7 @@
 
 ## **2.3 线程的生命周期**
 
-![[局部截取_20261129_013959.png]]
+<img width="741" height="559" alt="image" src="https://github.com/user-attachments/assets/28ad6780-73ff-4834-9728-7bfef968a3b6" />
 
 其中最重要的是 Ready（就绪）、Running（运行）和 Blocked（阻塞）。
 
@@ -86,7 +86,7 @@ int c = a + b;
 
 CPU 执行线程 A 时被操作系统暂停，切换到线程 B。之后再次切换回线程 A 时，需要保证线程 A 能够从原来暂停的位置继续执行。
 
-![[局部截取_20261129_014023.png]]
+<img width="741" height="542" alt="image" src="https://github.com/user-attachments/assets/a256a858-ee58-4564-8247-c06089a47258" />
 
 线程切换通常涉及：
 
@@ -184,7 +184,7 @@ int main()
 
 普通函数调用后，正常情况下需要执行到 `return` 才会将控制权交还给调用者；而协程可以在执行过程中主动挂起（Suspend），之后再恢复（Resume）。
 
-![[局部截取_20261129_014048.png]]
+<img width="739" height="585" alt="image" src="https://github.com/user-attachments/assets/38c9f31d-a64d-46e6-9102-6f6073f2b26a" />
 
 例如，游戏中有一个技能释放流程：
 
@@ -221,7 +221,7 @@ Coroutine ReleaseSkill()
 - 协程 B：加载资源。
 - 协程 C：执行 Boss AI 行为。
 
-![[局部截取_20261129_014107.png]]
+<img width="737" height="485" alt="image" src="https://github.com/user-attachments/assets/8b7ba3d6-75aa-4b71-be0b-4086e7e98d52" />
 
 需要注意：
 
@@ -233,7 +233,7 @@ Coroutine ReleaseSkill()
 
 ## **3.3 协程的生命周期**
 
-![[局部截取_20261129_014120.png]]
+<img width="737" height="504" alt="image" src="https://github.com/user-attachments/assets/38ccf27d-25b0-45a0-8882-ac1e15669f1a" />
 
 协程挂起期间不执行代码，但必须保存后续执行所需的状态。
 
@@ -347,7 +347,7 @@ C++20 提供的是协程语言机制和基础库设施，并没有直接提供�
 
 ## **4.2 协程的核心组成**
 
-![[局部截取_20261129_014151.png]]
+<img width="738" height="582" alt="image" src="https://github.com/user-attachments/assets/965c78fb-1617-46b0-bb30-9f400e9ba2dd" />
 
 |核心组件|中文解释|
 |---|---|
@@ -381,7 +381,7 @@ struct MyAwaiter
 |`await_suspend()`|决定如何处理挂起的协程|
 |`await_resume()`|恢复执行时获取等待结果|
 
-![[局部截取_20261129_014212.png]]
+<img width="738" height="685" alt="image" src="https://github.com/user-attachments/assets/70a67a2f-08f9-4670-8385-1cfdfef833ae" />
 
 执行过程如下：
 
@@ -534,7 +534,7 @@ Step 3: 60
 
 下面可以交互式地观察每次恢复时协程状态的变化。
 
-![[局部截取_20261129_014250.png]]
+<img width="739" height="521" alt="image" src="https://github.com/user-attachments/assets/194f1333-d55b-480f-b243-6a7c9518876b" />
 
 这个示例中最重要的几个细节：
 
@@ -552,7 +552,7 @@ Step 3: 60
 
 这是线程与协程最核心的区别之一。
 
-![[局部截取_20261129_014336.png]]
+<img width="743" height="452" alt="image" src="https://github.com/user-attachments/assets/191b6fc2-216b-44f8-be49-3b03956d0cf3" />
 
 假设有两个任务：
 
@@ -606,7 +606,7 @@ Task LoadData()
 }
 ```
 
-![[局部截取_20261129_014352.png]]
+<img width="740" height="518" alt="image" src="https://github.com/user-attachments/assets/c39dc77f-f90c-4542-b1c0-669ed8cb6bb5" />
 
 这里需要特别注意：
 
@@ -665,7 +665,7 @@ Task LoadData()
 
 **Thread Pool（线程池）+ Coroutine Scheduler（协程调度器）+ Asynchronous I/O（异步 I/O）**
 
-![[局部截取_20261129_014405.png]]
+<img width="739" height="612" alt="image" src="https://github.com/user-attachments/assets/f2c6dc08-998c-4aee-b14f-1ebffa53f60a" />
 
 例如，使用 8 个工作线程管理大量协程：
 
@@ -890,7 +890,7 @@ UE Tasks 支持任务依赖、任务链、嵌套任务和任务事件，并与 T
 
 例如：
 
-![[局部截取_20261129_014442.png]]
+<img width="742" height="449" alt="image" src="https://github.com/user-attachments/assets/23ec7e6b-ff28-4d32-9f6c-92f5fc562339" />
 
 ## **8.3 AsyncTask：工作线程与游戏线程切换**
 
@@ -946,7 +946,7 @@ Async(
 
 UE 蓝图中的 Delay 节点和协程的跨帧执行效果比较相似。
 
-![[局部截取_20261129_014458.png]]
+<img width="740" height="259" alt="image" src="https://github.com/user-attachments/assets/6e68c318-4485-4a58-835c-d4cfd914a923" />
 
 其底层相关组件：
 
@@ -1017,7 +1017,7 @@ void FDelayAction::UpdateOperation(
 
 这种任务非常适合异步 I/O 与协程配合。
 
-![[局部截取_20261129_014523.png]]
+<img width="742" height="255" alt="image" src="https://github.com/user-attachments/assets/8c408fb1-9282-4f44-b932-04fe29059854" />
 
 # **十、线程与协程高频面试问题**
 
@@ -1034,11 +1034,8 @@ void FDelayAction::UpdateOperation(
 主要有三个原因：
 
 - 典型协程挂起和恢复不需要操作系统线程调度。
-    
 - 无栈协程不需要为每个协程分配独立的完整线程栈。
-    
 - 无栈协程只需要保存恢复执行所需的状态。
-    
 
 不过，协程也存在调度、内存分配、事件处理等开销，并不是完全没有成本。
 
@@ -1121,7 +1118,7 @@ if (Money >= 100)
 
 假设初始 Money 为 100，两个协程都通过检查后挂起，随后分别恢复，就可能导致 Money 变成 -100。
 
-![[局部截取_20261129_014545.png]]
+<img width="742" height="290" alt="image" src="https://github.com/user-attachments/assets/299f642a-cc20-4b2f-b3f2-b15cf4c51c7f" />
 
 虽然不存在两个协程同时执行代码的情况，但是业务逻辑仍然发生错误。
 
