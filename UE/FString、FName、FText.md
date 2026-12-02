@@ -28,7 +28,7 @@
 - **FName：用于标识和查找对象。**
 - **FText：用于向玩家展示文本。**
 
-![[局部截取_20261202_023325.png]]
+<img width="736" height="1050" alt="image" src="https://github.com/user-attachments/assets/2e6dcb8e-8b3e-40e9-8d3e-35bd7cb454c1" />
 
 以下以 UE5 的常见源码实现为基础进行讲解。不同 UE5 小版本、编译宏和平台可能会影响具体成员布局，但核心设计原理基本一致。
 
@@ -102,7 +102,7 @@ private:
 FString Str = TEXT("Hello");
 ```
 
-![[局部截取_20261202_023409.png]]
+<img width="738" height="474" alt="image" src="https://github.com/user-attachments/assets/e51cd223-abc6-4617-8f4e-ccccf1c1c934" />
 
 这里需要区分三个概念：
 
@@ -225,7 +225,7 @@ const TCHAR* Ptr = *Name;
 
 得到的是指向 FString 内部字符数组的指针。
 
-![[局部截取_20261202_023431.png]]
+<img width="739" height="256" alt="image" src="https://github.com/user-attachments/assets/28387d08-4dda-445c-905f-4d6b8abc3991" />
 
 这里的 `*` 并不是普通的指针解引用，而是调用 FString 重载的一元运算符。
 
@@ -265,7 +265,7 @@ Str += TEXT("GHI");
 5. 更新数组指针、元素数量和容量。
 6. 保证字符串以 `\0` 结尾。
 
-![[局部截取_20261202_023456.png]]
+<img width="736" height="478" alt="image" src="https://github.com/user-attachments/assets/9aba0564-c6b2-4524-b561-963968956bea" />
 
 ### **如何减少频繁扩容？**
 
@@ -332,7 +332,7 @@ FString B = MoveTemp(A);
 
 移动操作一般不需要重新复制所有字符，而是转移底层数组的所有权。
 
-![[局部截取_20261202_023624.png]]
+<img width="741" height="341" alt="image" src="https://github.com/user-attachments/assets/b75e5033-035c-46a3-bbdf-b7ff3ca03b05" />
 
 移动操作对于普通 FString 通常为 O(1)。移动后的 A 仍是有效对象，但业务逻辑不应该依赖它保留原有内容。
 
@@ -486,7 +486,7 @@ FName SkillName = TEXT("NormalAttack");
 
 名称池只需要保存可以复用的名称条目，每个 FName 实例只保存对应标识以及必要的编号信息。
 
-![[局部截取_20261202_023651.png]]
+<img width="736" height="636" alt="image" src="https://github.com/user-attachments/assets/327fb3f6-85ef-4ae8-b504-8ebeee796e49" />
 
 ## **3.3 FName 的底层数据结构**
 
@@ -611,7 +611,7 @@ FName D(TEXT("Enemy_2"));
 
 内部编号之所以比显示编号大 1，是为了使用 0 表示没有数字后缀。
 
-![[局部截取_20261202_023723.png]]
+<img width="739" height="434" alt="image" src="https://github.com/user-attachments/assets/e3fec6a7-3785-4113-8df6-85b3f047ef4f" />
 
 因此：
 
@@ -638,8 +638,7 @@ FName 最核心的部分就是全局名称池。
 - **哈希查找系统：** 负责根据输入字符串找到对应的 FNameEntryId。
 - **名称内存存储系统：** 负责根据 FNameEntryId 找到实际字符数据。
 
-
-![[局部截取_20261202_023914.png]]
+<img width="722" height="658" alt="image" src="https://github.com/user-attachments/assets/9aa2e744-2295-430a-9f4f-578b36088006" />
 
 ### **为什么要使用分块内存？**
 
@@ -677,7 +676,7 @@ FNameEntryId
     └── Offset（块内偏移）
 ```
 
-![[局部截取_20261202_023948.png]]
+<img width="738" height="397" alt="image" src="https://github.com/user-attachments/assets/2fd1d6fe-deb4-48ff-81cc-99aed4bbde67" />
 
 实际名称条目通常还包含名称长度、字符宽度标记等信息，并采用紧凑的变长存储方式。
 
@@ -693,7 +692,7 @@ FName Name(TEXT("Attack_3"));
 
 其底层过程可以简化为：
 
-![[局部截取_20261202_024005.png]]
+<img width="740" height="533" alt="image" src="https://github.com/user-attachments/assets/9f303e52-5d7a-4b33-9791-ea3d5ed3b458" />
 
 简化的伪代码：
 
@@ -765,7 +764,7 @@ FName B(TEXT("Character_NormalAttack"));
 
 FString 与 FName 的比较过程如下：
 
-![[局部截取_20261202_024037.png]]
+<img width="740" height="554" alt="image" src="https://github.com/user-attachments/assets/e256a878-d09b-4f17-a25a-414a2656ca7d" />
 
 但要特别注意：
 
@@ -1017,7 +1016,7 @@ FText ButtonName = NSLOCTEXT(
 
 两者虽然当前显示结果都是 Attack，但底层保存的信息不同。
 
-![[局部截取_20261202_024116.png]]
+<img width="737" height="401" alt="image" src="https://github.com/user-attachments/assets/e8bb3486-35cd-4d29-835b-0ee07f450a8a" />
 
 FText 不仅关心字符串是什么，还关心这个文本是如何生成的，以及在不同文化环境下应该如何显示。
 
@@ -1052,7 +1051,7 @@ private:
 
 不过需要注意版本差异：UE5.8 的官方 API 已经将 `TextData` 列为 `TRefCountPtr<ITextData>`，因此阅读不同版本源码时可能会看到不同的引用计数实现。核心思想仍然是共享内部文本数据，而不是每次复制完整字符串。
 
-![[局部截取_20261202_024153.png]]
+<img width="739" height="741" alt="image" src="https://github.com/user-attachments/assets/a3744924-011c-41b6-a34a-7f2d5d66048c" />
 
 ## **4.4 FText 的引用计数机制**
 
@@ -1072,7 +1071,7 @@ FText C = A;
 
 FText 在进行拷贝时，通常共享底层文本数据，而不是分别复制一份字符串内容和文本历史。
 
-![[局部截取_20261202_024212.png]]
+<img width="737" height="327" alt="image" src="https://github.com/user-attachments/assets/dda535d5-e6fb-4432-ba34-afc655527aeb" />
 
 当 B 被销毁时，对共享数据的引用计数相应减少。
 
@@ -1138,7 +1137,7 @@ Deal 100 damage
     造成 100 点伤害
 ```
 
-![[局部截取_20261202_024434.png]]
+<img width="737" height="471" alt="image" src="https://github.com/user-attachments/assets/03a62094-830b-4909-a298-d527f978a0e5" />
 
 ### **常见的 FTextHistory 类型**
 
@@ -1205,13 +1204,13 @@ SkillCooldown
 
 在本地化系统中，Namespace 和 Key 共同构成文本的本地化身份，源文本也用于辅助判断翻译是否已经过期。
 
-![[局部截取_20261202_024451.png]]
+<img width="737" height="338" alt="image" src="https://github.com/user-attachments/assets/d88ee168-7bee-48d5-985f-cb8bf5136fd9" />
 
 这里并不是每个 FText 都保存了所有语言的字符串，而是由本地化资源及本地化管理器负责提供对应语言的数据。
 
 ### **UE 本地化资源生成流程**
 
-![[局部截取_20261202_024507.png]]
+<img width="676" height="887" alt="image" src="https://github.com/user-attachments/assets/a2e0562f-2d77-4bde-bc6e-cdb0fe0c42a0" />
 
 常见的资源文件：
 
@@ -1452,7 +1451,7 @@ FText 的本地化和国际化处理会利用 UE 的国际化系统，通常涉�
 
 # **五、FString、FName、FText 的相互转换**
 
-![[局部截取_20261202_024725.png]]
+<img width="738" height="517" alt="image" src="https://github.com/user-attachments/assets/2a3cd622-9272-4aaa-b1f8-f9704925fbc5" />
 
 ## **5.1 FString 转 FName**
 
@@ -1588,7 +1587,7 @@ UE_LOG(
 
 下面以 FString 对象为 16 字节、FName 对象为 8 字节、TCHAR 为 2 字节作为演示条件。
 
-![[局部截取_20261202_024823.png]]
+<img width="736" height="619" alt="image" src="https://github.com/user-attachments/assets/d6a04a83-5f06-4354-84b8-dedb43bf8910" />
 
 可以看到，对于大量重复名称，FName 的优势非常明显。
 
@@ -1817,7 +1816,7 @@ void USkillWidget::UpdateSkill(
 
 UI 系统不关心技能内部 ID，而只关心玩家应该看到什么内容。
 
-![[局部截取_20261202_024851.png]]
+<img width="744" height="290" alt="image" src="https://github.com/user-attachments/assets/c8b6bb15-0c79-4102-8532-90ee0b62e609" />
 
 # **八、常见性能问题及优化方案**
 
