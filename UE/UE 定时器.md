@@ -23,7 +23,7 @@ UE 定时器主要涉及以下几个类型：
 
 它们之间的关系如下：
 
-![[局部截取_20261202_025451.png]]
+<img width="740" height="677" alt="image" src="https://github.com/user-attachments/assets/77352fd8-76c4-4108-ab93-90bf7512cb76" />
 
 这里需要注意：**FTimerHandle 并不是定时器本身，也不是指向定时器的普通指针，而是用于查找定时器的标识句柄。**
 
@@ -92,7 +92,7 @@ GetWorldTimerManager().SetTimer(
 );
 ```
 
-![[局部截取_20261202_025503.png]]
+<img width="743" height="269" alt="image" src="https://github.com/user-attachments/assets/b76e25b5-74f9-4161-a220-dc31e947dad5" />
 
 因此，执行时间分别为第 5、7、9、11 秒，以此类推（实际执行时刻受帧率影响）。
 
@@ -219,7 +219,7 @@ void AMyCharacter::StopBurn()
 }
 ```
 
-![[局部截取_20261202_025808.png]]
+<img width="739" height="370" alt="image" src="https://github.com/user-attachments/assets/41417b3c-f22f-4cf2-a23d-57dd32b73ecd" />
 
 注意：默认情况下，调用 `SetTimer()` 并不会立即执行第一次回调。
 
@@ -274,7 +274,7 @@ GetWorldTimerManager().UnPauseTimer(MyTimerHandle);
 
 假设一个定时器需要等待 5 秒，在第 2 秒时暂停，经过 4 秒后恢复。
 
-![[局部截取_20261202_025824.png]]
+<img width="737" height="280" alt="image" src="https://github.com/user-attachments/assets/c146149d-23a7-4a51-82d8-7f18288af0cf" />
 
 暂停不会重置定时器，恢复时会从剩余时间继续计时。
 
@@ -660,7 +660,7 @@ GetWorldTimerManager().SetTimer(
 
 这是蓝图中最常用的定时器节点。
 
-![[局部截取_20261202_025911.png]]
+<img width="737" height="622" alt="image" src="https://github.com/user-attachments/assets/0799c28e-ba53-4947-b8f5-d7618cdeacac" />
 
 |参数|中文解释|
 |---|---|
@@ -678,7 +678,7 @@ GetWorldTimerManager().SetTimer(
 
 ## **5.2 Set Timer by Function Name（通过函数名设置定时器）**
 
-![[局部截取_20261202_025932.png]]
+<img width="734" height="499" alt="image" src="https://github.com/user-attachments/assets/493dfb95-028f-4df6-8671-6d180bf32b1b" />
 
 例如每隔 2 秒执行一次 `RecoverHealth` 函数。
 
@@ -804,7 +804,7 @@ class FTimerManager
 
 UE 的 `ActiveTimerHeap` 保存的是定时器句柄，而真正的定时器数据保存在 `Timers` 稀疏数组中。
 
-![[局部截取_20261202_025952.png]]
+<img width="737" height="722" alt="image" src="https://github.com/user-attachments/assets/25788858-2661-41a8-8e73-0d4d6136ae0a" />
 
 ## **6.3 为什么使用最小堆？**
 
@@ -820,7 +820,7 @@ $$
 
 而使用最小堆，可以让到期时间最早的定时器始终位于堆顶。
 
-![[局部截取_20261202_030043.png]]
+<img width="733" height="815" alt="image" src="https://github.com/user-attachments/assets/d731dd80-6e9f-4069-b4fd-8f0796bd6925" />
 
 假设堆顶的定时器在第 2 秒到期，而当前时间为第 1 秒。
 
@@ -856,7 +856,7 @@ $$
 
 `TSparseArray`（稀疏数组）与普通 `TArray` 的重要区别是，删除元素时可以留下空闲位置，不需要让后续元素整体移动。
 
-![[局部截取_20261202_030128.png]]
+<img width="737" height="607" alt="image" src="https://github.com/user-attachments/assets/463663a8-5737-4d63-9f38-e957c4b73ec0" />
 
 由于定时器会频繁创建和删除，而且外部句柄需要通过索引找到对应数据，因此稀疏数组非常适合这种使用场景。
 
@@ -866,7 +866,7 @@ $$
 
 `FTimerHandle` 在常见 UE5 实现中使用一个 `uint64` 保存句柄信息，由 Index（索引）和 Serial Number（序列号）组合而成。
 
-![[局部截取_20261202_030207.png]]
+<img width="739" height="159" alt="image" src="https://github.com/user-attachments/assets/2ed57fa0-115b-47ed-9b16-5acc7050fa00" />
 
 简化实现：
 
@@ -881,7 +881,7 @@ Handle = (SerialNumber << 24) | Index;
 
 假设出现下面的情况：
 
-![[局部截取_20261202_030151.png]]
+<img width="740" height="256" alt="image" src="https://github.com/user-attachments/assets/48f2eb10-74c6-4421-bb69-5b580ff7ab99" />
 
 通过 Index 可以快速找到数据，通过 Serial Number 可以检查该数据是否仍然属于原来的定时器。
 
@@ -901,7 +901,7 @@ Handle = (SerialNumber << 24) | Index;
 |Executing|正在执行回调|
 |ActivePendingRemoval|等待从活跃结构中移除|
 
-![[局部截取_20261202_030224.png]]
+<img width="736" height="655" alt="image" src="https://github.com/user-attachments/assets/46042d72-6a33-4f8c-806d-a15a613ce343" />
 
 `PendingTimerSet` 的存在可以避免在管理器遍历活跃定时器期间，新创建的普通定时器立即参与本轮调度。
 
@@ -1046,7 +1046,7 @@ void FTimerManager::Tick(float DeltaTime)
 
 UE 的普通 Gameplay Timer 并不是异步任务系统，也没有为每个定时器开启独立线程。
 
-![[局部截取_20261202_030240.png]]
+<img width="737" height="722" alt="image" src="https://github.com/user-attachments/assets/fd23baa3-439d-4191-adae-f65996c1a583" />
 
 因此，如果定时器回调需要修改碰撞体、骨骼或物理相关状态，而其他系统已经完成本帧更新，就可能产生一帧的逻辑依赖问题。
 
@@ -1086,7 +1086,7 @@ void AMyActor::OnTimer()
 
 假设定时器需要在 25ms 后执行：
 
-![[局部截取_20261202_030303.png]]
+<img width="737" height="339" alt="image" src="https://github.com/user-attachments/assets/eb87dcf8-4718-4447-b0e8-7ec0a10713fc" />
 
 假设从 0ms 开始正式计时：
 
@@ -1116,7 +1116,7 @@ UE 默认的循环定时器可能会在同一帧内连续执行多次回调，�
 
 这并不代表游戏线程每隔 5ms 独立执行了一次定时器，而是在某个游戏帧中集中补执行。
 
-![[局部截取_20261202_030327.png]]
+<img width="736" height="800" alt="image" src="https://github.com/user-attachments/assets/1f17e481-ead8-48f4-9aad-f28dbed8809f" />
 
 ## **8.3 bMaxOncePerFrame**
 
@@ -1171,7 +1171,7 @@ ExpireTime = InternalTime + Rate;
 ExpireTime += CallCount * Rate;
 ```
 
-![[局部截取_20261202_030351.png]]
+<img width="737" height="432" alt="image" src="https://github.com/user-attachments/assets/8b50b0c9-d54a-42c4-b207-6d393a0ef82f" />
 
 这样可以减少因为单次回调延迟造成的长期累计漂移，但仍然不能消除游戏帧本身带来的执行误差。
 
@@ -1201,7 +1201,7 @@ void AMyCharacter::StartTimer()
 
 原因是 `FTimerHandle` 只是标识符，真正的定时器数据保存在 `FTimerManager` 中。
 
-![[局部截取_20261202_030404.png]]
+<img width="738" height="348" alt="image" src="https://github.com/user-attachments/assets/fe8f7ecc-ca1c-43df-9b54-5325f5b89e7b" />
 
 但是，如果之后需要暂停、查询或者取消该定时器，最好将 `FTimerHandle` 保存为类成员变量。
 
@@ -1277,7 +1277,7 @@ UGameplayStatics::SetGlobalTimeDilation(
 
 假设定时器间隔为 2 秒：
 
-![[局部截取_20261202_030432.png]]
+<img width="739" height="340" alt="image" src="https://github.com/user-attachments/assets/bb40b5b9-3839-48bf-b8ef-03720a5a8abd" />
 
 ## **10.2 Custom Time Dilation（Actor 自定义时间膨胀）**
 
@@ -1351,7 +1351,7 @@ TimerManager 可以通过最小堆快速判断是否有到期任务。
 
 以 60 FPS、每个 Actor 每秒 Tick 60 次、任务均匀分布为例：
 
-![[局部截取_20261202_030448.png]]
+<img width="739" height="268" alt="image" src="https://github.com/user-attachments/assets/e5ed36b7-119d-43a9-aa08-f5e6b14d0c6b" />
 
 但是 Timer 并非在所有情况下都比 Tick 更好。
 
@@ -1378,7 +1378,7 @@ Timeline（时间轴）主要用于随时间连续改变某个属性。
 
 例如门的旋转、角色透明度、摄像机过渡等。
 
-![[局部截取_20261202_030505.png]]
+<img width="737" height="476" alt="image" src="https://github.com/user-attachments/assets/6b045c25-23e9-4579-9786-ae54373a28c6" />
 
 ## **11.4 使用场景总结**
 
@@ -1441,7 +1441,7 @@ FTimerHandle BuffPeriodHandle;
 
 一个用于 Buff 到期，一个用于周期性伤害。
 
-![[局部截取_20261202_030524.png]]
+<img width="737" height="349" alt="image" src="https://github.com/user-attachments/assets/4b0bba02-d4c8-4fcb-b5dd-63c6f02e5996" />
 
 注意，如果两个定时器在第 5 秒同时到期，不应依赖它们的隐式执行顺序来决定最后一次伤害是否生效。
 
@@ -1488,7 +1488,7 @@ GetWorldTimerManager().SetTimer(
 
 更适合的方案是 Anim Notify State：
 
-![[局部截取_20261202_030535.png]]
+<img width="738" height="382" alt="image" src="https://github.com/user-attachments/assets/8b852aa3-f621-44c0-b34f-661737618764" />
 
 动画通知与动画播放进度关联，因此通常更适合动画驱动的战斗窗口。联机项目还需要确保服务器上的动画更新、技能逻辑与权威伤害判定正确配合，不能单纯相信客户端动画通知。
 
@@ -1500,7 +1500,7 @@ GetWorldTimerManager().SetTimer(
 
 `FTimerManager` 和其中的定时器数据都是本地运行的，不会自动复制到客户端或服务器。
 
-![[局部截取_20261202_030550.png]]
+<img width="738" height="416" alt="image" src="https://github.com/user-attachments/assets/f6b7195c-c47a-4def-8ba3-81952b3537a2" />
 
 如果客户端和服务器各自创建一个 5 秒的定时器，受网络延迟、帧率、创建时机等影响，两者的实际执行时间可能不一致。
 
@@ -1613,7 +1613,7 @@ SetTimer(Handle, Delegate, 0.001f, true);
 
 可能导致每隔一秒出现一次 CPU 峰值。
 
-![[局部截取_20261202_030614.png]]
+<img width="737" height="622" alt="image" src="https://github.com/user-attachments/assets/3082a62c-2d61-42dd-ba22-057a44e3a552" />
 
 可以通过随机首次延迟进行优化：
 
