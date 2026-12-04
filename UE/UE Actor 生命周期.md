@@ -1,4 +1,4 @@
-# **UE Actor 生命周期详解（结合 UE5 C++）**
+<img width="738" height="578" alt="image" src="https://github.com/user-attachments/assets/99c9e608-cb03-482b-a044-dc5774431828" /># **UE Actor 生命周期详解（结合 UE5 C++）**
 
 Actor（`AActor`）是 UE 中能够被放置或生成到 World（游戏世界）中的基本对象，例如角色、武器、投射物、NPC、场景机关、摄像机等。
 
@@ -21,7 +21,7 @@ Actor 主要有以下几种创建方式：
 
 ## **Actor 生命周期总览**
 
-![[局部截取_20261204_235722.png]]
+<img width="578" height="1117" alt="image" src="https://github.com/user-attachments/assets/8d6e2ab3-380f-49d1-a6cf-c191a52130c1" />
 
 根据 Epic 官方文档，Actor 的不同创建路径最终都会进入相似的游戏初始化流程，但组件注册时机、蓝图构造时机、网络 Actor 的 BeginPlay 时机可能存在差异。因此上图是主流程，而不是所有情况下完全固定的函数调用顺序。
 
@@ -99,7 +99,7 @@ AMyCharacter::AMyCharacter()
 }
 ```
 
-![[局部截取_20261204_235848.png]]
+<img width="734" height="569" alt="image" src="https://github.com/user-attachments/assets/dd6f1c97-4edf-4b02-8053-7414f47b609b" />
 
 需要特别注意：
 
@@ -287,7 +287,7 @@ void AMyActor::PostActorCreated()
 
 ### **PostLoad 和 PostActorCreated 的区别**
 
-![[局部截取_20261204_235934.png]]
+<img width="736" height="244" alt="image" src="https://github.com/user-attachments/assets/fd62a47c-bf5d-4983-8d7a-cf28001fbaa8" />
 
 两者对应不同的对象创建路径，在 Actor 的这两种创建路径中是互斥的。
 
@@ -312,7 +312,7 @@ virtual void OnConstruction(
 
 在蓝图中，与这一构造阶段对应的是 **Construction Script（构造脚本）**。
 
-![[Pasted image 20261204235959.png]]
+<img width="1600" height="932" alt="image" src="https://github.com/user-attachments/assets/8feb840e-3ed0-456a-b6b1-1dbd110a4516" />
 
 例如，制作一个能够在编辑器中调整大小的攻击范围：
 
@@ -334,7 +334,7 @@ void AMyActor::OnConstruction(
 
 这样在编辑器中修改 AttackRadius，便可以直接更新碰撞体的大小。
 
-![[局部截取_20261205_000016.png]]
+<img width="738" height="705" alt="image" src="https://github.com/user-attachments/assets/26e50a41-f321-41da-8a33-d729d9c9e8bb" />
 
 ## **2. OnConstruction 什么时候执行？**
 
@@ -392,7 +392,8 @@ Actor 的组件生命周期中有三个容易混淆的概念：
 - Registration（注册）：使组件加入游戏世界。
 - Initialization（初始化）：准备组件的运行时逻辑。
 
-![[局部截取_20261205_000516.png]]
+<img width="737" height="485" alt="image" src="https://github.com/user-attachments/assets/9084eb3a-801b-45a1-bcfc-f927ea36bfff" />
+
 ## **1. RegisterComponent（组件注册）**
 
 一个组件被创建，并不意味着它已经参与游戏世界。
@@ -544,7 +545,7 @@ void AMyCharacter::PostInitializeComponents()
 
 例如角色有以下组件：
 
-![[局部截取_20261205_000603.png]]
+<img width="735" height="476" alt="image" src="https://github.com/user-attachments/assets/6fc6636b-2970-4081-be2b-189c88e2df42" />
 
 ## **4. PostInitializeComponents 和 BeginPlay 的区别**
 
@@ -743,7 +744,7 @@ void AMyActor::Tick(float DeltaTime)
 
 Actor 的 Tick 可以设置在不同的引擎更新阶段执行。
 
-![[局部截取_20261205_000717.png]]
+<img width="737" height="423" alt="image" src="https://github.com/user-attachments/assets/1d75d80d-a6a1-4edb-82d0-cee67fa96a21" />
 
 ```
 AMyActor::AMyActor()
@@ -800,7 +801,7 @@ Actor 的销毁可以分为两个层次：
 1. 游戏逻辑层的销毁。
 2. UObject 内存层的销毁。
 
-![[局部截取_20261205_000741.png]]
+<img width="738" height="711" alt="image" src="https://github.com/user-attachments/assets/31d7c5b7-2ba4-451a-94af-901b6763e7e3" />
 
 ## **1. Destroy（请求销毁 Actor）**
 
@@ -846,7 +847,7 @@ if (Enemy != nullptr)
 }
 ```
 
-![[局部截取_20261205_000805.png]]
+<img width="736" height="446" alt="image" src="https://github.com/user-attachments/assets/5ce4e70a-d3fd-4270-b3e8-301e18f823dd" />
 
 正确判断方式：
 
@@ -1025,7 +1026,7 @@ BeginDestroy 与 EndPlay 最大的区别是：
 
 例如一个对象持有 GPU 资源，需要等待 Render Thread（渲染线程）完成相关释放操作。
 
-![[局部截取_20261205_001217.png]]
+<img width="737" height="514" alt="image" src="https://github.com/user-attachments/assets/85310f6d-2574-4f3d-9eab-f84c81069633" />
 
 如果 IsReadyForFinishDestroy 返回 false，引擎可以延迟最终销毁。
 
@@ -1160,7 +1161,7 @@ SpawnActorDeferred 会先完成 Actor 的早期创建，但暂缓完整构造流
 
 开发者可以先设置运行时数据，再继续 Actor 的剩余初始化流程。
 
-![[局部截取_20261205_001253.png]]
+<img width="738" height="578" alt="image" src="https://github.com/user-attachments/assets/e88c51f7-dd93-459a-bf27-c958d3a64d32" />
 
 ## **2. C++ 使用方式**
 
@@ -1211,7 +1212,7 @@ float Damage = 10.0f;
 
 设置 ExposeOnSpawn 后，蓝图的 SpawnActor 节点会暴露对应的参数输入引脚。
 
-![[Pasted image 20261205001314.png]]
+<img width="498" height="464" alt="image" src="https://github.com/user-attachments/assets/774bafda-1aed-4fb3-b68f-8914a6a7e8c0" />
 
 蓝图可以在 Actor 完成构造和进入 BeginPlay 之前为属性赋值。
 
@@ -1230,7 +1231,7 @@ float Damage = 10.0f;
 
 多人游戏中，服务器和客户端分别拥有各自的 Actor 实例。
 
-![[局部截取_20261205_001322.png]]
+<img width="738" height="626" alt="image" src="https://github.com/user-attachments/assets/6203c569-6f42-4830-9ebb-4148f4590cf7" />
 
 ## **1. BeginPlay 会在服务器和客户端都执行吗？**
 
@@ -1355,7 +1356,7 @@ Destroy();
 
 因此对于适合复用的高频对象，可以采用 Object Pool（对象池）。
 
-![[局部截取_20261205_001340.png]]
+<img width="739" height="560" alt="image" src="https://github.com/user-attachments/assets/ab5576f1-6098-4fff-adea-9a541c20729e" />
 
 ## **1. 对象池重新激活 Actor 会执行 BeginPlay 吗？**
 
