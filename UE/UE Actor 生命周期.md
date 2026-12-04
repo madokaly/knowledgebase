@@ -1,5 +1,3 @@
-<img width="738" height="578" alt="image" src="https://github.com/user-attachments/assets/99c9e608-cb03-482b-a044-dc5774431828" /># **UE Actor 生命周期详解（结合 UE5 C++）**
-
 Actor（`AActor`）是 UE 中能够被放置或生成到 World（游戏世界）中的基本对象，例如角色、武器、投射物、NPC、场景机关、摄像机等。
 
 Actor 的生命周期不仅仅是 `BeginPlay → Tick → EndPlay`，还涉及 UObject 对象创建、属性初始化、组件创建、蓝图构造、组件注册、游戏逻辑初始化、对象销毁以及 GC（垃圾回收）等多个阶段。
