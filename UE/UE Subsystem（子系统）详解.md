@@ -60,7 +60,7 @@ public:
 
 ## **2. 使用 Subsystem 后**
 
-![[局部截取_20261204_233209.png]]
+<img width="740" height="417" alt="image" src="https://github.com/user-attachments/assets/5a20c344-d94e-45b0-9503-7355e2512465" />
 
 每个系统只需要继承对应的 Subsystem 基类：
 
@@ -87,7 +87,7 @@ UBattleSubsystem* BattleSystem =
 
 UE5 中有五种主要的 Subsystem 生命周期类型，另外还有一个常用的支持 Tick 的 WorldSubsystem 派生类。
 
-![[局部截取_20261204_233304.png]]
+<img width="742" height="553" alt="image" src="https://github.com/user-attachments/assets/12dc6127-e789-4509-8099-62f170b69f9e" />
 
 |子系统类型|生命周期|常见用途|
 |---|---|---|
@@ -158,7 +158,7 @@ if (GEngine)
 
 普通地图切换时，GameInstance 不会销毁，因此 GameInstanceSubsystem 通常也不会销毁。
 
-![[局部截取_20261204_233336.png]]
+<img width="737" height="475" alt="image" src="https://github.com/user-attachments/assets/98634138-9beb-4840-80af-02d59b873c31" />
 
 ### **常见用途**
 
@@ -214,7 +214,7 @@ TWeakObjectPtr<AActor> CachedEnemy;
 
 非常适合战斗、场景、关卡相关的功能。
 
-![[局部截取_20261204_233354.png]]
+<img width="740" height="278" alt="image" src="https://github.com/user-attachments/assets/4eb5900b-bd65-492d-95f8-a926172d032d" />
 
 ### **常见用途**
 
@@ -262,7 +262,7 @@ if (UWorld* World = GetWorld())
 
 例如分屏游戏：
 
-![[局部截取_20261204_233417.png]]
+<img width="738" height="247" alt="image" src="https://github.com/user-attachments/assets/dba3aadf-6289-4db8-ad17-e5945a474ce3" />
 
 ### **常见用途**
 
@@ -372,7 +372,7 @@ virtual void Initialize(
 virtual void Deinitialize();
 ```
 
-![[局部截取_20261204_233453.png]]
+<img width="738" height="623" alt="image" src="https://github.com/user-attachments/assets/00f5dbcb-173c-497f-bf46-34f8a862c79f" />
 
 ## **1. ShouldCreateSubsystem：控制是否创建**
 
@@ -792,7 +792,7 @@ AActor* AMyCharacter::FindLockTarget()
 }
 ```
 
-![[局部截取_20261204_233543.png]]
+<img width="739" height="534" alt="image" src="https://github.com/user-attachments/assets/3536b7cf-eb70-4dda-b0db-17bc9a31f8fa" />
 
 相比每次使用 `GetAllActorsOfClass()` 遍历查找敌人，这种主动注册的方式可以减少无关对象查询，也更方便集中管理。
 
@@ -926,7 +926,7 @@ FTickableGameObject 更新流程
 
 传统方式：
 
-![[局部截取_20261204_233608.png]]
+<img width="739" height="301" alt="image" src="https://github.com/user-attachments/assets/91b13382-e99c-4bd1-98ed-b1a94587988d" />
 
 集中 Tick 的潜在优势：
 
@@ -978,7 +978,7 @@ void UEnemyTickSubsystem::Tick(float DeltaTime)
 
 以 100 个敌人、每帧更新 20 个为例，每 5 帧可以完成一轮目标搜索。
 
-![[局部截取_20261204_233639.png]]
+<img width="739" height="264" alt="image" src="https://github.com/user-attachments/assets/12938675-3162-4e31-989c-d3ab4342b4a4" />
 
 攻击判定、关键战斗状态、需要精确时序的技能逻辑则不能随意降低更新频率。
 
@@ -1065,7 +1065,7 @@ void UShopSubsystem::Initialize(
 }
 ```
 
-![[局部截取_20261204_233703.png]]
+<img width="739" height="319" alt="image" src="https://github.com/user-attachments/assets/9e2057e0-4c58-41ea-86d2-af425034c69c" />
 
 ## **2. InitializeDependency 和 GetSubsystem 的区别**
 
@@ -1150,7 +1150,7 @@ FOnConfigReady OnConfigReady;
 
 错误的依赖关系：
 
-![[局部截取_20261204_233858.png]]
+<img width="738" height="261" alt="image" src="https://github.com/user-attachments/assets/18e08d61-4e19-4e54-9ea7-e3992e17adf3" />
 
 A 初始化时依赖 B，B 初始化时又依赖 A。
 
@@ -1289,7 +1289,7 @@ TMap<UClass*, USubsystem*> SubsystemMap;
 
 它通过类的反射类型作为 Key，通过子系统实例作为 Value。
 
-![[局部截取_20261204_233920.png]]
+<img width="737" height="445" alt="image" src="https://github.com/user-attachments/assets/3a97373b-57ba-47e4-ab31-b44421f60904" />
 
 ## **4. 子系统自动发现原理**
 
@@ -1411,7 +1411,7 @@ USubsystem* AddAndInitializeSubsystem(
 
 整个自动创建过程如下：
 
-![[局部截取_20261204_234037.png]]
+<img width="736" height="693" alt="image" src="https://github.com/user-attachments/assets/651f3d80-31cc-469a-b763-5272631fa53d" />
 
 ## **6. GetSubsystem 底层原理**
 
@@ -1466,7 +1466,7 @@ Subsystem 不会在正常使用期间被 GC 随意回收，主要原因是所属
 
 具体实现中，UE 存在通过 `FGCObject` 或由宿主 UObject 转发引用收集的集合类型。
 
-![[局部截取_20261204_234052.png]]
+<img width="736" height="285" alt="image" src="https://github.com/user-attachments/assets/e6646560-4343-48a0-a5ed-cbd706af5131" />
 
 需要特别注意：
 
@@ -1523,7 +1523,7 @@ WorldB->GetSubsystem<UBattleSubsystem>();
 
 两个 World 可以返回两个不同的对象。
 
-![[局部截取_20261204_234108.png]]
+<img width="737" height="443" alt="image" src="https://github.com/user-attachments/assets/eae7bce0-dc6b-4eed-a418-f1efdada5826" />
 
 |对比|C++ 单例|Subsystem|
 |---|---|---|
@@ -1639,7 +1639,7 @@ int32 EnemyCount;
 
 有，只要满足各自的创建条件。
 
-![[局部截取_20261204_234134.png]]
+<img width="738" height="521" alt="image" src="https://github.com/user-attachments/assets/5b32559a-eae3-4417-b20e-7c3917060a47" />
 
 例如多人组队副本：
 
@@ -1758,7 +1758,7 @@ private:
 
 在蓝图中，可以搜索对应的 Subsystem 获取节点，然后调用暴露给蓝图的函数。
 
-![[局部截取_20261204_234203.png]]
+<img width="740" height="440" alt="image" src="https://github.com/user-attachments/assets/0b22635c-7218-4e86-ad2c-5e91caa2a669" />
 
 不需要在场景中放置 BattleSubsystem，也不需要手动构造它。
 
@@ -1772,7 +1772,7 @@ private:
 
 以下是推荐的通用 UE 项目架构设计，并不是对《鸣潮》实际内部源码架构的断言。
 
-![[局部截取_20261204_234222.png]]
+<img width="738" height="994" alt="image" src="https://github.com/user-attachments/assets/fd884ba2-9181-4d24-a37f-e3f57123ebf5" />
 
 ## **1. 战斗系统应该如何划分？**
 
