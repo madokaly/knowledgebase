@@ -1693,7 +1693,7 @@ Ptr();
 
 # **十六、核心知识总结**
 
-![Uploading image.png…]()
+<img width="1155" height="1104" alt="image" src="https://github.com/user-attachments/assets/437f075f-da61-4581-b2ca-3ad79064b1bf" />
 
 最后，对于 UE C++ 游戏客户端开发，最需要记住下面这几种写法：
 
