@@ -10,7 +10,7 @@
 
 ## **1. UE 中有哪些线程？**
 
-![[局部截取_20261213_173828.png]]
+<img width="739" height="793" alt="image" src="https://github.com/user-attachments/assets/68df1eb1-10da-48a9-9737-05d00d2c2d23" />
 
 |线程名称|中文名称|主要职责|
 |---|---|---|
@@ -44,7 +44,7 @@ UE Tasks 中的一个 Task 并不等于一个 Thread。
 
 例如创建 1000 个任务，不代表 UE 会创建 1000 个线程。
 
-![[局部截取_20261213_173840.png]]
+<img width="737" height="445" alt="image" src="https://github.com/user-attachments/assets/2a2f0e85-9459-462b-abe0-3b2ab887951e" />
 
 这样可以避免频繁创建、销毁线程，以及过多的线程上下文切换。
 
@@ -57,7 +57,7 @@ UE Tasks 中的一个 Task 并不等于一个 Thread。
 |异步（Asynchronous）|提交任务后，不必阻塞等待任务完成|
 |同步（Synchronous）|当前操作需要等待相关操作完成才能继续|
 
-![[局部截取_20261213_173902.png]]
+<img width="735" height="455" alt="image" src="https://github.com/user-attachments/assets/0ac68c9f-9285-4edd-b2f1-6363b93ee9fc" />
 
 异步不一定是多线程。例如 UE 将一个任务提交给 Game Thread，在之后的调度时机执行，也属于异步执行，但并没有真正并行计算。
 
@@ -142,7 +142,7 @@ void AMyCharacter::ApplyDamage(float Damage)
 
 Game Thread 中的 `UPrimitiveComponent` 与 Render Thread 中的 `FPrimitiveSceneProxy` 是典型的跨线程数据隔离设计。
 
-![[局部截取_20261213_173926.png]]
+<img width="737" height="393" alt="image" src="https://github.com/user-attachments/assets/61ed531a-0038-4b0f-8d8a-b0dd51a16337" />
 
 为什么不直接让渲染线程访问 Actor？
 
@@ -203,7 +203,7 @@ RHI Thread 能进一步降低 Render Thread 的压力，但是否使用独立的
 
 ## **4. Game Thread、Render Thread、GPU 如何并行？**
 
-![[局部截取_20261213_173946.png]]
+<img width="738" height="457" alt="image" src="https://github.com/user-attachments/assets/e74446a3-07ee-4478-bc2f-2c95db573aeb" />
 
 当 Game Thread 正在计算下一帧的战斗逻辑时，Render Thread 可能正在准备上一帧的渲染，而 GPU 正在执行更早提交的命令。
 
@@ -258,7 +258,7 @@ AsyncTask(ENamedThreads::AnyBackgroundThreadNormalTask, []()
 
 ### **执行过程**
 
-![[局部截取_20261213_174003.png]]
+<img width="737" height="574" alt="image" src="https://github.com/user-attachments/assets/408c38f6-ea1a-4eb9-8d5f-929b275e9105" />
 
 ### **常用线程类型**
 
@@ -445,7 +445,7 @@ if (Task.IsCompleted())
 - B：计算属性加成。
 - C：等待 A、B 完成后，计算最终伤害。
 
-![[局部截取_20261213_174035.png]]
+<img width="737" height="407" alt="image" src="https://github.com/user-attachments/assets/d1f542c2-096d-42f3-bc38-8f8b74412f30" />
 
 ```
 using namespace UE::Tasks;
@@ -690,7 +690,7 @@ ParallelFor(EnemyPositions.Num(), [&](int32 Index)
 // ParallelFor 返回后，所有循环任务已经完成
 ```
 
-![[局部截取_20261213_174115.png]]
+<img width="740" height="396" alt="image" src="https://github.com/user-attachments/assets/3eae6e64-f2f4-46fc-a46c-aa0043902ac6" />
 
 ### **错误用法**
 
@@ -743,7 +743,7 @@ ParallelFor(1000, [&](int32 Index)
 
 ### **FRunnable 生命周期**
 
-![[局部截取_20261213_174127.png]]
+<img width="740" height="577" alt="image" src="https://github.com/user-attachments/assets/999c92d1-e9ac-4ed4-84a9-dfe385c36fa8" />
 
 |方法|作用|
 |---|---|
@@ -908,7 +908,7 @@ Worker.Reset();
 
 线程池则提前创建一定数量的工作线程，并让这些线程重复执行不同的任务。
 
-![[局部截取_20261213_174138.png]]
+<img width="737" height="530" alt="image" src="https://github.com/user-attachments/assets/5d38f3b7-9d0f-407f-a157-7ace103d4f8f" />
 
 ## **2. UE 线程池核心类型**
 
@@ -1074,7 +1074,7 @@ Runtime/Core/Private/Async/Fundamental/Scheduler.cpp
 
 现代 UE5 的任务系统可以从逻辑上分为三层。
 
-![[局部截取_20261213_174200.png]]
+<img width="737" height="511" alt="image" src="https://github.com/user-attachments/assets/f30842af-f427-488f-a87f-2e93c641d4e0" />
 
 其中：
 
@@ -1088,7 +1088,7 @@ DAG 全称 Directed Acyclic Graph。
 
 任务系统通过 DAG 表达任务之间的执行依赖。
 
-![[局部截取_20261213_174222.png]]
+<img width="737" height="470" alt="image" src="https://github.com/user-attachments/assets/7760ec98-2e94-47e9-9cd8-bf8695a1bb40" />
 
 在概念上，可以通过依赖计数来理解调度过程：
 
@@ -1125,7 +1125,7 @@ for (FTaskNode* Next : SubsequentTasks)
 
 如果每个线程只处理自己的任务队列，可能导致负载不均衡。
 
-![[局部截取_20261213_174238.png]]
+<img width="737" height="381" alt="image" src="https://github.com/user-attachments/assets/6bd2e8d8-86bd-43f0-9118-1fb1b82510eb" />
 
 工作窃取的作用主要是减少线程空闲、改善负载均衡、降低所有线程竞争同一个中央队列的压力。
 
@@ -1159,7 +1159,7 @@ Health -= 30;
 
 因为 `Health -= 20` 通常包含读取、计算、写回三个逻辑步骤。
 
-![[局部截取_20261213_174300.png]]
+<img width="737" height="234" alt="image" src="https://github.com/user-attachments/assets/853e395d-74f8-4699-927d-e87820d5547b" />
 
 这是典型的丢失更新问题。从 C++ 内存模型角度来说，这种未同步的并发读写属于 Data Race（数据竞争），会导致未定义行为，实际结果不局限于图中的两种情况。
 
@@ -1270,7 +1270,7 @@ void Process()
 
 读写锁允许多个线程同时读，但是写入必须独占。
 
-![[局部截取_20261213_174321.png]]
+<img width="737" height="218" alt="image" src="https://github.com/user-attachments/assets/96f1225a-c034-4f59-8192-675703bd696d" />
 
 代码：
 
@@ -1493,7 +1493,7 @@ while (ResultQueue.Dequeue(Result))
 
 UE 的 `TQueue` 支持 SPSC、MPSC 等模式，但不能直接将 MPSC 当成 MPMC 使用。
 
-![[局部截取_20261213_174419.png]]
+<img width="738" height="405" alt="image" src="https://github.com/user-attachments/assets/b093c7b8-8234-493d-a14f-594140b80668" />
 
 这种设计非常适合大型动作游戏，将数据计算和游戏状态修改分离。
 
@@ -1505,7 +1505,7 @@ UE 的 `TQueue` 支持 SPSC、MPSC 等模式，但不能直接将 MPSC 当成 MP
 
 线程 B 持有锁 B，等待锁 A。
 
-![[局部截取_20261213_174428.png]]
+<img width="740" height="404" alt="image" src="https://github.com/user-attachments/assets/f70ff4be-b30e-4487-863e-abaaf41d19cc" />
 
 错误代码：
 
@@ -1582,7 +1582,7 @@ struct FThreadCounters
 
 两个变量虽然没有直接发生数据竞争，却可能处在同一条 CPU Cache Line（缓存行）中。
 
-![[局部截取_20261213_174449.png]]
+<img width="737" height="470" alt="image" src="https://github.com/user-attachments/assets/d8edbbaa-6e6a-47df-a13d-cfda9e454cf4" />
 
 可以根据平台缓存行大小进行对齐：
 
@@ -1744,7 +1744,7 @@ UE 中的 Tick 不是简单地将所有 Actor 依次调用 Tick。
 |`TG_PostPhysics`|物理模拟后|
 |`TG_PostUpdateWork`|后续更新工作|
 
-![[局部截取_20261213_174515.png]]
+<img width="740" height="481" alt="image" src="https://github.com/user-attachments/assets/a2c6cb48-ffa7-4fe3-9f2b-98c30da2f462" />
 
 ### **Tick 依赖**
 
@@ -1775,7 +1775,7 @@ bRunOnAnyThread = true;
 
 UE 支持 Parallel Animation Update（并行动画更新）和 Parallel Animation Evaluation（并行动画求值）。
 
-![[局部截取_20261213_174531.png]]
+<img width="738" height="577" alt="image" src="https://github.com/user-attachments/assets/4be6551e-008b-4545-985d-4c7ce6c939a5" />
 
 重点源码类型和方法：
 
@@ -1888,7 +1888,7 @@ IoDispatcher / IO 系统读取文件
 
 ## **2. 推荐的三阶段设计**
 
-![[局部截取_20261213_174550.png]]
+<img width="738" height="640" alt="image" src="https://github.com/user-attachments/assets/4118deec-5d4b-4f15-abad-125c6e76dcf8" />
 
 这种架构可以概括为：
 
@@ -2034,9 +2034,9 @@ void UMyCombatComponent::StartTargetSearch(
 
 ### **双缓冲读写演示**
 
-![[局部截取_20261213_174611.png]]
+<img width="738" height="510" alt="image" src="https://github.com/user-attachments/assets/6f802a85-460a-4aea-a666-6e9458fe57db" />
 
-![[局部截取_20261213_174631.png]]
+<img width="737" height="513" alt="image" src="https://github.com/user-attachments/assets/80209e8d-de03-4325-83fc-94762974c5c0" />
 
 双缓冲的优点是减少锁竞争，避免工作线程读取到更新一半的数据。
 
@@ -2062,7 +2062,7 @@ $$
 - \(N\)：并行执行单元数量。
 - \(S(N)\)：理想情况下的加速比。
 
-![[局部截取_20261213_174709.png]]
+<img width="737" height="639" alt="image" src="https://github.com/user-attachments/assets/41ae8926-764b-4ae1-b165-5571038ce0c1" />
 
 ## **2. 任务粒度（Task Granularity）**
 
@@ -2087,7 +2087,7 @@ for (int32 i = 0; i < 10000; ++i)
 
 以下是假设的战斗系统优化案例，不是实际项目测量数据。
 
-![[局部截取_20261213_174727.png]]
+<img width="738" height="324" alt="image" src="https://github.com/user-attachments/assets/6f461f58-b5fa-4581-ab2c-7a7b94dbcdd2" />
 
 即使主线程从 22ms 降到 13ms，也不代表游戏一定能够稳定运行在 60 FPS。
 
