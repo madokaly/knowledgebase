@@ -276,7 +276,7 @@ void Func(int&& Value)
 
 ### **万能引用的类型推导过程**
 
-![[局部截取_20261211_015233.png]]
+<img width="737" height="728" alt="image" src="https://github.com/user-attachments/assets/62378ba5-ab3b-426b-b0a9-b7a58d45d081" />
 
 ## **3.2 引用折叠（Reference Collapsing）**
 
@@ -437,7 +437,7 @@ int main()
 
 ### **直接传递与完美转发的区别**
 
-![[局部截取_20261211_015248.png]]
+<img width="737" height="708" alt="image" src="https://github.com/user-attachments/assets/0e85da5a-6fec-40e7-9d46-f6e596058128" />
 
 # **五、std::forward 底层实现原理**
 
@@ -534,13 +534,13 @@ static_cast<int&&>(Value)
 
 ## **5.3 交互式类型推导演示**
 
-![[局部截取_20261211_015347.png]]
+<img width="726" height="394" alt="image" src="https://github.com/user-attachments/assets/6a630ae2-cb39-4f09-a788-14e342254913" />
 
-![[局部截取_20261211_015401.png]]
+<img width="722" height="372" alt="image" src="https://github.com/user-attachments/assets/1607a3ca-4dd1-44bd-bdaa-f421511b77b3" />
 
-![[局部截取_20261211_015419.png]]
+<img width="715" height="391" alt="image" src="https://github.com/user-attachments/assets/2150c6d8-b378-4193-89ed-ce7b12437264" />
 
-![[局部截取_20261211_015426.png]]
+<img width="720" height="389" alt="image" src="https://github.com/user-attachments/assets/6a751fc9-5832-4927-9523-de0d3a4b132b" />
 
 整个过程主要在编译期完成，不需要在运行时判断参数究竟是左值还是右值，也不会因为转发本身产生对象拷贝。
 
@@ -702,7 +702,7 @@ int main()
 
 两次调用同一个模板函数，却可以根据实参类型自动选择拷贝构造或者移动构造。
 
-![[局部截取_20261211_015439.png]]
+<img width="741" height="385" alt="image" src="https://github.com/user-attachments/assets/ebd725cd-50ab-410b-a66e-b7f0fe5eec54" />
 
 以上是拥有可转移堆内存资源的对象的概念示意。实际移动行为取决于类型的实现，例如短字符串优化可能不涉及堆内存所有权转移。
 
@@ -892,7 +892,7 @@ DamageList.Emplace(
 
 两种方式的区别：
 
-![[局部截取_20261211_015504.png]]
+<img width="742" height="213" alt="image" src="https://github.com/user-attachments/assets/0339fda6-a497-4cd1-9153-5f4df2945af9" />
 
 `Emplace` 的核心思想是：
 
@@ -1259,7 +1259,7 @@ int& && → int&
 
 # **十二、核心知识点总结**
 
-![[局部截取_20261211_015520.png]]
+<img width="738" height="673" alt="image" src="https://github.com/user-attachments/assets/01b09ff6-e92a-49fb-8168-f312ff7c23c2" />
 
 最后记住下面四种最常用的 C++ 参数传递方式：
 
