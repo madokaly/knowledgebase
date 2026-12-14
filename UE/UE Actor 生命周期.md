@@ -21,6 +21,8 @@ Actor 主要有以下几种创建方式：
 
 <img width="578" height="1117" alt="image" src="https://github.com/user-attachments/assets/8d6e2ab3-380f-49d1-a6cf-c191a52130c1" />
 
+<img width="1164" height="1541" alt="image" src="https://github.com/user-attachments/assets/92efc8c4-f1c8-4b74-a607-3af44961ce70" />
+
 根据 Epic 官方文档，Actor 的不同创建路径最终都会进入相似的游戏初始化流程，但组件注册时机、蓝图构造时机、网络 Actor 的 BeginPlay 时机可能存在差异。因此上图是主流程，而不是所有情况下完全固定的函数调用顺序。
 
 # **二、Actor 生命周期常用函数汇总**
