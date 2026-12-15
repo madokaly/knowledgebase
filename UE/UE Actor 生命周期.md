@@ -1199,6 +1199,8 @@ Epic Developer Community
 
 注意，延迟生成阶段的 Actor 尚未完整初始化，尤其不能假设蓝图构造创建的组件已经存在。
 
+<img width="1219" height="1290" alt="image" src="https://github.com/user-attachments/assets/df1887ae-e4a4-419f-8180-b4ef39efe39f" />
+
 ## **3. 蓝图中的 Expose on Spawn**
 
 ```
