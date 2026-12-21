@@ -1,0 +1,3046 @@
+# 鸣潮类开放世界游戏中，相机拍照系统的实现详解（UE5）
+
+以《鸣潮》《原神》这类开放世界动作游戏为背景，游戏内置的拍照系统（Photo Mode）涉及相机系统、动画系统、渲染管线、后处理、GPU 数据回读、图片编码以及游戏状态管理等多个模块。
+
+《鸣潮》官方公布的拍照功能已经包括手持拍摄、自拍、无人机视角、点击对焦、镜头模板、角色光照、天气调整、植被风向、照片边框和滤镜等。[Wuthering Waves](https://mc.kurogames.com/main/news/detail/5569?utm_source=chatgpt.com)
+
+下面以 **UE5 商业动作游戏客户端的实现方案**进行讲解。由于《鸣潮》没有公开完整的拍照系统源码，具体架构和代码属于可复用的技术设计。
+
+重点会深入讲解以下内容。
+
+- 自由相机、环绕相机、自拍相机
+- 相机旋转、平移、缩放的数学原理
+- 相机碰撞与防穿墙
+- 游戏暂停后如何继续移动相机
+- 战斗动作定格、表情、角色看向镜头
+- 景深、光圈、焦距、点击对焦
+- 滤镜、角色补光、天气调整
+- 隐藏 UI 与高清截图
+- RenderTarget、GPU 回读、异步保存
+- 联机拍照与拍照任务判定
+- 性能优化及高频面试题
+
+---
+
+# 一、拍照系统整体架构
+
+## 1.1 功能模块划分
+
+| 模块 | 英文名称 | 主要作用 |
+|---|---|---|
+| 拍照管理器 | PhotoModeManager | 管理拍照生命周期 |
+| 拍照相机 | PhotoCamera | 控制位置、旋转、镜头 |
+| 输入控制 | InputController | 接管鼠标、键盘、手柄、触摸输入 |
+| 角色控制 | CharacterController | 动作、表情、视线、显隐 |
+| 时间控制 | TimeController | 暂停、慢动作、动作定格 |
+| 后处理控制 | PostProcessController | 景深、滤镜、曝光 |
+| 环境控制 | EnvironmentController | 时间、天气、光照 |
+| 拍照界面 | PhotoWidget | 参数调节、构图辅助线 |
+| 图像捕获 | PhotoCapture | 获取最终渲染图像 |
+| 图片保存 | PhotoSaveManager | 编码、保存、相册管理 |
+
+整体架构可以设计为：
+
+```mermaid
+flowchart TD
+    A["玩家进入拍照模式"] --> B["PhotoModeManager<br/>拍照管理器"]
+    B --> C["相机与输入控制"]
+    B --> D["角色与时间控制"]
+    B --> E["环境与后处理"]
+    B --> F["拍照 UI"]
+
+    C --> G["计算最终相机视角"]
+    D --> H["更新角色表现"]
+    E --> I["更新渲染参数"]
+
+    G --> J["UE 渲染管线"]
+    H --> J
+    I --> J
+
+    J --> K["游戏画面"]
+    F --> K
+
+    K --> L["按下快门"]
+    L --> M["获取无 UI 图像"]
+    M --> N["裁剪、边框、水印"]
+    N --> O["图片编码与保存"]
+    O --> P["照片预览"]
+```
+
+## 1.2 UE5 中使用的核心类
+
+| UE5 类 | 中文解释 | 用途 |
+|---|---|---|
+| `ULocalPlayerSubsystem` | 本地玩家子系统 | 管理本地拍照模式 |
+| `APlayerController` | 玩家控制器 | 切换相机、管理输入 |
+| `APlayerCameraManager` | 玩家相机管理器 | 计算最终相机视角 |
+| `ACameraActor` | 相机 Actor | 独立拍照相机 |
+| `UCameraComponent` | 相机组件 | 基础相机参数 |
+| `ACineCameraActor` | 电影相机 Actor | 高级摄影功能 |
+| `UCineCameraComponent` | 电影相机组件 | 焦距、光圈、对焦 |
+| `USpringArmComponent` | 弹簧臂组件 | 环绕、距离、碰撞 |
+| `USceneCaptureComponent2D` | 场景捕获组件 | 独立渲染图像 |
+| `UTextureRenderTarget2D` | 二维渲染目标 | 保存 GPU 渲染结果 |
+| `FPostProcessSettings` | 后处理参数 | 景深、曝光、调色 |
+| `FScreenshotRequest` | 截图请求 | 获取主视口截图 |
+| `FRHIGPUTextureReadback` | GPU 纹理回读 | 异步获取像素数据 |
+| `FImageWriteTask` | 图片写入任务 | 后台编码和保存 |
+
+对于商业项目，我比较推荐使用 `ULocalPlayerSubsystem` 管理拍照模式，因为拍照通常属于本地玩家功能，生命周期也适合跟随本地玩家。
+
+---
+
+# 二、进入拍照模式的实现
+
+## 2.1 正常游戏相机与拍照相机
+
+正常战斗模式下，相机可能受到很多系统控制。
+
+例如：
+
+- 角色移动跟随
+- 锁定敌人
+- 技能镜头
+- Camera Shake（相机震动）
+- Camera Lag（相机延迟）
+- 受击震动
+- 自动回正
+- 战斗 FOV 调整
+- 过场动画
+
+如果直接修改原来的战斗相机，容易出现多个系统同时修改相机参数的问题。
+
+因此，可以创建一个独立的拍照相机。
+
+```mermaid
+flowchart TD
+    A["PlayerController"] --> B["PlayerCameraManager"]
+
+    B --> C{"当前相机模式"}
+
+    C -->|正常游戏| D["战斗相机"]
+    C -->|拍照模式| E["拍照相机"]
+    C -->|剧情播放| F["剧情相机"]
+
+    D --> G["角色跟随与锁定"]
+    E --> H["自由运镜与摄影参数"]
+    F --> I["Sequencer"]
+
+    G --> J["最终 POV"]
+    H --> J
+    I --> J
+
+    J --> K["FSceneView"]
+    K --> L["渲染画面"]
+```
+
+---
+
+## 2.2 UE5 相机底层调用关系
+
+UE5 传统相机框架中的典型调用关系如下，省略了一些分支。
+
+```cpp
+APlayerController::UpdateCameraManager()
+    ↓
+APlayerCameraManager::UpdateCamera()
+    ↓
+APlayerCameraManager::DoUpdateCamera()
+    ↓
+APlayerCameraManager::UpdateViewTarget()
+    ↓
+APlayerCameraManager::UpdateViewTargetInternal()
+    ↓
+AActor::CalcCamera()
+    ↓
+UCameraComponent::GetCameraView()
+    ↓
+FMinimalViewInfo
+    ↓
+相机混合、CameraModifier 等处理
+    ↓
+最终 CameraCache
+    ↓
+ULocalPlayer::CalcSceneView()
+    ↓
+构建 FSceneView
+    ↓
+渲染场景
+```
+
+其中最重要的数据结构之一是 `FMinimalViewInfo`。
+
+```cpp
+// 简化结构，仅保留拍照相关字段
+struct FMinimalViewInfo
+{
+    FVector Location;        // 相机世界坐标
+
+    FRotator Rotation;       // 相机旋转
+
+    float FOV;               // 视场角
+
+    float AspectRatio;       // 宽高比
+
+    float PostProcessBlendWeight; // 后处理混合权重
+
+    FPostProcessSettings PostProcessSettings;
+};
+```
+
+`PlayerCameraManager` 负责管理当前 ViewTarget（观察目标），计算、混合相机视角，最终向渲染系统提供相机信息。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/cameras-in-unreal-engine?lang=zh-CN\&utm_source=chatgpt.com)
+
+因此，拍照系统可以通过控制最终相机的 POV（Point of View，观察视角）实现绝大部分镜头功能。
+
+---
+
+## 2.3 进入拍照模式的 C++ 实现
+
+下面是核心逻辑示例，省略项目相关的类声明及错误处理，后续代码同样作为实现参考，未在具体 UE 工程中编译。
+
+```cpp
+void UPhotoModeSubsystem::EnterPhotoMode()
+{
+    // 防止重复进入
+    if (bIsPhotoMode)
+    {
+        return;
+    }
+
+    APlayerController* PC = GetLocalPlayer()
+        ->GetPlayerController(GetWorld());
+
+    if (!PC || !PC->PlayerCameraManager)
+    {
+        return;
+    }
+
+    // 保存原来的相机目标
+    OriginalViewTarget = PC->GetViewTarget();
+
+    // 获取当前最终相机位置和旋转
+    FVector CameraLocation;
+    FRotator CameraRotation;
+
+    PC->GetPlayerViewPoint(
+        CameraLocation,
+        CameraRotation
+    );
+
+    // 创建本地拍照相机
+    PhotoCamera = GetWorld()->SpawnActor<ACineCameraActor>(
+        CameraLocation,
+        CameraRotation
+    );
+
+    if (!PhotoCamera)
+    {
+        return;
+    }
+
+    // 复制当前游戏相机视场角，减小切换时的画面跳变
+    PhotoCamera->GetCineCameraComponent()
+        ->SetFieldOfView(
+            PC->PlayerCameraManager->GetFOVAngle()
+        );
+
+    // 切换到拍照相机
+    PC->SetViewTargetWithBlend(
+        PhotoCamera,
+        0.25f,
+        VTBlend_Cubic
+    );
+
+    // 以下属于项目自定义逻辑
+    EnablePhotoInput();
+
+    HideGameplayUI();
+
+    DisableCombatCameraModifiers();
+
+    ShowPhotoWidget();
+
+    bIsPhotoMode = true;
+}
+```
+
+这里有一个比较重要的设计。
+
+**切换 ViewTarget 不需要改变玩家所控制的 Pawn。**
+
+```cpp
+PC->SetViewTargetWithBlend(PhotoCamera, 0.25f);
+```
+
+玩家仍然控制原来的 Character，只是观察世界的相机发生变化。
+
+这样可以避免重新 Possess（控制 Pawn）引起的角色控制权、输入、网络同步和 GAS 初始化等问题。
+
+如果项目本身已经有完善的 Camera Mode（相机模式）管理体系，也可以直接增加一个 `PhotoCameraMode`，通过相机模式栈进行切换。
+
+---
+
+# 三、自由相机与环绕相机如何实现
+
+这是拍照系统最核心的功能之一。
+
+一般需要支持四种相机模式。
+
+| 相机模式 | 实现方式 |
+|---|---|
+| 环绕相机 | 围绕角色中心旋转 |
+| 自由相机 | 在限定空间自由移动 |
+| 自拍相机 | 相机位于角色前方，朝向角色 |
+| 手持相机 | 相机跟随角色移动 |
+
+---
+
+## 3.1 环绕相机的数学原理
+
+假设角色的中心点为 `Pivot`（旋转中心）。
+
+相机需要维护三个主要参数。
+
+```cpp
+float Yaw;       // 水平旋转角度
+
+float Pitch;     // 上下俯仰角度
+
+float Distance;  // 与旋转中心的距离
+```
+
+UE 坐标系中：
+
+- X 轴向前
+- Y 轴向右
+- Z 轴向上
+
+根据相机旋转得到前向向量。
+
+\[
+Forward=
+\begin{bmatrix}
+\cos Pitch\cos Yaw\\
+\cos Pitch\sin Yaw\\
+\sin Pitch
+\end{bmatrix}
+\]
+
+相机位置为：
+
+\[
+\boxed{CameraPos=Pivot-Forward\times Distance}
+\]
+
+这就是最基础的第三人称环绕相机原理。
+
+### C++ 实现
+
+```cpp
+void APhotoCamera::UpdateOrbitCamera()
+{
+    // 限制俯仰角，防止镜头翻转
+    Pitch = FMath::Clamp(
+        Pitch,
+        -80.0f,
+        80.0f
+    );
+
+    // 限制相机距离，单位厘米
+    Distance = FMath::Clamp(
+        Distance,
+        50.0f,
+        1500.0f
+    );
+
+    // 构建相机旋转
+    FRotator CameraRotation(
+        Pitch,
+        Yaw,
+        Roll
+    );
+
+    // 获取相机前方向量
+    FVector Forward =
+        CameraRotation.Vector();
+
+    // 根据中心点计算目标位置
+    FVector CameraLocation =
+        Pivot - Forward * Distance;
+
+    SetActorLocationAndRotation(
+        CameraLocation,
+        CameraRotation
+    );
+}
+```
+
+当玩家拖动鼠标时：
+
+```cpp
+void APhotoCamera::OnRotate(FVector2D Input)
+{
+    // 鼠标左右移动
+    Yaw += Input.X * RotateSensitivity;
+
+    // 鼠标上下移动
+    Pitch += Input.Y * RotateSensitivity;
+}
+```
+
+当玩家滚动鼠标滚轮时：
+
+```cpp
+void APhotoCamera::OnZoom(float Input)
+{
+    Distance -= Input * ZoomSpeed;
+}
+```
+
+注意鼠标位移通常已经是这一帧累计的位移量，手柄摇杆输入则通常代表旋转速度，需要乘以 `DeltaTime`。
+
+---
+
+## 3.2 为什么拍照时可以把角色放在画面左边或右边？
+
+因为相机的旋转中心不一定和角色中心完全重合。
+
+我们可以增加一个构图偏移。
+
+```cpp
+FVector PanOffset;
+```
+
+通过相机的右向量和上向量移动旋转中心。
+
+```cpp
+void APhotoCamera::PanCamera(FVector2D Input)
+{
+    FVector Right = GetActorRightVector();
+
+    FVector Up = GetActorUpVector();
+
+    // 沿屏幕水平方向移动
+    PanOffset += Right * Input.X * PanSpeed;
+
+    // 沿屏幕垂直方向移动
+    PanOffset += Up * Input.Y * PanSpeed;
+
+    // 更新真正的旋转中心
+    Pivot = CharacterCenter + PanOffset;
+}
+```
+
+这样就可以支持：
+
+- 三分法构图
+- 人物靠左
+- 人物靠右
+- 半身照
+- 特写
+- 多人合影
+
+进一步优化时，平移速度还应该根据相机距离和 FOV 变化，保证远景和近景下的屏幕拖动手感一致。
+
+---
+
+## 3.3 自由相机如何实现？
+
+自由相机类似于 UE 编辑器中的飞行相机，可以独立于角色移动。
+
+```cpp
+void APhotoCamera::UpdateFreeCamera(
+    float DeltaTime)
+{
+    FVector Forward =
+        GetActorForwardVector();
+
+    FVector Right =
+        GetActorRightVector();
+
+    FVector Up =
+        FVector::UpVector;
+
+    // 将输入转换为世界空间移动方向
+    FVector MoveDirection =
+        Forward * MoveInput.X +
+        Right   * MoveInput.Y +
+        Up      * MoveInput.Z;
+
+    // 限制对角线移动速度
+    MoveDirection =
+        MoveDirection.GetClampedToMaxSize(1.0f);
+
+    FVector NewLocation =
+        GetActorLocation() +
+        MoveDirection * MoveSpeed * DeltaTime;
+
+    // 限制最大活动范围
+    FVector Offset =
+        NewLocation - OriginLocation;
+
+    Offset = Offset.GetClampedToMaxSize(
+        MaxMoveRadius
+    );
+
+    NewLocation = OriginLocation + Offset;
+
+    // 实际项目还需要执行相机碰撞检测
+    SetActorLocation(NewLocation);
+}
+```
+
+为什么开放世界游戏通常会限制拍照相机移动距离？
+
+主要有以下原因。
+
+- 防止相机穿过未开放区域。
+- 防止相机看到未加载的场景。
+- 防止远处低精度模型影响画面。
+- 避免玩家利用拍照功能观察隐藏怪物。
+- 控制 World Partition（世界分区）的资源加载成本。
+- 限制联机模式下的信息获取范围。
+
+对于无人机远距离拍摄，还需要考虑是否创建额外的场景流送源，并设置独立的内存预算。
+
+---
+
+# 四、相机缩放的两种实现方式
+
+这是游戏相机和摄影系统中非常重要的知识点，也是面试容易深入追问的地方。
+
+## 4.1 改变相机距离
+
+例如：
+
+```cpp
+Distance = 500.0f;
+```
+
+变成：
+
+```cpp
+Distance = 200.0f;
+```
+
+相机实际向角色靠近。
+
+这种方式叫作 Dolly（相机推拉）。
+
+## 4.2 改变 FOV
+
+FOV（Field of View，视场角）决定相机能够观察到的范围。
+
+```cpp
+CameraComponent->SetFieldOfView(90.0f);
+```
+
+修改为：
+
+```cpp
+CameraComponent->SetFieldOfView(30.0f);
+```
+
+相机保持原来的位置，画面发生放大。
+
+这种方式属于镜头变焦。
+
+## 4.3 两者有什么区别？
+
+| 对比项 | 改变相机距离 | 改变 FOV |
+|---|---|---|
+| 相机位置 | 改变 | 保持不变 |
+| 物体透视关系 | 改变 | 保持不变 |
+| 前景与背景相对大小 | 改变 | 保持不变 |
+| 相机碰撞 | 需要重新计算 | 通常无需移动碰撞 |
+| 适用场景 | 自由运镜、环绕 | 镜头焦距调节 |
+
+可以切换下面三种镜头，特别观察角色身后塔的大小。
+
+
+
+
+
+
+
+当相机后退，同时缩小 FOV，角色可以保持相同的画面大小，而远处的背景会显得更大。这就是摄影中常见的长焦压缩效果。
+
+### 底层数学原理
+
+透视投影中，物体在屏幕上的高度近似为：
+
+\[
+H_{screen}
+=
+\frac{H_{world}}{Z}
+\cdot
+\frac{H_{viewport}}
+{2\tan(FOV_y/2)}
+\]
+
+其中：
+
+- \(H_{world}\) 为物体实际高度。
+- \(Z\) 为物体在相机前向轴上的深度。
+- \(H_{viewport}\) 为视口高度。
+- \(FOV_y\) 为垂直视场角。
+
+假设想让角色屏幕大小保持不变，就需要满足：
+
+\[
+D_1\tan(FOV_1/2)
+=
+D_2\tan(FOV_2/2)
+\]
+
+因此可以实现自动调整拍摄距离。
+
+```cpp
+float NewDistance =
+    OldDistance *
+    FMath::Tan(
+        FMath::DegreesToRadians(OldFOV * 0.5f)
+    )
+    /
+    FMath::Tan(
+        FMath::DegreesToRadians(NewFOV * 0.5f)
+    );
+```
+
+这个公式假设使用同一方向的 FOV、相同画幅，并且角色位于相机前方。
+
+商业项目可以利用这个功能实现一键切换人像镜头、广角镜头、长焦镜头等预设。
+
+---
+
+# 五、相机如何防止穿墙？
+
+假设玩家站在墙边，拍照时不断旋转相机。
+
+如果直接设置相机位置，就有可能进入墙体内部，甚至看到建筑背面。
+
+## 5.1 使用 Sphere Sweep（球形扫掠）
+
+通常可以从角色中心向目标相机位置发射一个球形扫掠检测。
+
+```mermaid
+flowchart TD
+    A["计算理想相机位置"] --> B["从旋转中心执行球形扫掠"]
+    B --> C{"是否碰到障碍物"}
+    C -->|没有| D["使用理想相机位置"]
+    C -->|碰到| E["获取球体接触时的中心位置"]
+    E --> F["缩短相机距离"]
+    D --> G["更新最终相机"]
+    F --> G
+```
+
+```cpp
+FVector APhotoCamera::SolveCameraCollision(
+    FVector Start,
+    FVector DesiredLocation)
+{
+    FHitResult Hit;
+
+    FCollisionQueryParams Params;
+
+    // 忽略被拍摄角色
+    Params.AddIgnoredActor(TargetCharacter);
+
+    // 忽略相机自身
+    Params.AddIgnoredActor(this);
+
+    // 相机碰撞球半径，单位厘米
+    const float Radius = 12.0f;
+
+    bool bHit = GetWorld()->SweepSingleByChannel(
+        Hit,
+        Start,
+        DesiredLocation,
+        FQuat::Identity,
+        ECC_Camera,
+        FCollisionShape::MakeSphere(Radius),
+        Params
+    );
+
+    if (bHit)
+    {
+        if (Hit.bStartPenetrating)
+        {
+            // 起点已经在障碍物内部
+            // 实际项目可以执行穿透修正
+            return LastSafeLocation;
+        }
+
+        // 球体发生碰撞时的安全中心位置
+        return Hit.Location;
+    }
+
+    return DesiredLocation;
+}
+```
+
+这里需要特别注意 `Hit.Location` 和 `Hit.ImpactPoint` 的区别。
+
+- `Hit.Location` 表示扫掠形状发生碰撞时可以放置的中心位置。
+- `Hit.ImpactPoint` 表示障碍物表面的实际接触点。
+
+球形扫掠通常使用 `Hit.Location` 作为相机位置。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/Engine/Kismet/UGameplayStatics/MakeHitResult?application_version=5.5\&utm_source=chatgpt.com)
+
+## 5.2 为什么不用普通射线检测？
+
+普通 LineTrace（射线检测）只检测一条线。
+
+可能出现相机中心没有碰到墙壁，但是相机近裁剪面的边缘已经穿过墙壁的情况。
+
+Sphere Sweep 可以覆盖一定的空间范围，降低相机穿模概率。
+
+UE 自带的 `USpringArmComponent` 也提供类似的相机碰撞功能。
+
+```cpp
+SpringArm->bDoCollisionTest = true;
+
+SpringArm->ProbeSize = 12.0f;
+
+SpringArm->ProbeChannel = ECC_Camera;
+```
+
+商业项目还会进一步处理：
+
+- 碰墙时快速缩短相机距离。
+- 离开墙壁时平滑恢复距离。
+- 自由相机从上一帧安全位置扫掠到下一帧位置。
+- 防止快速旋转镜头穿过薄墙。
+- 对过近的角色、植被执行透明化处理。
+
+---
+
+# 六、为什么游戏暂停了，相机还可以移动？
+
+这是拍照模式中非常值得深入理解的一个问题。
+
+假设角色正在释放技能，玩家突然进入拍照模式。
+
+此时可能需要：
+
+- 角色停止运动。
+- 怪物停止运动。
+- 技能特效停留在当前状态。
+- 衣服和头发保持当前姿态。
+- 相机仍然可以旋转。
+- UI 仍然可以操作。
+- 景深和滤镜仍然可以调节。
+
+这里需要区分两种时间。
+
+## 6.1 Game Time 与 Real Time
+
+| 时间类型 | 中文解释 | 游戏暂停时 |
+|---|---|---|
+| Game Time | 游戏逻辑时间 | 通常停止 |
+| Real Time | 真实时间 | 继续推进 |
+| World Delta Seconds | 世界逻辑帧间隔 | 受暂停、时间膨胀影响 |
+| Real Delta Seconds | 真实帧间隔 | 仍可用于相机和 UI |
+
+---
+
+## 6.2 方案一：暂停整个游戏世界
+
+适合允许暂停的单机玩法。
+
+```cpp
+UGameplayStatics::SetGamePaused(
+    GetWorld(),
+    true
+);
+```
+
+然后允许拍照相机在暂停期间继续 Tick。
+
+```cpp
+APhotoCamera::APhotoCamera()
+{
+    PrimaryActorTick.bCanEverTick = true;
+
+    // 游戏暂停时仍然允许 Tick
+    PrimaryActorTick.bTickEvenWhenPaused = true;
+}
+```
+
+PlayerController 也需要保证相机更新链能够继续执行。
+
+```cpp
+// 允许暂停期间执行完整的控制器更新
+PC->bShouldPerformFullTickWhenPaused = true;
+
+// 告诉渲染系统，暂停时相机仍可能发生移动
+GetWorld()->bIsCameraMoveableWhenPaused = true;
+```
+
+并在 Enhanced Input（增强输入系统）中，让拍照所需的 Input Action 支持暂停时触发。
+
+```cpp
+PhotoRotateAction->bTriggerWhenPaused = true;
+```
+
+`bIsCameraMoveableWhenPaused` 主要用于解决暂停期间相机移动导致的时序抗锯齿、运动模糊等表现问题。[Tom Looman](https://tomlooman.com/unreal-engine-moving-camera-paused/?utm_source=chatgpt.com)
+
+### 一个常见问题
+
+虽然 Actor 可以执行 Tick，但是传入的 `DeltaTime` 可能为 0。
+
+```cpp
+void APhotoCamera::Tick(float DeltaTime)
+{
+    Super::Tick(DeltaTime);
+
+    // 这里的 DeltaTime 在暂停期间可能为 0
+    Location += Speed * DeltaTime;
+}
+```
+
+可以改用真实时间间隔。
+
+```cpp
+void APhotoCamera::Tick(float DeltaTime)
+{
+    Super::Tick(DeltaTime);
+
+    const double Now =
+        FPlatformTime::Seconds();
+
+    // 使用真实时间计算帧间隔
+    const float RealDeltaTime =
+        FMath::Clamp(
+            static_cast<float>(Now - LastRealTime),
+            0.0f,
+            0.05f
+        );
+
+    LastRealTime = Now;
+
+    UpdateFreeCamera(RealDeltaTime);
+}
+```
+
+进入拍照模式时需要初始化 `LastRealTime`。
+
+另外，如果使用相机混合过渡，应先完成混合再暂停，或者让混合过程使用能够继续推进的时间。
+
+---
+
+## 6.3 方案二：局部冻结游戏对象
+
+对于功能丰富的开放世界项目，可以增加独立的时间控制模块。
+
+```mermaid
+flowchart TD
+    A["拍照时间管理器"] --> B["角色动画"]
+    A --> C["AI 与移动"]
+    A --> D["粒子与物理"]
+    A --> E["相机与界面"]
+
+    B --> F["冻结或指定动画时间"]
+    C --> G["按照玩法规则暂停"]
+    D --> H["分别控制模拟"]
+    E --> I["真实时间更新"]
+```
+
+例如：
+
+```cpp
+// 暂停骨骼动画
+CharacterMesh->bPauseAnims = true;
+
+// 暂停布料模拟
+CharacterMesh->SuspendClothingSimulation();
+
+// 暂停 Niagara 特效
+NiagaraComponent->SetPaused(true);
+```
+
+但是要注意，骨骼动画、布料、Niagara、材质动画都可能有自己的时间来源。
+
+仅执行：
+
+```cpp
+CharacterMesh->bPauseAnims = true;
+```
+
+无法保证完整的战斗画面都被冻结。
+
+尤其是以下内容：
+
+- 材质中的 Time 节点
+- 技能溶解效果
+- GPU 粒子
+- 武器拖尾
+- 物理模拟
+- 植被风场
+- 水面动画
+
+因此，复杂项目可以为可控的表现系统提供统一的拍照时间参数。
+
+---
+
+# 七、战斗动作定格、角色姿势和表情如何实现？
+
+这是鸣潮类动作游戏拍照系统里比较有技术含量的部分。
+
+## 7.1 如何定格角色当前动作？
+
+假设角色正在播放一个攻击动画。
+
+```text
+0.00s    开始攻击
+
+0.20s    抬起武器
+
+0.45s    挥刀
+
+0.60s    攻击命中
+
+0.90s    收刀
+```
+
+玩家希望停留在 0.45 秒挥刀的瞬间。
+
+可以使用以下几种方式。
+
+### 方法一：暂停动画
+
+```cpp
+USkeletalMeshComponent* Mesh =
+    Character->GetMesh();
+
+Mesh->bPauseAnims = true;
+```
+
+优点是实现简单。
+
+缺点是暂停整个动画更新后，额外的表情、LookAt、IK 等动画逻辑可能无法正常继续计算。
+
+---
+
+### 方法二：Pose Snapshot（姿势快照）
+
+UE 的动画系统支持保存当前骨骼姿势。
+
+```cpp
+UAnimInstance* AnimInstance =
+    Character->GetMesh()->GetAnimInstance();
+
+if (AnimInstance)
+{
+    // 保存当前骨骼姿势
+    AnimInstance->SavePoseSnapshot(
+        TEXT("PhotoPose")
+    );
+}
+```
+
+在 AnimGraph（动画图）中读取该快照。
+
+```mermaid
+flowchart TD
+    A["正常移动状态机"] --> C{"是否进入拍照模式"}
+    B["PhotoPose<br/>姿势快照"] --> C
+
+    C -->|正常| D["正常战斗姿势"]
+    C -->|拍照| E["被冻结的身体姿势"]
+
+    E --> F["表情动画"]
+    F --> G["头部 LookAt"]
+    G --> H["眼球控制"]
+
+    D --> I["最终动画姿势"]
+    H --> I
+```
+
+该方案可以继续运行动画图，同时让身体保持固定姿势。
+
+需要注意，Pose Snapshot 保存的是对应 LOD 下的骨骼姿势，缺失的骨骼在更高精度 LOD 中可能使用参考姿势。拍照时突然拉近镜头，需要关注这个问题。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/animation-pose-snapshot-in-unreal-engine?utm_source=chatgpt.com)
+
+此外，姿势快照不会自动保存完整的粒子、材质和布料模拟状态。
+
+---
+
+### 方法三：Sequence Evaluator（动画序列求值器）
+
+这种方式非常适合实现拍照模式中的动作进度条。
+
+假设一个攻击动画时长为 2 秒。
+
+玩家通过滑动 UI，将动画进度调节到 65%。
+
+```cpp
+float AnimationTime =
+    AnimationLength * NormalizedTime;
+
+// 2.0 × 0.65 = 1.3 秒
+```
+
+动画蓝图中使用 `Sequence Evaluator`，通过 `Explicit Time`（指定时间）直接采样动画。
+
+```cpp
+// 伪代码
+PhotoSequenceEvaluator.ExplicitTime =
+    PhotoAnimationTime;
+```
+
+这样就可以实现：
+
+- 拖动动画进度条
+- 定格任意动作
+- 慢速播放
+- 正向、反向观察动作
+- 精确选择拍照时机
+
+启用 `Teleport to Explicit Time` 后，Sequence Evaluator 可以直接跳转采样，避免正常时间推进产生的 Notify 和 Root Motion 提取。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/AnimGraphRuntime/AnimNodes/FAnimNode_SequenceEvaluator/GetTeleportToExp-?application_version=5.5\&utm_source=chatgpt.com)
+
+### 为什么这一点特别重要？
+
+因为正常战斗动画中可能包含：
+
+```cpp
+AnimNotify_StartAttack();
+
+AnimNotify_ApplyDamage();
+
+AnimNotify_SpawnProjectile();
+
+AnimNotify_ConsumeStamina();
+```
+
+如果玩家反复拖动动画进度条，错误触发这些 Notify，就可能重复产生伤害、特效或消耗。
+
+所以拍照动作应该尽可能使用独立的表现逻辑，避免修改真实战斗状态。
+
+---
+
+## 7.2 角色表情如何实现？
+
+常见的方式是 Morph Target（变形目标），也称 Blend Shape（混合形状）。
+
+它的原理是保存基础模型与目标表情模型之间的顶点偏移。
+
+假设：
+
+- \(P_0\) 为基础顶点位置。
+- \(\Delta P_i\) 为某个表情的顶点偏移。
+- \(w_i\) 为表情权重。
+
+最终顶点位置为：
+
+\[
+P_{final}=P_0+\sum_iw_i\Delta P_i
+\]
+
+例如：
+
+```cpp
+// 微笑
+Mesh->SetMorphTarget(
+    TEXT("Smile"),
+    1.0f
+);
+
+// 眨眼
+Mesh->SetMorphTarget(
+    TEXT("EyeBlink"),
+    0.8f
+);
+
+// 惊讶
+Mesh->SetMorphTarget(
+    TEXT("Surprise"),
+    0.5f
+);
+```
+
+UE 支持通过 Morph Target 混合角色面部表情。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/fbx-morph-target-pipeline-in-unreal-engine?utm_source=chatgpt.com)
+
+实际二次元游戏还可能结合：
+
+- 面部骨骼动画
+- 材质贴图切换
+- 嘴型贴图
+- 眼睛 UV 偏移
+- 动画曲线
+- Control Rig（控制绑定）
+
+如果动画蓝图也在持续写入同名表情曲线，就需要统一管理表情权重，避免被下一帧覆盖。
+
+---
+
+## 7.3 角色如何始终看向镜头？
+
+使用 LookAt（注视目标）算法。
+
+首先获取角色头部和相机的位置。
+
+```cpp
+FVector HeadLocation =
+    Mesh->GetSocketLocation(TEXT("head"));
+
+FVector CameraLocation =
+    PhotoCamera->GetActorLocation();
+```
+
+计算头部指向相机的方向。
+
+```cpp
+FVector LookDirection =
+    (CameraLocation - HeadLocation)
+    .GetSafeNormal();
+```
+
+转换为角色局部空间。
+
+```cpp
+FVector LocalDirection =
+    Character->GetActorTransform()
+    .InverseTransformVectorNoScale(
+        LookDirection
+    );
+
+FRotator LookRotation =
+    LocalDirection.Rotation();
+```
+
+限制最大旋转角度。
+
+```cpp
+LookRotation.Yaw = FMath::Clamp(
+    LookRotation.Yaw,
+    -65.0f,
+    65.0f
+);
+
+LookRotation.Pitch = FMath::Clamp(
+    LookRotation.Pitch,
+    -35.0f,
+    35.0f
+);
+```
+
+然后通过动画蓝图中的 Look At、Transform Modify Bone 或 Control Rig 修改骨骼。
+
+商业项目通常会把旋转分配给多个骨骼。
+
+例如：
+
+```cpp
+// 示例权重
+SpineRotation = LookRotation * 0.2f;
+
+NeckRotation  = LookRotation * 0.3f;
+
+HeadRotation  = LookRotation * 0.5f;
+```
+
+实际处理时还需要转换到对应骨骼使用的空间，考虑父子骨骼关系以及模型自身的朝向轴。
+
+当相机移动到角色背后时，可以逐渐降低注视权重，避免出现头部旋转异常。
+
+---
+
+## 7.4 自拍模式如何实现？
+
+自拍模式可以通过在角色前方设置相机，并配合专用姿势动画实现。
+
+```cpp
+FVector HeadLocation =
+    Mesh->GetSocketLocation(TEXT("head"));
+
+FVector Forward =
+    Character->GetActorForwardVector();
+
+FVector Right =
+    Character->GetActorRightVector();
+
+FVector CameraLocation =
+    HeadLocation
+    + Forward * 80.0f
+    + Right * 25.0f
+    + FVector::UpVector * 15.0f;
+
+FRotator CameraRotation =
+    (HeadLocation - CameraLocation)
+    .Rotation();
+
+PhotoCamera->SetActorLocationAndRotation(
+    CameraLocation,
+    CameraRotation
+);
+```
+
+再配合自拍动作、手势、表情、手臂 IK，就能形成自拍效果。
+
+相机还可以跟随手部 Socket，但通常需要过滤一部分手部动画抖动，否则画面容易产生过度晃动。
+
+---
+
+# 八、景深、光圈、焦距、点击对焦的实现
+
+这是拍照系统中最核心的渲染功能之一。
+
+UE5 可以通过 `UCineCameraComponent` 实现电影级摄影参数控制。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/cinematic-cameras-in-unreal-engine?lang=en-US\&utm_source=chatgpt.com)
+
+## 8.1 焦距 Focal Length
+
+焦距影响相机的视场角。
+
+\[
+FOV_x=2\arctan\left(\frac{SensorWidth}{2f}\right)
+\]
+
+其中：
+
+- `SensorWidth` 为传感器宽度。
+- \(f\) 为焦距。
+
+假设传感器宽度为 36mm。
+
+| 焦距 | 水平 FOV | 常见效果 |
+|---|---:|---|
+| 16mm | 96.7° | 超广角 |
+| 24mm | 73.7° | 风景 |
+| 35mm | 54.4° | 环境人像 |
+| 50mm | 39.6° | 标准人像 |
+| 85mm | 23.9° | 人物特写 |
+| 135mm | 15.2° | 远距离长焦 |
+
+```cpp
+UCineCameraComponent* CineCamera =
+    PhotoCamera->GetCineCameraComponent();
+
+// 设置 85mm 焦距
+CineCamera->SetCurrentFocalLength(85.0f);
+```
+
+---
+
+## 8.2 光圈 Aperture
+
+光圈通常使用 F-Stop（光圈值）表示。
+
+\[
+N=\frac{f}{D}
+\]
+
+- \(N\) 为光圈值。
+- \(f\) 为焦距。
+- \(D\) 为入瞳直径。
+
+其他条件相同时，光圈值越小，景深通常越浅，背景虚化越明显。
+
+```cpp
+// 大光圈，适合背景虚化
+CineCamera->SetCurrentAperture(1.8f);
+
+// 小光圈，适合风景
+CineCamera->SetCurrentAperture(8.0f);
+```
+
+如果开启了物理相机曝光，光圈变化还可能影响曝光，需要根据产品设计决定是否进行曝光补偿。
+
+---
+
+## 8.3 景深 DOF 的底层原理
+
+DOF（Depth of Field，景深）表示能够保持相对清晰的空间范围。
+
+```mermaid
+flowchart LR
+    A["相机"] --> B["近景区域<br/>虚化"]
+    B --> C["焦平面附近<br/>清晰"]
+    C --> D["远景区域<br/>虚化"]
+```
+
+游戏渲染时，可以利用 Depth Buffer（深度缓冲）判断每个像素对应物体的深度。
+
+例如：
+
+```cpp
+float SceneDepth = 1000.0f;  // 物体深度
+
+float FocusDepth = 300.0f;   // 对焦深度
+```
+
+距离焦平面越远的物体，通常需要更大的模糊半径。
+
+这里涉及一个重要概念。
+
+**CoC 虚化圆，Circle of Confusion，也称弥散圆。**
+
+薄透镜模型下，弥散圆直径可以表示为：
+
+\[
+CoC=
+\frac{f^2|Z-Z_f|}
+{N Z(Z_f-f)}
+\]
+
+其中：
+
+- \(f\) 为焦距。
+- \(N\) 为光圈值。
+- \(Z\) 为当前物体深度。
+- \(Z_f\) 为焦平面深度。
+
+距离与焦距需要使用统一单位。
+
+简化后的渲染流程为：
+
+```mermaid
+flowchart TD
+    A["SceneColor<br/>场景颜色"] --> C["计算每像素 CoC"]
+    B["SceneDepth<br/>场景深度"] --> C
+    C --> D["近景虚化层"]
+    C --> E["清晰区域"]
+    C --> F["远景虚化层"]
+    D --> G["散景采样与模糊"]
+    F --> H["散景采样与模糊"]
+    G --> I["合成最终画面"]
+    E --> I
+    H --> I
+```
+
+UE5 的 Cinematic DOF（电影级景深）还会处理散景形状、前后景遮挡、采样质量等问题，其实现比单纯的高斯模糊复杂很多。[Epic Developer Community](https://dev.epicgames.com/documentation/en-us/unreal-engine/cinematic-depth-of-field-in-unreal-engine?utm_source=chatgpt.com)
+
+---
+
+## 8.4 点击屏幕自动对焦如何实现？
+
+这是非常典型的游戏客户端功能。
+
+假设玩家点击角色的脸，背景立即变得模糊。
+
+实现过程如下。
+
+```mermaid
+flowchart TD
+    A["玩家点击屏幕"] --> B["获取屏幕像素坐标"]
+    B --> C["反投影到世界空间"]
+    C --> D["生成世界空间射线"]
+    D --> E["LineTrace 碰撞检测"]
+    E --> F{"是否命中目标"}
+    F -->|命中| G["计算焦平面深度"]
+    F -->|未命中| H["保持原焦点或远景对焦"]
+    G --> I["修改相机焦点参数"]
+    I --> J["景深重新计算"]
+```
+
+### 第一步：屏幕坐标反投影
+
+UE 提供了 `DeprojectScreenPositionToWorld`。
+
+其作用是将二维屏幕位置转换为世界空间中的射线起点和方向。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/Engine/APlayerController/DeprojectScreenPositionToWorld?utm_source=chatgpt.com)
+
+### 第二步：射线检测并设置焦点
+
+```cpp
+void APhotoCamera::FocusAtScreenPosition(
+    APlayerController* PC,
+    FVector2D ScreenPosition)
+{
+    FVector RayOrigin;
+    FVector RayDirection;
+
+    // 将屏幕坐标转换为世界空间射线
+    if (!PC->DeprojectScreenPositionToWorld(
+        ScreenPosition.X,
+        ScreenPosition.Y,
+        RayOrigin,
+        RayDirection))
+    {
+        return;
+    }
+
+    FVector End =
+        RayOrigin + RayDirection * 100000.0f;
+
+    FHitResult Hit;
+
+    // 检测玩家点击的物体
+    bool bHit = GetWorld()->LineTraceSingleByChannel(
+        Hit,
+        RayOrigin,
+        End,
+        ECC_Visibility
+    );
+
+    if (!bHit)
+    {
+        return;
+    }
+
+    FVector ViewLocation;
+    FRotator ViewRotation;
+
+    PC->GetPlayerViewPoint(
+        ViewLocation,
+        ViewRotation
+    );
+
+    // 计算目标在相机前向轴上的深度
+    float FocusDistance = FVector::DotProduct(
+        Hit.ImpactPoint - ViewLocation,
+        ViewRotation.Vector()
+    );
+
+    if (FocusDistance <= 0.0f)
+    {
+        return;
+    }
+
+    UCineCameraComponent* Camera =
+        GetCineCameraComponent();
+
+    FCameraFocusSettings Settings =
+        Camera->FocusSettings;
+
+    // 使用手动对焦
+    Settings.FocusMethod =
+        ECameraFocusMethod::Manual;
+
+    // UE 中通常使用厘米
+    Settings.ManualFocusDistance = FocusDistance;
+
+    Settings.FocusOffset = 0.0f;
+
+    // 平滑过渡
+    Settings.bSmoothFocusChanges = true;
+
+    Settings.FocusSmoothingInterpSpeed = 8.0f;
+
+    Camera->SetFocusSettings(Settings);
+}
+```
+
+### 为什么这里使用点积计算距离？
+
+因为普通相机的焦平面垂直于相机前方向。
+
+假设目标位于相机前方 300cm、右侧 400cm。
+
+那么欧氏距离为：
+
+\[
+Distance=\sqrt{300^2+400^2}=500cm
+\]
+
+但是目标实际对应的焦平面深度为：
+
+\[
+Depth=300cm
+\]
+
+对于偏离屏幕中心的点击目标，使用前向深度更符合平面焦点模型。
+
+实际项目还应处理 UMG 的 DPI 缩放、黑边、裁剪区域，以及角色胶囊体挡住面部射线的问题。人物对焦可以直接选择眼睛或头部 Socket，从而提高稳定性。
+
+---
+
+# 九、滤镜、美颜、角色补光如何实现？
+
+## 9.1 使用 Post Process Settings
+
+UE5 提供了大量后处理参数。
+
+```cpp
+FPostProcessSettings& PP =
+    Camera->PostProcessSettings;
+
+// 饱和度
+PP.bOverride_ColorSaturation = true;
+
+PP.ColorSaturation =
+    FVector4(1.2f, 1.2f, 1.2f, 1.0f);
+
+// 对比度
+PP.bOverride_ColorContrast = true;
+
+PP.ColorContrast =
+    FVector4(1.1f, 1.1f, 1.1f, 1.0f);
+
+// 暗角
+PP.bOverride_VignetteIntensity = true;
+
+PP.VignetteIntensity = 0.4f;
+
+// 泛光
+PP.bOverride_BloomIntensity = true;
+
+PP.BloomIntensity = 0.8f;
+
+Camera->PostProcessBlendWeight = 1.0f;
+```
+
+可以将这些参数封装为不同的滤镜配置。
+
+例如：
+
+- 日系清新
+- 暖色黄昏
+- 黑白
+- 电影风格
+- 复古胶片
+- 高对比度
+- 冷色夜景
+
+---
+
+## 9.2 使用 LUT 实现滤镜
+
+LUT（Look Up Table，颜色查找表）本质上是一种颜色映射。
+
+输入一个 RGB 颜色，查询 LUT 后获得新的颜色。
+
+例如：
+
+```cpp
+// 示意颜色
+原始颜色 = (0.8, 0.6, 0.4)
+
+映射颜色 = (0.9, 0.7, 0.3)
+```
+
+Shader 简化实现：
+
+```hlsl
+float3 OriginalColor =
+    SceneColor.rgb;
+
+// 查找调色后的结果
+float3 FilterColor =
+    LUTTexture.Sample(
+        LUTSampler,
+        saturate(OriginalColor)
+    ).rgb;
+
+// 根据滤镜强度进行混合
+float3 FinalColor =
+    lerp(
+        OriginalColor,
+        FilterColor,
+        FilterIntensity
+    );
+```
+
+真实项目需要匹配 LUT 的颜色空间、纹理布局和采样坐标。
+
+---
+
+## 9.3 自定义后处理材质
+
+更加特殊的滤镜可以使用 Post Process Material（后处理材质）实现。
+
+例如：
+
+- 黑白
+- 水彩
+- 素描
+- 描边
+- 胶片颗粒
+- 色散
+- 马赛克
+- 局部调色
+
+```cpp
+UMaterialInstanceDynamic* FilterMID =
+    UMaterialInstanceDynamic::Create(
+        FilterMaterial,
+        this
+    );
+
+FilterMID->SetScalarParameterValue(
+    TEXT("Intensity"),
+    0.8f
+);
+
+Camera->AddOrUpdateBlendable(
+    FilterMID,
+    1.0f
+);
+```
+
+UE 支持将后处理材质加入相机或后处理体积的混合列表中，同时需要关注材质位于渲染管线的哪个阶段，尤其是 Tonemapping（色调映射）前后。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/post-process-materials-in-unreal-engine?utm_source=chatgpt.com)
+
+---
+
+## 9.4 如何只给角色补光，不影响整个场景？
+
+一种实现方式是使用 Lighting Channels（光照通道）。
+
+例如：
+
+| 对象 | Channel 0 | Channel 1 |
+|---|---|---|
+| 场景建筑 | 开启 | 关闭 |
+| 被拍摄角色 | 开启 | 开启 |
+| 世界太阳光 | 开启 | 关闭 |
+| 拍照补光灯 | 关闭 | 开启 |
+
+这样角色能够同时受到世界光源和拍照补光灯影响，而普通建筑不会直接受到该补光灯影响。
+
+光照通道主要适用于动态直接光照和相应材质路径，需要验证透明材质、间接光照、移动端等场景中的支持情况。[Unreal Python 5.8 (Experimental) documentation](https://dev.epicgames.com/documentation/en-us/unreal-engine/python-api/class/InstancedActorsModifierVolumeComponent?utm_source=chatgpt.com)
+
+对于鸣潮类二次元渲染项目，还可以直接在角色 Shader 中提供拍照专用参数。
+
+```hlsl
+// 拍照补光方向
+float3 PhotoLightDir;
+
+// 补光强度
+float PhotoLightIntensity;
+
+// 补光颜色
+float3 PhotoLightColor;
+
+// 计算 N·L
+float NdotL =
+    saturate(
+        dot(WorldNormal, PhotoLightDir)
+    );
+
+// 计算补光
+float3 FillLight =
+    NdotL *
+    PhotoLightColor *
+    PhotoLightIntensity;
+
+// 合入角色最终光照
+FinalColor += FillLight;
+```
+
+这种方式更容易控制卡通角色面部的明暗效果，也可以配合已有的面部 SDF 阴影、头发高光和轮廓光逻辑。
+
+---
+
+# 十、拍照时如何改变天气和时间？
+
+假设游戏世界当前处于下雨的夜晚，玩家希望拍摄晴天的黄昏。
+
+可以设计一套拍照专用环境参数。
+
+```cpp
+struct FPhotoEnvironmentSettings
+{
+    float TimeOfDay;       // 时间
+
+    float SunRotation;     // 太阳方向
+
+    float CloudDensity;    // 云层密度
+
+    float FogDensity;      // 雾浓度
+
+    float RainIntensity;   // 雨量
+
+    float WindStrength;    // 风力
+
+    FVector WindDirection; // 风向
+};
+```
+
+通过拍照环境控制器覆盖正常环境的视觉参数。
+
+```mermaid
+flowchart TD
+    A["正常世界环境参数"] --> C["环境参数混合"]
+    B["拍照环境覆盖参数"] --> C
+
+    C --> D["Directional Light<br/>方向光"]
+    C --> E["Sky Atmosphere<br/>天空大气"]
+    C --> F["Volumetric Cloud<br/>体积云"]
+    C --> G["Fog 与 Niagara"]
+    C --> H["植被风场"]
+```
+
+调整风向时，可以通过 Material Parameter Collection（材质参数集合）控制植被材质的 World Position Offset（世界位置偏移）。
+
+需要注意，切换天气可能涉及阴影更新、天空光更新、体积云、光照历史和粒子系统的重新计算，因此需要等待画面稳定后再进行高质量拍摄。
+
+多人游戏中，拍照环境应尽量保持为本地表现覆盖，避免修改服务器的真实天气和时间。
+
+---
+
+# 十一、按下快门后，照片是如何生成的？
+
+这是整个拍照系统最重要的底层实现之一。
+
+UE 中主要有三种路线。
+
+| 方案 | 主要特点 | 适用场景 |
+|---|---|---|
+| 主视口截图 | 直接获取当前视口画面 | 普通拍照 |
+| SceneCapture2D | 使用独立相机渲染到纹理 | 自定义分辨率、独立构图 |
+| 自定义渲染回读 | 在指定渲染阶段复制图像 | 高性能、商业定制需求 |
+
+---
+
+## 11.1 方案一：直接获取主视口截图
+
+UE 提供了：
+
+```cpp
+FScreenshotRequest::RequestScreenshot()
+```
+
+以下使用 UE5.8 的接口形式。
+
+```cpp
+#include "UnrealClient.h"
+
+void UPhotoModeSubsystem::TakePhoto()
+{
+    // 防止重复提交截图请求
+    if (FScreenshotRequest::IsScreenshotRequested())
+    {
+        return;
+    }
+
+    FScreenshotRequest::RequestScreenshot(
+        false, // 不包含 Slate UI
+        true   // 限制为游戏视口
+    );
+}
+```
+
+也可以指定文件名称以及输出范围。
+
+```cpp
+FString FilePath =
+    FPaths::ProjectSavedDir()
+    / TEXT("Photos")
+    / TEXT("Photo.png");
+
+IFileManager::Get().MakeDirectory(
+    *FPaths::GetPath(FilePath),
+    true
+);
+
+FScreenshotRequest::RequestScreenshot(
+    FilePath,
+    false,               // 不显示 Slate UI
+    true,                // 自动增加唯一后缀
+    false,               // 普通 SDR 截图
+    FIntRect(0,0,0,0),   // 完整视口
+    true                 // 限制为游戏视口
+);
+```
+
+不同 UE5 小版本的函数重载存在差异，需要按照项目实际使用的 `UnrealClient.h` 调整。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/Engine/FScreenshotRequest/RequestScreenshot?application_version=5.8\&utm_source=chatgpt.com)
+
+### 底层执行流程
+
+```mermaid
+sequenceDiagram
+    participant P as 拍照系统
+    participant V as GameViewportClient
+    participant R as 渲染线程
+    participant G as GPU
+    participant S as 图片保存
+
+    P->>V: 提交截图请求
+    V->>R: 提交场景渲染
+    R->>G: 渲染当前画面
+    G-->>R: 生成最终颜色缓冲
+    V->>V: ProcessScreenShots
+    V->>R: 请求读取像素
+    R-->>V: 返回图像数据
+    V->>S: 文件保存或截图回调
+```
+
+`RequestScreenshot()` 本身主要负责提交截图请求，实际图像获取发生在后续视口截图处理阶段。
+
+### 优点
+
+- 接入成本低。
+- 能够直接利用当前视口的渲染效果。
+- 无需为了截图再完整渲染一次场景。
+- 预览和成片容易保持一致。
+
+### 缺点
+
+- 通常受当前视口分辨率限制。
+- 默认截图流程可能发生 GPU 同步等待。
+- 自定义图片处理能力有限。
+- 截图请求采用全局静态状态，需要协调多个截图调用方。
+
+---
+
+## 11.2 如何获取截图的原始像素？
+
+UE 提供截图回调。
+
+```cpp
+ScreenshotHandle =
+    UGameViewportClient::OnScreenshotCaptured()
+    .AddUObject(
+        this,
+        &UPhotoModeSubsystem::OnPhotoCaptured
+    );
+```
+
+```cpp
+void UPhotoModeSubsystem::OnPhotoCaptured(
+    int32 Width,
+    int32 Height,
+    const TArray<FColor>& Bitmap)
+{
+    // 移除本次截图监听
+    UGameViewportClient::OnScreenshotCaptured()
+        .Remove(ScreenshotHandle);
+
+    // 保存一份独立的像素数据
+    TArray<FColor> Pixels = Bitmap;
+
+    // 进入项目自定义的图片处理流程
+    SavePhotoAsync(
+        Width,
+        Height,
+        MoveTemp(Pixels)
+    );
+}
+```
+
+`FColor` 通常包含四个 8 位颜色通道。
+
+```cpp
+R  // 红色
+
+G  // 绿色
+
+B  // 蓝色
+
+A  // 透明度
+```
+
+每个像素占用 4 个字节。
+
+注意，部分引擎版本和截图路径中，如果截图委托已经绑定并启用，截图结果会交由回调处理，默认文件保存分支可能不会执行。HDR 截图也需要使用相应版本支持的 HDR 数据路径。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/Engine/FScreenshotRequest?application_version=5.8\&utm_source=chatgpt.com)
+
+因此接管截图回调后，应自行完成图片保存，并处理请求失败、取消和超时。
+
+---
+
+# 十二、SceneCapture2D + RenderTarget 拍照原理
+
+这一部分非常重要，建议重点掌握。
+
+## 12.1 RenderTarget 是什么？
+
+Render Target（渲染目标）可以理解为一张由 GPU 写入的纹理。
+
+正常游戏画面的最终结果会输出到用于显示的缓冲区。
+
+而 SceneCapture2D 可以将场景渲染到指定纹理中。
+
+```mermaid
+flowchart TD
+    A["游戏场景"] --> B["主游戏相机"]
+    A --> C["SceneCapture2D"]
+
+    B --> D["主视口渲染"]
+    D --> E["BackBuffer"]
+    E --> F["显示器"]
+
+    C --> G["独立场景渲染"]
+    G --> H["TextureRenderTarget2D"]
+
+    H --> I["UMG 照片预览"]
+    H --> J["GPU 像素回读"]
+    J --> K["图片文件"]
+```
+
+RenderTarget 在 GPU 显存中。
+
+它可以作为纹理被材质采样，也可以进一步读取到 CPU 内存中。
+
+---
+
+## 12.2 创建 RenderTarget
+
+```cpp
+// 创建渲染目标
+PhotoRenderTarget =
+    NewObject<UTextureRenderTarget2D>(this);
+
+// 设置渲染目标格式
+PhotoRenderTarget->RenderTargetFormat =
+    RTF_RGBA8;
+
+// 设置清除颜色
+PhotoRenderTarget->ClearColor =
+    FLinearColor::Black;
+
+// 初始化为 4K 分辨率
+PhotoRenderTarget->InitAutoFormat(
+    3840,
+    2160
+);
+
+// 创建并更新 GPU 资源
+PhotoRenderTarget->UpdateResourceImmediate(true);
+```
+
+应通过 `UPROPERTY()`、`TObjectPtr` 等合适方式持有该 UObject 的强引用，防止使用期间被 GC 回收。
+
+---
+
+## 12.3 创建 SceneCapture2D
+
+```cpp
+CaptureComponent =
+    NewObject<USceneCaptureComponent2D>(
+        PhotoCamera
+    );
+
+CaptureComponent->SetupAttachment(
+    PhotoCamera->GetRootComponent()
+);
+
+// 绑定渲染目标
+CaptureComponent->TextureTarget =
+    PhotoRenderTarget;
+
+// 不需要每帧渲染
+CaptureComponent->bCaptureEveryFrame = false;
+
+// 相机移动时也不自动捕获
+CaptureComponent->bCaptureOnMovement = false;
+
+// 捕获最终 LDR 颜色
+CaptureComponent->CaptureSource =
+    ESceneCaptureSource::SCS_FinalColorLDR;
+
+CaptureComponent->RegisterComponent();
+```
+
+### 为什么要关闭 bCaptureEveryFrame？
+
+因为额外捕获场景可能涉及：
+
+- 场景剔除
+- Mesh 绘制
+- 阴影
+- 光照
+- 后处理
+- GPU 显存带宽
+- RenderTarget 写入
+
+假设主场景每帧已经需要渲染大量对象，额外开启一个高分辨率 SceneCapture，就可能显著增加 GPU 压力。
+
+因此，普通拍照模式可以使用主相机进行实时预览，按下快门时再执行独立捕获。
+
+---
+
+## 12.4 按下快门执行 CaptureScene
+
+```cpp
+void UPhotoModeSubsystem::CapturePhoto()
+{
+    if (!CaptureComponent || !PhotoCamera)
+    {
+        return;
+    }
+
+    UCineCameraComponent* Camera =
+        PhotoCamera->GetCineCameraComponent();
+
+    FMinimalViewInfo ViewInfo;
+
+    // 获取电影相机计算后的视角
+    Camera->GetCameraView(0.0f, ViewInfo);
+
+    // 同步位置
+    CaptureComponent->SetWorldLocation(
+        ViewInfo.Location
+    );
+
+    // 同步旋转
+    CaptureComponent->SetWorldRotation(
+        ViewInfo.Rotation
+    );
+
+    // 同步视场角
+    CaptureComponent->FOVAngle =
+        ViewInfo.FOV;
+
+    // 同步相机后处理
+    CaptureComponent->PostProcessSettings =
+        ViewInfo.PostProcessSettings;
+
+    CaptureComponent->PostProcessBlendWeight =
+        ViewInfo.PostProcessBlendWeight;
+
+    // 提交场景捕获
+    CaptureComponent->CaptureScene();
+}
+```
+
+`CaptureScene()` 会触发场景到目标纹理的渲染，官方也明确提醒，开启每帧捕获时再调用它会造成重复渲染。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/Engine/Components/USceneCaptureComponent2D/CaptureScene?application_version=5.5\&utm_source=chatgpt.com)
+
+这里的代码属于基础同步方案。如果当前画面还经过 CameraManager 混合、额外的相机修饰器或特殊投影调整，就需要进一步同步最终视图。
+
+---
+
+# 十三、为什么拍照预览正常，保存出来的照片却不一样？
+
+这是实际游戏项目中特别常见的问题。
+
+## 13.1 主相机和 SceneCapture 的渲染结果不同
+
+即使两者的位置、旋转和 FOV 完全相同，也可能出现差异。
+
+| 问题 | 可能原因 |
+|---|---|
+| 照片更暗 | 自动曝光历史不同 |
+| 照片过亮 | Gamma 转换错误 |
+| 背景虚化不同 | 景深参数未同步 |
+| 锯齿严重 | 缺少时序抗锯齿历史 |
+| 光照不同 | GI、反射或渲染设置不同 |
+| 人物位置偏移 | 宽高比和投影矩阵不一致 |
+| 材质效果不同 | 使用了不同 CaptureSource |
+| 远景模型模糊 | LOD 或纹理流送状态不同 |
+| 粒子位置变化 | 两次渲染不是同一时间状态 |
+
+### 13.2 Temporal AA 历史问题
+
+TAA（时间抗锯齿）和 TSR（时间超分辨率）会利用历史帧的数据改善当前画面。
+
+简化理解为：
+
+\[
+Color_{final}
+=
+\alpha Color_{current}
++
+(1-\alpha)Color_{history}
+\]
+
+实际算法还涉及运动矢量重投影、历史拒绝、邻域裁剪等步骤。
+
+如果 SceneCapture 只渲染一帧，就可能缺少足够的历史数据。
+
+可以考虑：
+
+```cpp
+CaptureComponent->bAlwaysPersistRenderingState =
+    true;
+```
+
+该参数允许关闭每帧捕获后仍然保留渲染状态，有助于运动矢量和时序抗锯齿计算。[Unreal Python 5.8 (Experimental) documentation](https://dev.epicgames.com/documentation/en-us/unreal-engine/python-api/class/SceneCaptureComponent2D?utm_source=chatgpt.com)
+
+还可以在高质量拍摄时预热若干帧，再捕获最终图像。
+
+但预热不能保证两个视图拥有完全相同的历史结果。如果产品最重视所见即所得，应优先考虑直接获取主视图最终颜色。
+
+---
+
+## 13.3 宽高比不同导致构图变化
+
+假设玩家使用超宽屏显示器。
+
+```text
+游戏分辨率    3440 × 1440
+
+照片分辨率    3840 × 2160
+```
+
+游戏画面宽高比约为 2.39，而照片宽高比为 1.78。
+
+如果直接使用相同的相机 FOV，最终画面可能发生裁剪或者可见范围变化。
+
+因此游戏拍照系统通常会提供画幅选择。
+
+- 16∶9
+- 4∶3
+- 1∶1
+- 9∶16
+- 21∶9
+
+选择画幅后，应该根据目标比例计算预览区域，并统一预览和最终捕获使用的投影规则。
+
+例如，将 1920×1080 的画面裁剪为正方形。
+
+```cpp
+int32 CropWidth = 1080;
+
+int32 CropHeight = 1080;
+
+int32 StartX = (1920 - 1080) / 2;
+
+int32 StartY = 0;
+```
+
+此时拍照 UI 中的左右遮罩应该各覆盖 420 像素。
+
+---
+
+# 十四、GPU 上的照片如何保存到硬盘？
+
+这是整个拍照系统中最容易出现性能问题的地方。
+
+## 14.1 GPU 与 CPU 的内存区别
+
+RenderTarget 中的图片数据通常位于 GPU 资源中。
+
+而 PNG、JPEG 编码任务通常需要 CPU 可访问的数据。
+
+因此需要执行 GPU Readback（GPU 数据回读）。
+
+```mermaid
+flowchart TD
+    A["GPU 渲染场景"] --> B["RenderTarget<br/>GPU 纹理"]
+    B --> C["GPU Readback<br/>回读数据"]
+    C --> D["CPU 像素数组"]
+    D --> E["PNG / JPEG 编码"]
+    E --> F["写入磁盘"]
+    F --> G["本地照片"]
+```
+
+---
+
+## 14.2 最简单的实现：ReadPixels
+
+```cpp
+FTextureRenderTargetResource* Resource =
+    PhotoRenderTarget
+    ->GameThread_GetRenderTargetResource();
+
+TArray<FColor> Pixels;
+
+// 从 GPU 获取像素
+bool bSuccess =
+    Resource->ReadPixels(Pixels);
+```
+
+这个方法很容易使用，但是存在明显的性能风险。
+
+因为 CPU 和 GPU 通常异步执行。
+
+当 CPU 需要立即获取 GPU 正在生成的图像时，就可能被迫等待 GPU 完成渲染。
+
+```mermaid
+sequenceDiagram
+    participant GT as Game Thread
+    participant RT as Render Thread
+    participant GPU as GPU
+
+    GT->>RT: 提交渲染命令
+    RT->>GPU: 执行场景渲染
+    GT->>RT: ReadPixels
+    Note over GT: 等待渲染和回读结果
+    RT->>GPU: 请求像素复制
+    Note over GPU: 完成前面的渲染任务
+    GPU-->>RT: 返回像素
+    RT-->>GT: 返回数组
+    Note over GT: 继续游戏逻辑
+```
+
+这就可能导致玩家点击快门时发生明显卡顿。
+
+---
+
+## 14.3 商业项目优化：异步 GPU Readback
+
+UE5 提供了：
+
+```cpp
+FRHIGPUTextureReadback
+```
+
+核心思路是先提交 GPU 复制命令，后续帧检查数据是否已经准备好。
+
+```mermaid
+sequenceDiagram
+    participant GT as 游戏线程
+    participant RT as 渲染线程
+    participant GPU as GPU
+    participant BG as 后台线程
+
+    GT->>RT: 提交拍照请求
+    RT->>GPU: 渲染并提交纹理复制
+    GT->>GT: 继续处理游戏逻辑
+
+    RT->>RT: 后续帧检查 IsReady
+    GPU-->>RT: 回读缓冲已就绪
+    RT->>RT: Lock 并复制像素
+    RT->>RT: Unlock
+
+    RT->>BG: 提交独立像素数据
+    BG->>BG: 图片编码与写入
+    BG-->>GT: 通知保存完成
+```
+
+### 核心代码示意
+
+以下为渲染线程和 RDG 相关的伪代码，省略跨线程任务管理及资源生命周期封装。
+
+```cpp
+// 创建回读对象
+Readback =
+    MakeUnique<FRHIGPUTextureReadback>(
+        TEXT("PhotoReadback")
+    );
+```
+
+提交 GPU 复制任务。
+
+```cpp
+// 在正确的渲染阶段添加回读 Pass
+AddEnqueueCopyPass(
+    GraphBuilder,
+    Readback.Get(),
+    SourceTexture,
+    FResolveRect(),
+    0
+);
+```
+
+后续帧检查数据。
+
+```cpp
+if (Readback->IsReady())
+{
+    int32 RowPitchInPixels = 0;
+
+    // 映射已经完成回读的缓冲
+    void* Data =
+        Readback->Lock(RowPitchInPixels);
+
+    if (Data)
+    {
+        TArray<FColor> Pixels;
+
+        Pixels.SetNumUninitialized(
+            Width * Height
+        );
+
+        // 假设源格式为 BGRA8
+        const FColor* Source =
+            static_cast<const FColor*>(Data);
+
+        for (int32 Y = 0; Y < Height; ++Y)
+        {
+            // 按行复制，处理 GPU 行对齐
+            FMemory::Memcpy(
+                Pixels.GetData() + Y * Width,
+
+                Source + Y * RowPitchInPixels,
+
+                Width * sizeof(FColor)
+            );
+        }
+
+        Readback->Unlock();
+
+        // 将独立的像素数组交给后台编码任务
+        SubmitImageWriteTask(
+            MoveTemp(Pixels)
+        );
+    }
+}
+```
+
+UE 的 RHI 和 RDG 接口提供了纹理复制、就绪检测、映射以及行跨度等能力。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/RHI/FRHIGPUTextureReadback?application_version=5.8\&utm_source=chatgpt.com)
+
+### 为什么必须考虑 RowPitch？
+
+GPU 为了满足硬件对齐要求，一行纹理数据实际占用的空间可能大于有效像素宽度。
+
+假设：
+
+```cpp
+Width = 1000;
+
+RowPitchInPixels = 1024;
+```
+
+那么每行有 24 个额外的对齐像素空间。
+
+如果直接复制：
+
+```cpp
+FMemory::Memcpy(
+    Pixels,
+    GPUData,
+    Width * Height * 4
+);
+```
+
+可能导致图片错行、倾斜、花屏。
+
+所以需要根据实际行跨度逐行读取，并且确保读取的数据类型与 GPU 纹理格式一致。
+
+---
+
+# 十五、4K 拍照为什么容易导致内存暴涨？
+
+假设使用 RGBA8 格式。
+
+每个像素占用 4 字节。
+
+图片原始内存大小为：
+
+\[
+Memory=Width\times Height\times BytesPerPixel
+\]
+
+| 分辨率 | RGBA8 | RGBA16F |
+|---|---:|---:|
+| 1280×720 | 3.52 MiB | 7.03 MiB |
+| 1920×1080 | 7.91 MiB | 15.82 MiB |
+| 2560×1440 | 14.06 MiB | 28.13 MiB |
+| 3840×2160 | 31.64 MiB | 63.28 MiB |
+| 7680×4320 | 126.56 MiB | 253.13 MiB |
+
+以一张 4K 图片为例。
+
+```cpp
+3840 × 2160 × 4
+
+= 33,177,600 Bytes
+
+≈ 31.64 MiB
+```
+
+这仅仅是一份原始像素的数据大小。
+
+整个拍照过程中可能同时存在：
+
+| 资源 | 示例内存占用 |
+|---|---:|
+| 4K RenderTarget | 31.64 MiB |
+| GPU 回读缓冲 | 31.64 MiB |
+| CPU 像素数组 | 31.64 MiB |
+| 图片处理临时数组 | 31.64 MiB |
+| 合计 | 126.56 MiB |
+
+还没有计算深度缓冲、后处理临时纹理、时序历史、编码器内存和其他渲染资源。
+
+因此，移动端游戏必须控制拍照过程中产生的峰值内存。
+
+常见优化方案：
+
+- 根据设备性能限制最大拍照分辨率。
+- RenderTarget 按需创建和复用。
+- 避免重复复制大数组。
+- 使用 `MoveTemp` 转移像素所有权。
+- 限制同时存在的截图请求数量。
+- 图片预览使用缩略图。
+- 拍照完成后安全释放不再使用的资源。
+- 低端设备降低景深、阴影和后处理质量。
+
+---
+
+# 十六、PNG、JPG 和异步保存如何实现？
+
+图片捕获完成后，可以使用 UE 的 `ImageWriteQueue` 模块处理图片写入。
+
+```cpp
+// Build.cs 中根据实际使用的模块添加依赖
+PrivateDependencyModuleNames.AddRange(
+    new string[]
+    {
+        "ImageWriteQueue",
+        "ImageWrapper",
+        "RenderCore",
+        "RHI",
+        "CinematicCamera"
+    }
+);
+```
+
+图片写入任务的核心结构为：
+
+```cpp
+FImageWriteTask
+```
+
+示意实现：
+
+```cpp
+TUniquePtr<FImageWriteTask> Task =
+    MakeUnique<FImageWriteTask>();
+
+// 图片路径
+Task->Filename = PhotoPath;
+
+// 使用 PNG 格式
+Task->Format = EImageFormat::PNG;
+
+// 指定覆盖规则
+Task->bOverwriteFile = true;
+
+// 创建图片像素数据
+Task->PixelData =
+    MakeUnique<TImagePixelData<FColor>>(
+        FIntPoint(Width, Height),
+        MoveTemp(Pixels)
+    );
+
+// 设置完成回调
+Task->OnCompleted =
+    [](bool bSuccess)
+    {
+        if (bSuccess)
+        {
+            UE_LOG(
+                LogTemp,
+                Log,
+                TEXT("照片保存成功")
+            );
+        }
+    };
+
+// 提交到图片写入队列
+ImageWriteQueue.Enqueue(
+    MoveTemp(Task)
+);
+```
+
+示例中的 `Pixels` 应采用当前引擎版本 `TImagePixelData` 构造函数所要求的数组类型，例如 `TArray64<FColor>`。
+
+`FImageWriteTask` 支持设置像素数据、图片格式、压缩质量以及游戏线程完成回调。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/ImageWriteQueue/FImageWriteTask?lang=en-US\&utm_source=chatgpt.com)
+
+### 图片格式选择
+
+| 格式 | 优点 | 缺点 |
+|---|---|---|
+| PNG | 无损、质量高、支持透明度 | 文件较大、编码成本较高 |
+| JPEG | 文件较小、适合分享 | 有损压缩 |
+| EXR | 支持高动态范围和浮点数据 | 文件通常较大、普通相册支持有限 |
+
+移动端还有额外的平台适配工作。
+
+- Android 可通过 MediaStore 等平台接口保存到系统相册。
+- iOS 可通过 Photos 框架保存到系统相册。
+- PC 可以保存到游戏截图目录或用户指定目录。
+
+需要区分游戏沙盒文件写入成功和系统相册导入成功这两个状态。
+
+---
+
+# 十七、为什么拍照时看不到 UI，但是照片中却有游戏 Logo？
+
+因为 UI 可以划分成不同的层级。
+
+```mermaid
+flowchart TD
+    A["3D 游戏场景"] --> B["后处理与滤镜"]
+    B --> C["干净的场景图像"]
+
+    C --> D["添加照片边框"]
+    D --> E["添加 Logo 与水印"]
+    E --> F["输出最终照片"]
+
+    C --> G["拍照工具 UI"]
+    G --> H["按钮、滑条、网格线"]
+    H --> I["玩家实时预览"]
+```
+
+## 17.1 隐藏游戏 UI
+
+普通游戏情况下可能有：
+
+- 角色血条
+- 技能按钮
+- 小地图
+- 任务引导
+- 聊天框
+- 敌人血条
+
+进入拍照模式时可以统一隐藏指定的 UI Layer。
+
+```cpp
+GameplayWidget->SetVisibility(
+    ESlateVisibility::Collapsed
+);
+```
+
+但是要特别注意：
+
+```cpp
+FScreenshotRequest::RequestScreenshot(
+    false,
+    true
+);
+```
+
+这里的 `false` 控制 Slate UI。
+
+世界空间中的 `WidgetComponent`、场景中的标记 Mesh、特殊 HUD 绘制、Niagara 提示特效等仍有可能出现在照片中，应单独进行管理。
+
+## 17.2 添加 Logo 与水印
+
+可以在获取干净的画面以后，通过 GPU 材质合成或者 CPU 像素合成添加 Logo。
+
+普通 Alpha 混合的公式为：
+
+\[
+C_{out}
+=
+C_{logo}\alpha+
+C_{background}(1-\alpha)
+\]
+
+Shader 示意：
+
+```hlsl
+float4 LogoColor =
+    LogoTexture.Sample(
+        LogoSampler,
+        LogoUV
+    );
+
+float3 FinalColor =
+    lerp(
+        PhotoColor,
+        LogoColor.rgb,
+        LogoColor.a
+    );
+```
+
+这样就能够支持：
+
+- Logo 开关
+- Logo 缩放
+- 自定义位置
+- 相框
+- 玩家 UID
+- 拍摄日期
+- 角色名称
+- 地点名称
+
+建议在最终输出分辨率下进行合成，避免高分辨率照片中的 Logo 模糊。
+
+---
+
+# 十八、游戏中的拍照任务如何判定成功？
+
+例如游戏出现一个任务：
+
+> 前往指定地点，将角色与远处的建筑同时拍摄到照片中。
+
+如何判断玩家真的拍到了指定目标？
+
+大多数这类需求可以通过几何计算完成，无需对最终图片进行 AI 图像识别。
+
+## 18.1 判断目标是否位于相机前方
+
+使用点积。
+
+```cpp
+FVector ToTarget =
+    TargetLocation - CameraLocation;
+
+ToTarget.Normalize();
+
+float Dot =
+    FVector::DotProduct(
+        CameraForward,
+        ToTarget
+    );
+
+if (Dot <= 0.0f)
+{
+    // 目标位于相机后方
+    return false;
+}
+```
+
+对于简单的圆锥范围检测：
+
+\[
+Dot \geq \cos(FOV/2)
+\]
+
+可以初步判断目标是否出现在视野范围内。
+
+但真实相机视锥是矩形的，因此精确判定应继续使用屏幕空间投影。
+
+---
+
+## 18.2 判断目标是否位于屏幕范围内
+
+```cpp
+FVector2D ScreenPosition;
+
+bool bSuccess =
+    PC->ProjectWorldLocationToScreen(
+        TargetLocation,
+        ScreenPosition
+    );
+
+if (!bSuccess)
+{
+    return false;
+}
+
+int32 SizeX;
+int32 SizeY;
+
+PC->GetViewportSize(
+    SizeX,
+    SizeY
+);
+
+bool bInside =
+    ScreenPosition.X >= 0 &&
+    ScreenPosition.X < SizeX &&
+    ScreenPosition.Y >= 0 &&
+    ScreenPosition.Y < SizeY;
+```
+
+如果有照片画幅裁剪，需要使用照片实际的裁剪矩形进行判断。
+
+---
+
+## 18.3 判断目标是否被遮挡
+
+从相机位置向指定目标发射射线。
+
+```cpp
+FHitResult Hit;
+
+bool bHit =
+    GetWorld()->LineTraceSingleByChannel(
+        Hit,
+        CameraLocation,
+        TargetLocation,
+        ECC_Visibility
+    );
+
+if (bHit && Hit.GetActor() != TargetActor)
+{
+    // 目标可能被其他物体遮挡
+    return false;
+}
+```
+
+但是只检测中心点并不够准确。
+
+例如角色身体被挡住了，头部仍然可见。
+
+因此可以选择多个采样点。
+
+- 头部
+- 胸部
+- 腰部
+- 左肩
+- 右肩
+- 脚部
+
+计算可见比例。
+
+\[
+Visibility=
+\frac{可见采样点数量}{总采样点数量}
+\]
+
+---
+
+## 18.4 判断目标在画面中的占比
+
+防止玩家对着几千米外的目标拍照，也能够完成任务。
+
+可以将目标包围盒的八个顶点投影到屏幕空间，计算二维包围矩形。
+
+\[
+Ratio=
+\frac{目标投影面积}{照片画幅面积}
+\]
+
+例如设计以下任务条件：
+
+```cpp
+bool bPhotoSuccess =
+    bInCameraView &&
+
+    bInsidePhotoFrame &&
+
+    VisibleRatio >= 0.6f &&
+
+    ScreenAreaRatio >= 0.05f &&
+
+    ScreenAreaRatio <= 0.6f &&
+
+    bCorrectCharacter &&
+
+    bCorrectLocation;
+```
+
+这些阈值属于示例配置。
+
+更高精度的拍照判定还可以使用 Custom Depth、Custom Stencil 或独立的物体 ID 渲染结果统计实际可见像素面积。
+
+---
+
+# 十九、多人联机游戏拍照如何实现？
+
+多人联机拍照和单机拍照存在很大的区别。
+
+假设三个玩家正在联机战斗，其中一个玩家进入拍照模式。
+
+不能因为一个玩家拍照，就暂停整个服务器的战斗逻辑。
+
+## 19.1 普通联机拍照
+
+推荐将拍照功能尽量限制在本地客户端。
+
+```mermaid
+flowchart TD
+    A["游戏服务器"] --> B["客户端 A"]
+    A --> C["客户端 B"]
+    A --> D["客户端 C"]
+
+    B --> E["本地拍照模式"]
+    E --> F["自由相机"]
+    E --> G["滤镜、景深"]
+    E --> H["本地保存照片"]
+
+    C --> I["正常游戏"]
+    D --> J["正常游戏"]
+
+    A --> K["战斗逻辑持续运行"]
+```
+
+通常需要实现：
+
+- 本地相机独立控制。
+- 本地隐藏 UI。
+- 本地修改滤镜和景深。
+- 本地保存照片。
+- 服务器继续处理其他玩家的行为。
+- 受到攻击时根据玩法规则强制退出拍照。
+
+## 19.2 联机状态如何实现战斗定格？
+
+如果游戏需要支持完全定格，同时又不能暂停服务器，可以考虑创建表现快照或者本地展示副本。
+
+例如：
+
+```cpp
+struct FPhotoActorSnapshot
+{
+    FTransform ActorTransform;
+
+    FPoseSnapshot BonePose;
+
+    TArray<float> MorphWeights;
+
+    float AnimationTime;
+};
+```
+
+进入拍照模式时：
+
+1. 保存当前可见角色的表现数据。
+2. 创建本地使用的展示模型。
+3. 应用骨骼姿势、装备和表情。
+4. 在拍照视图中隐藏对应的真实表现模型。
+5. 服务器和真实游戏对象继续运行。
+6. 退出后销毁展示模型，恢复实时表现。
+
+如果需要保存技能特效、布料和环境状态，还要额外处理这些系统的快照或重建。
+
+这种方案实现成本很高，但能够将拍照画面与实际联机战斗解耦。
+
+多人合影中的共享动作和表情，如果需要让其他玩家也能看到，则可以由服务器同步动作 ID、开始时间、表情 ID 等轻量数据。
+
+---
+
+# 二十、退出拍照模式时如何恢复游戏？
+
+这是商业项目里很容易产生 Bug 的地方。
+
+进入拍照模式可能修改了大量游戏状态。
+
+```cpp
+struct FPhotoModeRestoreState
+{
+    // 原相机
+    TWeakObjectPtr<AActor> OriginalViewTarget;
+
+    // 原暂停状态
+    bool bWasPaused;
+
+    // 原角色显隐
+    bool bCharacterHidden;
+
+    // 原动画暂停状态
+    bool bAnimationPaused;
+
+    // 原全局时间倍率
+    float TimeDilation;
+
+    // 原相机视场角
+    float FOV;
+
+    // 原鼠标显示状态
+    bool bShowMouseCursor;
+};
+```
+
+退出时统一恢复。
+
+```cpp
+void UPhotoModeSubsystem::ExitPhotoMode()
+{
+    if (!bIsPhotoMode)
+    {
+        return;
+    }
+
+    // 移除拍照 UI
+    RemovePhotoWidget();
+
+    // 恢复输入
+    RestoreGameplayInput();
+
+    // 恢复时间状态
+    RestoreTimeSettings();
+
+    // 恢复角色动画和显隐
+    RestoreCharacterState();
+
+    // 恢复天气与环境
+    RestoreEnvironment();
+
+    // 恢复相机修饰器
+    RestoreCameraModifiers();
+
+    // 恢复原相机
+    if (OriginalViewTarget.IsValid())
+    {
+        PC->SetViewTargetWithBlend(
+            OriginalViewTarget.Get(),
+            0.3f,
+            VTBlend_Cubic
+        );
+    }
+
+    // 在切换完成后再销毁拍照相机
+    SchedulePhotoCameraCleanup();
+
+    bIsPhotoMode = false;
+}
+```
+
+重点是恢复进入之前的状态，避免直接写死为默认值。
+
+例如进入拍照前游戏可能已经处于慢动作状态，如果退出时直接设置：
+
+```cpp
+SetGlobalTimeDilation(1.0f);
+```
+
+就可能破坏其他系统的时间控制。
+
+更复杂的项目可以使用状态栈、覆盖层、引用计数或者具有所有权的控制句柄来管理这些状态。
+
+---
+
+# 二十一、商业项目推荐的完整拍照流程
+
+如果让我负责一个鸣潮类游戏的拍照模块，我会采用下面的设计。
+
+```mermaid
+flowchart TD
+    A["请求进入拍照模式"] --> B{"当前状态是否允许"}
+    B -->|否| C["提示无法拍照"]
+    B -->|是| D["保存原有状态"]
+
+    D --> E["接管输入并切换拍照相机"]
+    E --> F["设置角色与环境表现"]
+    F --> G["实时取景"]
+
+    G --> H["调整镜头、动作、滤镜"]
+    H --> G
+
+    G --> I["按下快门"]
+    I --> J["锁定本次拍摄参数"]
+    J --> K{"输出质量"}
+
+    K -->|普通| L["获取主视口画面"]
+    K -->|高清| M["高分辨率独立捕获"]
+
+    L --> N["获取像素或提交回读"]
+    M --> N
+
+    N --> O["裁剪、边框、水印"]
+    O --> P["照片预览"]
+    P --> Q["异步编码与保存"]
+
+    Q --> R{"继续拍照"}
+    R -->|是| G
+    R -->|否| S["恢复原有游戏状态"]
+```
+
+配合状态机进行管理。
+
+```cpp
+enum class EPhotoModeState : uint8
+{
+    None,           // 未进入
+
+    Entering,       // 正在进入
+
+    Preview,        // 实时取景
+
+    Preparing,      // 等待资源与画面稳定
+
+    Capturing,      // 正在捕获
+
+    ReadingBack,    // GPU 数据回读
+
+    Reviewing,      // 照片预览
+
+    Saving,         // 正在保存
+
+    Exiting         // 正在退出
+};
+```
+
+如果允许后台保存期间继续拍照，可以将保存任务的状态从拍照界面状态机中独立出来，使用带容量限制的任务队列管理。
+
+---
+
+# 二十二、高频面试题及答案
+
+## 1. 如何实现游戏内的自由拍照功能？
+
+创建独立的拍照相机，通过 `PlayerController` 切换 ViewTarget，接管拍照输入，根据旋转中心、Yaw、Pitch 和距离计算相机位置。
+
+使用 Sphere Sweep 解决穿墙问题，通过 CineCamera 调整焦距、光圈和对焦参数，结合后处理实现滤镜，最后捕获场景并保存图片。
+
+---
+
+## 2. 为什么游戏暂停后相机还能够移动？
+
+游戏逻辑时间和真实时间可以分开管理。
+
+允许拍照相机和控制器在暂停期间更新，开启暂停期间的输入响应，使用真实时间计算相机运动，同时保证渲染相机能够正常移动。
+
+---
+
+## 3. 为什么不直接使用原来的战斗相机？
+
+战斗相机通常受到角色跟随、技能镜头、锁定系统、相机震动和自动回正等逻辑影响。
+
+使用独立相机或独立相机模式能够减少控制冲突，也方便恢复原来的游戏状态。
+
+---
+
+## 4. 改变 FOV 和移动相机有什么区别？
+
+移动相机改变观察位置，因此会改变物体之间的透视关系。
+
+改变 FOV 调整成像范围，在机位固定时，前后景的相对投影比例保持不变。
+
+---
+
+## 5. SceneCapture2D 为什么比较消耗性能？
+
+它可能需要额外执行一个视图的场景渲染，包括物体剔除、几何绘制、光照、阴影和后处理等。
+
+具体开销取决于渲染设置、捕获来源、分辨率和引擎版本。可以通过按需捕获、降低分辨率、限制可见对象等方式优化。
+
+---
+
+## 6. RenderTarget 和普通 Texture2D 有什么区别？
+
+`Texture2D` 通常用于保存和采样已有的图片资源。
+
+`RenderTarget` 主要用于接收 GPU 的动态渲染结果，可以作为后续渲染阶段的输入，也可以读取并保存为图片。
+
+---
+
+## 7. 为什么截图会导致游戏卡顿？
+
+主要来自三个方面。
+
+1. 高分辨率场景渲染增加 GPU 开销。
+2. 同步 `ReadPixels` 可能导致 CPU 等待 GPU。
+3. 大图片编码和文件写入占用 CPU 和磁盘资源。
+
+可通过异步 GPU Readback、后台编码、资源复用和请求限流进行优化。
+
+---
+
+## 8. 把 ReadPixels 放到子线程是否就可以解决卡顿？
+
+不能直接这样处理。
+
+GPU 回读涉及渲染线程、RHI 线程及资源访问约束，随意在工作线程调用存在风险，也无法消除 GPU 同步等待。
+
+更合理的方式是通过 `FRHIGPUTextureReadback` 提交异步复制，等待数据准备好后，再将独立的 CPU 像素数据提交给后台线程编码。
+
+---
+
+## 9. 如何实现拍照模式中的任意动作定格？
+
+当前动作定格可以使用 Pose Snapshot。
+
+任意时间点采样可以使用 Sequence Evaluator，通过 Explicit Time 控制动画播放位置。
+
+需要单独处理 Root Motion、动画通知、布料模拟、表情和技能特效，防止影响真实战斗逻辑。
+
+---
+
+## 10. 如何保证拍照画面与实时预览一致？
+
+优先复用主视口的最终场景颜色。
+
+如果使用独立 SceneCapture，需要同步相机位置、旋转、FOV、投影矩阵、画幅、后处理、曝光和渲染设置，并处理时序历史、LOD 和资源流送差异。
+
+---
+
+## 11. 如何实现拍照任务判定？
+
+根据目标的世界坐标执行视锥检测和屏幕空间投影，通过射线检测判断目标是否被遮挡，再结合屏幕占比、角色姿势、任务地点等条件进行综合判定。
+
+高精度需求可以使用物体 ID 或模板缓冲统计可见像素。
+
+---
+
+## 12. 多人联机拍照能否直接暂停游戏？
+
+通常不能。
+
+多人游戏由服务器持续维护权威状态，客户端可以独立控制拍照相机和本地视觉表现。如果需要完全定格，可以使用本地展示副本或者表现快照，并明确真实角色在此期间的战斗规则。
+
+---
+
+# 二十三、建议重点掌握的 UE5 源码
+
+如果是准备中高级 UE5 游戏客户端面试，建议按照下面的顺序阅读源码。
+
+| 优先级 | 源码文件 | 重点内容 |
+|---|---|---|
+| ★★★★★ | `PlayerCameraManager.cpp` | 相机更新、混合、最终 POV |
+| ★★★★★ | `PlayerController.cpp` | 相机切换、输入、投影 |
+| ★★★★★ | `CameraComponent.cpp` | 相机参数、GetCameraView |
+| ★★★★★ | `SpringArmComponent.cpp` | 环绕、碰撞、相机延迟 |
+| ★★★★★ | `GameViewportClient.cpp` | 视口渲染、截图处理 |
+| ★★★★★ | `SceneCaptureComponent.cpp` | 场景捕获组件 |
+| ★★★★★ | `SceneCaptureRendering.cpp` | 独立视图渲染 |
+| ★★★★☆ | `CineCameraComponent.cpp` | 焦距、光圈、对焦 |
+| ★★★★☆ | `UnrealClient.cpp` | 截图请求管理 |
+| ★★★★☆ | `RHIGPUReadback.h` | GPU 数据回读 |
+| ★★★★☆ | `ImageWriteTask.cpp` | 图片编码、写入 |
+| ★★★★☆ | `AnimNode_PoseSnapshot.cpp` | 动画姿势快照 |
+| ★★★★☆ | `AnimNode_SequenceEvaluator.cpp` | 指定时间动画求值 |
+
+**从游戏客户端开发和面试的角度，整个拍照系统最值得深入掌握的是五个技术点。**
+
+1. **PlayerCameraManager 如何计算和切换最终相机视角。**
+2. **游戏暂停、动作定格与相机更新如何解耦。**
+3. **透视投影、焦距、景深和点击对焦的数学原理。**
+4. **SceneCapture2D、RenderTarget 与主视口渲染的区别。**
+5. **GPU 异步回读、图片编码和内存峰值优化。**
+
+这五部分掌握之后，除了游戏拍照系统，还能够迁移到角色展示、捏脸系统、装备预览、实时小地图、监控摄像头、角色头像生成和战斗精彩瞬间回放等功能中。
