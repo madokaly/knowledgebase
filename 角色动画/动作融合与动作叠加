@@ -1,0 +1,2507 @@
+# 一、动作融合与动作叠加是什么？
+
+以《鸣潮》这类 UE5 动作游戏为背景，假设角色正在进行以下操作：
+
+- 下半身正在向前跑步。
+- 上半身正在挥刀攻击。
+- 头部正在看向锁定的敌人。
+- 身体随着呼吸轻微起伏。
+- 受到敌人攻击时，胸部轻微后仰。
+- 双脚根据地形调整落脚位置。
+
+如果每种动作组合都需要美术单独制作一套动画，动画资源数量就会急剧增加。
+
+因此，游戏引擎需要在运行时，将多个动画组合成最终的角色姿势。
+
+其中最核心的技术就是：
+
+| 技术 | 英文名称 | 主要作用 | 应用场景 |
+|---|---|---|---|
+| 动作融合 | Animation Blending | 多个姿势按照权重混合 | 走路过渡到跑步 |
+| 动作叠加 | Additive Animation | 在已有姿势上增加变化量 | 呼吸、后坐力、轻微受击 |
+| 分层融合 | Layered Blending | 不同骨骼使用不同动画权重 | 边跑步边攻击 |
+| 混合空间 | Blend Space | 根据输入参数计算动画权重 | 八方向移动 |
+| 惯性融合 | Inertialization | 利用之前的运动状态平滑过渡 | 攻击取消、快速切换动作 |
+| 逆向运动学 | IK，Inverse Kinematics | 根据目标位置反推骨骼姿势 | 脚部贴地、双手握武器 |
+| 瞄准偏移 | Aim Offset | 根据朝向叠加旋转偏移 | 瞄准、转头、锁敌 |
+
+其中，**普通融合、分层融合、增量叠加**是最需要掌握的三个核心概念。
+
+---
+
+# 二、前置知识：一个动画在底层是什么？
+
+在理解动作融合之前，需要先理解骨骼动画的数据结构。
+
+## 2.1 骨骼树
+
+假设一个角色具有以下简化骨骼结构。
+
+```mermaid
+graph TD
+    A["Root 根骨骼"] --> B["Pelvis 骨盆"]
+    B --> C["Spine_01 脊椎"]
+    B --> D["Thigh_L 左大腿"]
+    B --> E["Thigh_R 右大腿"]
+
+    C --> F["Spine_02 胸部"]
+    F --> G["Neck 颈部"]
+    G --> H["Head 头部"]
+
+    F --> I["UpperArm_L 左上臂"]
+    F --> J["UpperArm_R 右上臂"]
+
+    J --> K["LowerArm_R 右前臂"]
+    K --> L["Hand_R 右手"]
+    L --> M["Weapon 武器"]
+
+    D --> N["Calf_L 左小腿"]
+    E --> O["Calf_R 右小腿"]
+```
+
+每根骨骼都具有自己的 Transform（变换）。
+
+主要包含三个部分：
+
+- Translation，平移。
+- Rotation，旋转。
+- Scale，缩放。
+
+UE 中对应 `FTransform`。
+
+```cpp
+// 简化后的骨骼变换数据
+struct FBoneTransform
+{
+    FVector Translation; // 骨骼位置
+
+    FQuat Rotation;      // 骨骼旋转，使用四元数
+
+    FVector Scale3D;     // 骨骼缩放
+};
+```
+
+通常情况下，动画中的骨骼变换使用**相对于父骨骼的局部空间**进行存储和计算。
+
+例如：
+
+- 手掌相对于前臂旋转。
+- 前臂相对于上臂旋转。
+- 上臂相对于胸部旋转。
+- 胸部相对于下方脊椎旋转。
+
+所以，当胸部发生旋转时，手臂、手掌、武器也会跟着发生变化。
+
+这就是骨骼层级继承。
+
+---
+
+## 2.2 什么是 Pose（姿势）？
+
+某一个时刻，所有参与计算的骨骼变换集合，就构成了一个 Pose。
+
+可以简单理解为：
+
+```cpp
+struct FAnimationPose
+{
+    // 当前时刻所有骨骼的局部空间变换
+    TArray<FTransform> BoneTransforms;
+};
+```
+
+假设一个角色有 200 根参与计算的骨骼。
+
+| 骨骼索引 | 骨骼名称 | 当前位置 | 当前旋转 | 当前缩放 |
+|---|---|---|---|---|
+| 0 | Root | (0,0,0) | (0,0,0) | (1,1,1) |
+| 1 | Pelvis | (0,0,90) | (0,5,0) | (1,1,1) |
+| 2 | Spine_01 | (0,0,10) | (0,10,0) | (1,1,1) |
+| 3 | Spine_02 | (0,0,12) | (0,15,0) | (1,1,1) |
+| ... | ... | ... | ... | ... |
+| 199 | Hand_R | (25,0,0) | (0,30,0) | (1,1,1) |
+
+为了便于阅读，表中的旋转使用欧拉角表示。
+
+UE5 底层常见的数据结构包括：
+
+| 数据结构 | 中文解释 |
+|---|---|
+| `FCompactPose` | 紧凑骨骼姿势，保存当前所需骨骼的变换 |
+| `FCompactPoseBoneIndex` | 紧凑姿势中的骨骼索引 |
+| `FBoneContainer` | 管理当前需要计算的骨骼及索引映射 |
+| `FBlendedCurve` | 动画曲线数据 |
+| `FPoseContext` | 动画求值上下文，包含姿势、曲线和属性 |
+| `FAnimationPoseData` | 组织姿势、曲线和属性数据的接口 |
+
+UE 的 `FPoseContext` 中实际包含 `FCompactPose`、动画曲线和自定义属性，因此完整的动画融合还需要处理骨骼之外的数据。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/Engine/Animation/FPoseContext?application_version=5.5\&utm_source=chatgpt.com)
+
+---
+
+## 2.3 动画融合发生在哪个阶段？
+
+```mermaid
+flowchart TD
+    A["动画资源 Animation Sequence"] --> B["动画采样与解压"]
+    B --> C["得到各自动画 Pose"]
+
+    C --> D["普通动作融合"]
+    D --> E["分层骨骼融合"]
+    E --> F["增量动作叠加"]
+    F --> G["IK 与骨骼修正"]
+
+    G --> H["最终骨骼姿势"]
+    H --> I["计算组件空间变换"]
+    I --> J["骨骼蒙皮 Skinning"]
+    J --> K["GPU 渲染角色"]
+
+    style D fill:#2878b5,color:#fff
+    style E fill:#2878b5,color:#fff
+    style F fill:#d97706,color:#fff
+```
+
+这是一个典型的处理顺序，实际顺序由动画图决定，部分节点也会在计算过程中转换骨骼空间。
+
+**动作融合的核心计算对象是骨骼姿势。**
+
+最终的骨骼姿势确定后，再通过骨骼蒙皮影响模型顶点。
+
+这里需要区分两种权重：
+
+| 权重 | 作用 |
+|---|---|
+| 动画融合权重 | 决定某根骨骼受到不同动画的影响程度 |
+| 蒙皮权重 | 决定某个模型顶点受到不同骨骼的影响程度 |
+
+这是骨骼动画面试中很容易混淆的地方。
+
+---
+
+# 三、普通动作融合 Animation Blending
+
+## 3.1 基本原理
+
+假设角色当前正在走路，接下来需要切换到跑步。
+
+如果直接切换，就可能出现：
+
+- 手臂突然改变位置。
+- 腿部突然跳动。
+- 身体姿势突变。
+- 角色出现明显的动画顿挫。
+
+因此，需要在一段时间内逐渐降低走路动画的权重，同时提高跑步动画的权重。
+
+这种方式称为 **Cross Fade（交叉淡化融合）**。
+
+假设整个过渡时间为 0.4 秒。
+
+| 时间 | Walk 走路权重 | Run 跑步权重 |
+|---|---:|---:|
+| 0.0s | 100% | 0% |
+| 0.1s | 75% | 25% |
+| 0.2s | 50% | 50% |
+| 0.3s | 25% | 75% |
+| 0.4s | 0% | 100% |
+
+对于每一根骨骼，都计算两个动画姿势之间的插值。
+
+概念公式为：
+
+\[
+Pose_{Final}=Blend(Pose_A,Pose_B,\alpha)
+\]
+
+其中：
+
+- \(Pose_A\) 为走路姿势。
+- \(Pose_B\) 为跑步姿势。
+- \(\alpha\) 为跑步动画权重。
+- \(1-\alpha\) 为走路动画权重。
+
+需要注意，两个动画在过渡期间通常都在继续播放。
+
+因此，更完整的表达为：
+
+\[
+P(t)=Blend(P_A(t_A),P_B(t_B),\alpha(t))
+\]
+
+动画时间和融合权重是两个独立的概念。
+
+---
+
+## 3.2 骨骼位置如何融合？
+
+位置通常使用 Lerp（Linear Interpolation，线性插值）。
+
+公式为：
+
+\[
+T_{Final}=(1-\alpha)T_A+\alpha T_B
+\]
+
+假设某根骨骼：
+
+- 动画 A 的位置为 `(10,0,0)`。
+- 动画 B 的位置为 `(30,0,0)`。
+- 融合权重为 `0.25`。
+
+最终位置为：
+
+\[
+10\times0.75+30\times0.25=15
+\]
+
+C++ 实现：
+
+```cpp
+FVector FinalTranslation = FMath::Lerp(
+    TransformA.GetTranslation(), // 动画A的位置
+    TransformB.GetTranslation(), // 动画B的位置
+    Alpha                        // 融合权重
+);
+```
+
+---
+
+## 3.3 骨骼旋转如何融合？
+
+这是动作融合中最重要的数学知识点之一。
+
+### 为什么不直接使用欧拉角插值？
+
+假设某根骨骼绕同一轴旋转：
+
+- 动画 A 为 `350°`。
+- 动画 B 为 `10°`。
+
+如果直接进行数值插值：
+
+\[
+350\times0.5+10\times0.5=180°
+\]
+
+最终骨骼会绕错误的方向旋转一大圈。
+
+实际上，最短旋转路径只需要经过 `0°`。
+
+此外，欧拉角还有万向节死锁等问题。
+
+所以骨骼动画通常使用 Quaternion（四元数）进行旋转插值。
+
+### 四元数常见插值方式
+
+| 算法 | 中文名称 | 特点 |
+|---|---|---|
+| Lerp | 线性插值 | 直接插值分量，需要处理单位长度问题 |
+| Nlerp | 归一化线性插值 | 计算速度快，角速度不完全均匀 |
+| Slerp | 球面线性插值 | 沿球面插值，固定端点下可保持恒定角速度 |
+
+#### Nlerp 原理
+
+首先处理两个四元数的方向。
+
+如果：
+
+\[
+Q_A\cdot Q_B<0
+\]
+
+就将其中一个四元数取反。
+
+因为 \(Q\) 和 \(-Q\) 表示相同的空间旋转。
+
+然后计算：
+
+\[
+Q_{Final}=Normalize((1-\alpha)Q_A+\alpha Q_B)
+\]
+
+C++ 示例：
+
+```cpp
+FQuat BlendRotation(
+    FQuat A,
+    FQuat B,
+    float Alpha)
+{
+    // 四元数点积，判断是否需要调整方向
+    if ((A | B) < 0.0)
+    {
+        B = B * -1.0;
+    }
+
+    // 线性插值
+    FQuat Result = A * (1.0 - Alpha)
+                 + B * Alpha;
+
+    // 归一化，保证仍然是单位四元数
+    Result.Normalize();
+
+    return Result;
+}
+```
+
+#### Slerp 原理
+
+设两个单位四元数之间的夹角为 \(\theta\)，经过最短路径处理后：
+
+\[
+Q_{Final}=
+\frac{\sin((1-\alpha)\theta)}{\sin\theta}Q_A+
+\frac{\sin(\alpha\theta)}{\sin\theta}Q_B
+\]
+
+UE 中可以直接使用：
+
+```cpp
+FQuat FinalRotation = FQuat::Slerp(
+    RotationA,
+    RotationB,
+    Alpha
+);
+```
+
+实际引擎中，为了降低大量骨骼插值的计算开销，常会采用经过优化的归一化线性混合等方式。具体算法取决于使用的节点和计算路径。
+
+**不能简单认为 UE 所有骨骼动画融合都使用 Slerp。**
+
+---
+
+## 3.4 骨骼缩放如何融合？
+
+缩放通常也可以使用线性插值。
+
+```cpp
+FVector FinalScale = FMath::Lerp(
+    TransformA.GetScale3D(),
+    TransformB.GetScale3D(),
+    Alpha
+);
+```
+
+例如：
+
+- 动画 A 的缩放为 `1.0`。
+- 动画 B 的缩放为 `1.2`。
+- 权重为 `0.5`。
+
+最终缩放为 `1.1`。
+
+---
+
+## 3.5 完整的普通动作融合实现
+
+下面使用 C++ 模拟两个动画姿势的融合过程。
+
+```cpp
+// 教学示例，省略动画曲线、属性和LOD处理
+void BlendAnimationPose(
+    const TArray<FTransform>& PoseA,
+    const TArray<FTransform>& PoseB,
+    float Alpha,
+    TArray<FTransform>& OutPose)
+{
+    // 保证两个姿势的骨骼数量一致
+    // 实际还需要保证骨骼索引映射一致
+    check(PoseA.Num() == PoseB.Num());
+
+    Alpha = FMath::Clamp(Alpha, 0.f, 1.f);
+
+    OutPose.SetNum(PoseA.Num());
+
+    // 遍历所有需要计算的骨骼
+    for (int32 i = 0; i < PoseA.Num(); ++i)
+    {
+        const FTransform& A = PoseA[i];
+        const FTransform& B = PoseB[i];
+
+        // 1.位置插值
+        FVector Translation = FMath::Lerp(
+            A.GetTranslation(),
+            B.GetTranslation(),
+            Alpha
+        );
+
+        // 2.旋转插值
+        FQuat Rotation = FQuat::Slerp(
+            A.GetRotation(),
+            B.GetRotation(),
+            Alpha
+        );
+
+        // 3.缩放插值
+        FVector Scale = FMath::Lerp(
+            A.GetScale3D(),
+            B.GetScale3D(),
+            Alpha
+        );
+
+        // 4.生成最终骨骼变换
+        OutPose[i] = FTransform(
+            Rotation,
+            Translation,
+            Scale
+        );
+    }
+}
+```
+
+实际项目中也可以使用 `FTransform::Blend()` 等引擎接口。
+
+```cpp
+FTransform Result;
+
+Result.Blend(TransformA, TransformB, Alpha);
+```
+
+这就是最基础的双动画姿势融合。
+
+---
+
+# 四、动作叠加 Additive Animation（重点）
+
+## 4.1 普通融合与动作叠加有什么区别？
+
+这是整个知识点最核心的部分。
+
+假设角色正在挥刀，此时受到了一次轻微攻击，需要身体后仰一点，但是仍然需要继续完成挥刀动作。
+
+如果使用普通融合，挥刀动作就会受到受击动画的影响，逐渐向受击姿势靠近。
+
+如果使用增量叠加，则可以保留挥刀动作，并额外增加受击造成的身体变化。
+
+假设某根骨骼当前旋转为 50°，另一个动画代表的目标角度为 30°，增量动画以 0° 为参考姿势。
+
+拖动下面的权重和当前骨骼角度，观察两种计算方式的区别。
+
+
+
+**普通融合让骨骼靠近目标姿势，增量叠加让骨骼在当前姿势基础上继续发生变化。**
+
+---
+
+## 4.2 Additive 动画是如何制作出来的？
+
+假设美术制作了两个动画姿势。
+
+- Reference Pose，参考姿势。
+- Target Pose，目标姿势。
+
+例如角色的正常站立姿势和受到攻击后的后仰姿势。
+
+| 骨骼 | 参考姿势 | 受击姿势 | 增量 |
+|---|---:|---:|---:|
+| 骨盆 | 0° | 0° | 0° |
+| 下脊椎 | 5° | 10° | +5° |
+| 上脊椎 | 10° | 30° | +20° |
+| 颈部 | 0° | 10° | +10° |
+| 右手 | 15° | 15° | 0° |
+| 左腿 | 20° | 20° | 0° |
+
+这里为了演示，假设旋转都发生在同一轴上。
+
+通过计算受击姿势相对于参考姿势的变化量，便可以得到 Additive Pose（增量姿势）。
+
+```mermaid
+flowchart TD
+    A["目标姿势 Target Pose"] --> C["计算姿势差值"]
+    B["参考姿势 Reference Pose"] --> C
+
+    C --> D["增量姿势 Additive Pose"]
+
+    E["运行时基础姿势<br/>跑步、攻击、待机"] --> F["应用增量"]
+    D --> F
+    G["叠加权重 Alpha"] --> F
+
+    F --> H["最终角色姿势"]
+
+    style D fill:#d97706,color:#fff
+    style H fill:#16835d,color:#fff
+```
+
+概念公式为：
+
+\[
+\Delta Pose=TargetPose\ominus ReferencePose
+\]
+
+\[
+FinalPose=BasePose\oplus(\alpha\Delta Pose)
+\]
+
+这里的减法和加法代表变换差值与变换组合，旋转需要使用四元数运算。
+
+### 为什么增量动画可以复用？
+
+因为它保存的是相对变化。
+
+例如一个胸部后仰 10° 的动作，可以应用到：
+
+- 站立。
+- 走路。
+- 跑步。
+- 挥刀。
+- 跳跃。
+- 持枪瞄准。
+
+只要骨骼结构和姿势设计适合，就不需要为每个动作重新制作完整的轻微受击动画。
+
+---
+
+# 五、动作叠加的底层数学原理
+
+## 5.1 平移叠加
+
+假设：
+
+- 参考姿势位置为 \(T_R\)。
+- 目标姿势位置为 \(T_T\)。
+- 当前基础姿势位置为 \(T_B\)。
+
+首先计算位置增量：
+
+\[
+\Delta T=T_T-T_R
+\]
+
+然后应用到基础姿势：
+
+\[
+T_{Final}=T_B+\alpha\Delta T
+\]
+
+例如：
+
+| 数据 | 数值 |
+|---|---:|
+| 参考位置 | 10cm |
+| 目标位置 | 15cm |
+| 位置增量 | 5cm |
+| 当前基础位置 | 30cm |
+| 叠加权重 | 0.6 |
+| 最终位置 | 33cm |
+
+C++ 实现：
+
+```cpp
+// 提取位置变化量
+FVector DeltaTranslation =
+    Target.GetTranslation()
+    - Reference.GetTranslation();
+
+// 在当前姿势的基础上增加变化量
+FVector FinalTranslation =
+    Base.GetTranslation()
+    + DeltaTranslation * Alpha;
+```
+
+---
+
+## 5.2 旋转叠加（面试重点）
+
+旋转不能直接使用普通减法计算。
+
+需要使用四元数的逆和乘法。
+
+### 第一步：计算旋转增量
+
+采用 UE 这里使用的四元数组合约定：
+
+\[
+Q_\Delta=Q_TQ_R^{-1}
+\]
+
+其中：
+
+- \(Q_T\) 为目标旋转。
+- \(Q_R\) 为参考旋转。
+- \(Q_R^{-1}\) 为参考旋转的逆。
+- \(Q_\Delta\) 为旋转增量。
+
+```cpp
+// 计算从参考姿势到目标姿势的旋转增量
+FQuat DeltaRotation =
+    Target.GetRotation()
+    * Reference.GetRotation().Inverse();
+```
+
+为什么乘以逆四元数？
+
+因为需要满足：
+
+\[
+Q_\Delta Q_R=Q_T
+\]
+
+将等式两边右乘 \(Q_R^{-1}\)，即可得到旋转增量。
+
+### 第二步：计算带权重的旋转增量
+
+使用单位四元数 Identity 作为没有旋转变化的起点。
+
+\[
+Q_{WeightedDelta}
+=Slerp(I,Q_\Delta,\alpha)
+\]
+
+```cpp
+FQuat WeightedDelta = FQuat::Slerp(
+    FQuat::Identity, // 没有旋转偏移
+    DeltaRotation,   // 完整旋转偏移
+    Alpha            // 叠加强度
+);
+```
+
+### 第三步：将旋转增量应用到基础姿势
+
+\[
+Q_{Final}=Q_{WeightedDelta}Q_B
+\]
+
+```cpp
+FQuat FinalRotation =
+    WeightedDelta * Base.GetRotation();
+
+FinalRotation.Normalize();
+```
+
+UE 的变换累积接口也采用旋转相乘、平移相加的处理方式。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/Core/TTransform/AccumulateWithAdditiveScale?application_version=5.8\&utm_source=chatgpt.com)
+
+### 为什么四元数乘法顺序不能随意改变？
+
+因为三维旋转通常不满足交换律。
+
+\[
+Q_AQ_B\neq Q_BQ_A
+\]
+
+例如：
+
+- 先向右转身 90°，再抬头。
+- 先抬头，再围绕固定空间轴向右旋转 90°。
+
+最终朝向可能完全不同。
+
+这也是多个增量动画叠加时，节点顺序会影响最终结果的原因。
+
+---
+
+## 5.3 缩放叠加
+
+UE 的 Additive Scale（增量缩放）有一个比较特殊的处理。
+
+首先计算缩放变化比例，按分量计算：
+
+\[
+\Delta S=\frac{S_T}{S_R}-1
+\]
+
+再应用到当前基础姿势：
+
+\[
+S_{Final}=S_B(1+\alpha\Delta S)
+\]
+
+例如：
+
+- 参考缩放为 `1.0`。
+- 目标缩放为 `1.2`。
+- 基础缩放为 `2.0`。
+- 叠加权重为 `0.5`。
+
+增量缩放：
+
+\[
+1.2/1.0-1=0.2
+\]
+
+最终缩放：
+
+\[
+2.0\times(1+0.5\times0.2)=2.2
+\]
+
+UE 使用这种方式，可以让没有缩放变化的增量动画保持为零增量，避免多个动画混合时出现意外缩小。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/Core/TTransform/AccumulateWithAdditiveScale?application_version=5.8\&utm_source=chatgpt.com)
+
+---
+
+## 5.4 普通姿势和增量姿势的默认值区别
+
+这个知识点非常值得注意。
+
+| 属性 | 普通姿势的单位变换 | 无变化的增量姿势 |
+|---|---|---|
+| Translation 平移 | (0,0,0) | (0,0,0) |
+| Rotation 旋转 | Identity | Identity |
+| Scale 缩放 | (1,1,1) | (0,0,0) |
+
+为什么增量缩放为零？
+
+因为应用增量时，会额外加回 1。
+
+如果错误地将普通的 `FTransform::Identity` 当成完整的零增量变换，在使用上述增量缩放规则时就会产生错误的缩放效果。
+
+---
+
+## 5.5 完整的 Additive C++ 实现
+
+下面模拟 UE 局部空间增量动画的核心计算。
+
+### 提取增量姿势
+
+```cpp
+FTransform ExtractAdditiveTransform(
+    const FTransform& Target,
+    const FTransform& Reference)
+{
+    FTransform Delta;
+
+    // 1.提取平移变化量
+    Delta.SetTranslation(
+        Target.GetTranslation()
+        - Reference.GetTranslation()
+    );
+
+    // 2.提取旋转变化量
+    FQuat DeltaRotation =
+        Target.GetRotation()
+        * Reference.GetRotation().Inverse();
+
+    DeltaRotation.Normalize();
+
+    Delta.SetRotation(DeltaRotation);
+
+    // 3.计算安全缩放倒数，避免除以0
+    FVector InvScale =
+        FTransform::GetSafeScaleReciprocal(
+            Reference.GetScale3D()
+        );
+
+    // 4.提取缩放变化比例
+    Delta.SetScale3D(
+        Target.GetScale3D() * InvScale
+        - FVector::OneVector
+    );
+
+    return Delta;
+}
+```
+
+### 应用增量姿势
+
+```cpp
+FTransform ApplyAdditiveTransform(
+    const FTransform& Base,
+    const FTransform& Delta,
+    float Alpha)
+{
+    Alpha = FMath::Clamp(Alpha, 0.f, 1.f);
+
+    FTransform Result;
+
+    // 1.叠加位置
+    Result.SetTranslation(
+        Base.GetTranslation()
+        + Delta.GetTranslation() * Alpha
+    );
+
+    // 2.计算带权重的增量旋转
+    FQuat WeightedRotation = FQuat::Slerp(
+        FQuat::Identity,
+        Delta.GetRotation(),
+        Alpha
+    );
+
+    // 3.在基础旋转上应用增量旋转
+    FQuat FinalRotation =
+        WeightedRotation * Base.GetRotation();
+
+    FinalRotation.Normalize();
+
+    Result.SetRotation(FinalRotation);
+
+    // 4.应用增量缩放
+    Result.SetScale3D(
+        Base.GetScale3D()
+        * (FVector::OneVector
+           + Delta.GetScale3D() * Alpha)
+    );
+
+    return Result;
+}
+```
+
+以上是用于理解数学原理的教学实现，采用 Slerp 展示旋转加权。UE 实际运行时还会使用优化的变换累积、批量计算和归一化处理，不能将它当成引擎源码的逐行还原。
+
+---
+
+# 六、Local Space 与 Mesh Space 动作叠加
+
+UE5 中 Additive Animation 有两种非常重要的空间类型。
+
+| 类型 | 中文名称 | 常见用途 |
+|---|---|---|
+| Local Space | 局部空间叠加 | 呼吸、肌肉颤动、局部受击 |
+| Mesh Space | 网格体空间旋转叠加 | 瞄准、方向性旋转偏移 |
+
+UE 对应的枚举为：
+
+```cpp
+enum EAdditiveAnimationType
+{
+    AAT_None,
+
+    // 局部空间增量动画
+    AAT_LocalSpaceBase,
+
+    // 网格体空间旋转增量动画
+    AAT_RotationOffsetMeshSpace,
+
+    AAT_MAX
+};
+```
+
+特别注意，UE 的 Mesh Space Additive 主要改变旋转增量的计算空间，平移仍然使用局部空间。[Epic Developer Community](https://dev.epicgames.com/documentation/en-us/unreal-engine/API/Runtime/Engine/EAdditiveAnimationType?utm_source=chatgpt.com)
+
+---
+
+## 6.1 Local Space Additive（局部空间叠加）
+
+局部空间叠加以骨骼的父级坐标系为基础。
+
+例如：
+
+```mermaid
+flowchart TD
+    A["骨盆 Pelvis"] --> B["脊椎 Spine"]
+    B --> C["胸部 Chest"]
+    C --> D["上臂 UpperArm"]
+    D --> E["前臂 LowerArm"]
+    E --> F["手掌 Hand"]
+```
+
+假设角色身体已经向左倾斜了 45°。
+
+此时执行一个局部空间的抬手增量动画。
+
+由于手臂的父骨骼也发生了倾斜，抬手动作的空间方向会受到父骨骼影响。
+
+这对于很多动作是合理的。
+
+例如：
+
+- 角色身体倾斜时，呼吸仍然应该跟随胸部方向。
+- 手臂挥动时，手指握拳应该跟随手掌方向。
+- 武器发生抖动时，局部抖动可以跟随握持姿势。
+
+---
+
+## 6.2 Mesh Space Additive（网格体空间叠加）
+
+假设角色正在持枪瞄准。
+
+现在角色身体向左倾斜，同时玩家希望枪口向上抬高 30°。
+
+如果使用局部空间叠加，抬枪方向可能随着身体倾斜而偏向一侧。
+
+这时就可以选择 Mesh Space。
+
+Mesh Space 使用骨骼网格体组件的坐标系作为旋转偏移参考，使抬枪方向更稳定。
+
+这也是 UE 的 Aim Offset 要求使用 Mesh Space Additive 的原因。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/aim-offset-in-unreal-engine?lang=en-US\&utm_source=chatgpt.com)
+
+### Mesh Space 底层计算过程
+
+```mermaid
+flowchart TD
+    A["基础动画局部空间旋转"] --> B["沿骨骼树累积旋转"]
+    B --> C["得到组件空间旋转"]
+
+    D["Mesh Space 增量旋转"] --> E["应用带权重的旋转增量"]
+    C --> E
+
+    E --> F["得到新的组件空间旋转"]
+    F --> G["根据父骨骼反算局部旋转"]
+    G --> H["输出局部空间 Pose"]
+```
+
+假设父骨骼的组件空间旋转为 \(Q_P\)，当前骨骼局部旋转为 \(Q_L\)。
+
+计算组件空间旋转：
+
+\[
+Q_C=Q_PQ_L
+\]
+
+应用网格体空间增量：
+
+\[
+Q'_C=Q_\Delta Q_C
+\]
+
+根据修改后的父骨骼组件空间旋转，重新计算局部旋转：
+
+\[
+Q'_L=(Q'_P)^{-1}Q'_C
+\]
+
+因此 Mesh Space 往往需要额外的骨骼层级计算，成本通常更高。
+
+### 三种空间的区别
+
+| 空间 | 参考对象 |
+|---|---|
+| Local Space | 父骨骼 |
+| Mesh / Component Space | 骨骼网格体组件 |
+| World Space | 游戏世界坐标系 |
+
+Mesh Space 和 World Space 存在区别。角色整体转身时，Mesh Space 的坐标轴也会随着网格体组件旋转。
+
+---
+
+# 七、分层动作融合 Layered Blend Per Bone
+
+这是动作游戏里非常高频的技术。
+
+前面讲的普通动作融合，假设所有骨骼使用同一个融合权重。
+
+但实际项目中，我们经常希望：
+
+- 下半身完全使用跑步动画。
+- 上半身完全使用攻击动画。
+- 腰部使用部分跑步、部分攻击动画。
+- 头部额外进行锁敌。
+
+这就需要 **Layered Blend Per Bone（逐骨骼分层融合）**。
+
+---
+
+## 7.1 分层融合的基本原理
+
+普通融合只有一个全局权重。
+
+分层融合为每根骨骼提供独立的融合权重。
+
+假设：
+
+- Pose A 为跑步动画。
+- Pose B 为挥刀攻击动画。
+
+可以设计如下权重：
+
+| 骨骼 | 跑步动画权重 | 攻击动画权重 |
+|---|---:|---:|
+| Root 根骨骼 | 100% | 0% |
+| Pelvis 骨盆 | 100% | 0% |
+| Thigh_L 左大腿 | 100% | 0% |
+| Thigh_R 右大腿 | 100% | 0% |
+| Spine_01 下脊椎 | 70% | 30% |
+| Spine_02 中脊椎 | 40% | 60% |
+| Spine_03 上脊椎 | 0% | 100% |
+| UpperArm 上臂 | 0% | 100% |
+| Hand 手掌 | 0% | 100% |
+
+对应的骨骼影响范围如下。
+
+```mermaid
+graph TD
+    A["Root 0%"] --> B["Pelvis 0%"]
+
+    B --> C["Spine_01 30%"]
+    B --> D["左腿 0%"]
+    B --> E["右腿 0%"]
+
+    C --> F["Spine_02 60%"]
+    F --> G["Spine_03 100%"]
+
+    G --> H["左手臂 100%"]
+    G --> I["右手臂 100%"]
+    G --> J["头部 100%"]
+
+    style A fill:#2878b5,color:#fff
+    style B fill:#2878b5,color:#fff
+    style D fill:#2878b5,color:#fff
+    style E fill:#2878b5,color:#fff
+    style C fill:#6a8ca8,color:#fff
+    style F fill:#b17d56,color:#fff
+    style G fill:#d97706,color:#fff
+    style H fill:#d97706,color:#fff
+    style I fill:#d97706,color:#fff
+    style J fill:#d97706,color:#fff
+```
+
+图中百分比代表攻击动画对骨骼的影响程度。
+
+最终角色就能实现边跑步边挥刀。
+
+---
+
+## 7.2 分层融合公式
+
+对于第 \(i\) 根骨骼：
+
+\[
+w_i=\alpha\times Mask_i
+\]
+
+\[
+P_i=Blend(A_i,B_i,w_i)
+\]
+
+其中：
+
+- \(\alpha\) 为整个动画层的权重。
+- \(Mask_i\) 为第 \(i\) 根骨骼的权重。
+- \(w_i\) 为最终骨骼融合权重。
+
+假设：
+
+- 攻击整体权重为 `0.8`。
+- 某根脊椎骨骼权重为 `0.5`。
+
+最终攻击影响权重为：
+
+\[
+0.8\times0.5=0.4
+\]
+
+该骨骼受到 60% 跑步动画和 40% 攻击动画影响。
+
+这是单个覆盖层的简化计算模型。
+
+---
+
+## 7.3 底层 C++ 实现
+
+```cpp
+void LayeredBlendPerBone(
+    const TArray<FTransform>& BasePose,
+    const TArray<FTransform>& AttackPose,
+    const TArray<float>& BoneMasks,
+    float LayerAlpha,
+    TArray<FTransform>& OutPose)
+{
+    check(BasePose.Num() == AttackPose.Num());
+    check(BasePose.Num() == BoneMasks.Num());
+
+    OutPose.SetNum(BasePose.Num());
+
+    for (int32 i = 0; i < BasePose.Num(); ++i)
+    {
+        // 当前骨骼的实际融合权重
+        float BoneAlpha = FMath::Clamp(
+            LayerAlpha * BoneMasks[i],
+            0.f,
+            1.f
+        );
+
+        // 完全使用基础动画
+        if (BoneAlpha <= 0.f)
+        {
+            OutPose[i] = BasePose[i];
+            continue;
+        }
+
+        // 完全使用攻击动画
+        if (BoneAlpha >= 1.f)
+        {
+            OutPose[i] = AttackPose[i];
+            continue;
+        }
+
+        // 部分融合
+        OutPose[i].Blend(
+            BasePose[i],
+            AttackPose[i],
+            BoneAlpha
+        );
+    }
+}
+```
+
+UE5 对应的核心结构为：
+
+```cpp
+FAnimNode_LayeredBoneBlend
+```
+
+相关运行时接口包括：
+
+```cpp
+FAnimationRuntime::BlendPosesPerBoneFilter()
+```
+
+引擎可以为骨骼记录来源姿势索引和融合权重。对于多个覆盖层共同影响同一骨骼的情况，还需要处理来源选择和覆盖顺序，不能直接理解为将所有层平均相加。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/AnimGraphRuntime/AnimNodes/FAnimNode_LayeredBoneBlend?application_version=5.5\&utm_source=chatgpt.com)
+
+---
+
+## 7.4 Branch Filter（骨骼分支过滤）
+
+在 UE 的 `Layered Blend Per Bone` 节点中，可以设置：
+
+```cpp
+Bone Name = spine_01
+
+Blend Depth = 0
+```
+
+含义是从 `spine_01` 开始，让这根骨骼及其所有子骨骼受到该动画层的完整影响。
+
+### Blend Depth 是什么意思？
+
+许多人会将 Blend Depth 理解为影响多少层子骨骼。
+
+实际上，正数的主要作用是控制权重沿骨骼层级渐变的深度。
+
+在单个分支过滤器、动画层权重为 1 的情况下：
+
+| 骨骼 | Depth = 0 | Depth = 1 | Depth = 2 | Depth = 3 |
+|---|---:|---:|---:|---:|
+| Spine_01 | 100% | 100% | 50% | 33.3% |
+| Spine_02 | 100% | 100% | 100% | 66.7% |
+| Spine_03 | 100% | 100% | 100% | 100% |
+| Neck | 100% | 100% | 100% | 100% |
+| Head | 100% | 100% | 100% | 100% |
+
+负数则可以用于降低或排除某个分支已有的融合影响。[Epic Developer Community](https://dev.epicgames.com/documentation/en-us/unreal-engine/animation-blueprint-blend-nodes-in-unreal-engine?utm_source=chatgpt.com)
+
+例如：
+
+希望攻击影响整个上半身，但是头部需要保留原来的锁敌动作。
+
+可以考虑设置两个分支过滤器：
+
+```cpp
+// 上半身使用攻击动作
+BranchFilter[0]
+{
+    BoneName = "spine_01";
+    BlendDepth = 0;
+}
+
+// 排除头颈分支
+BranchFilter[1]
+{
+    BoneName = "neck_01";
+    BlendDepth = -1;
+}
+```
+
+不过，头部依然会继承胸部产生的空间运动。需要保持头部朝向时，还要配合后续瞄准或骨骼控制节点。
+
+---
+
+## 7.5 Blend Mask（混合遮罩）
+
+Branch Filter 按照骨骼树分支控制动画影响范围。
+
+Blend Mask 可以直接为骨骼配置权重。
+
+例如在 Skeleton 资源中创建：
+
+```cpp
+BM_UpperBody
+```
+
+设置各个骨骼权重。
+
+```cpp
+Root       = 0.0f;
+Pelvis     = 0.0f;
+
+Spine_01   = 0.2f;
+Spine_02   = 0.5f;
+Spine_03   = 0.8f;
+
+Clavicle_R = 1.0f;
+UpperArm_R = 1.0f;
+
+Neck       = 0.3f;
+Head       = 0.0f;
+```
+
+之后可以在多个 `Layered Blend Per Bone` 节点中复用。
+
+| 对比项 | Branch Filter | Blend Mask |
+|---|---|---|
+| 中文 | 分支过滤 | 混合遮罩 |
+| 配置方式 | 指定骨骼和深度 | 单独配置骨骼权重 |
+| 配置位置 | 动画节点 | Skeleton 资源 |
+| 配置精度 | 相对简单 | 精细控制 |
+| 复用性 | 一般 | 较好 |
+| 适用场景 | 简单上下半身分离 | 复杂战斗动作分层 |
+
+另外，UE 中还有 Blend Profile（混合配置文件），它可以控制不同骨骼的过渡速度或权重变化行为，与定义影响范围的 Blend Mask 用途不同。[Epic Developer Community](https://dev.epicgames.com/documentation/en-us/unreal-engine/blend-masks-and-blend-profiles-in-unreal-engine?utm_source=chatgpt.com)
+
+---
+
+# 八、分层融合和动作叠加的本质区别
+
+这是非常高频的面试问题。
+
+假设角色正在攻击，同时受到一次攻击。
+
+## 8.1 使用分层融合
+
+假设当前手臂角度为 80°，受击动画中的手臂角度为 20°。
+
+受击权重为 50%。
+
+\[
+80\times0.5+20\times0.5=50°
+\]
+
+手臂会逐渐向受击姿势靠近，攻击动作受到削弱。
+
+## 8.2 使用增量叠加
+
+假设当前攻击手臂角度为 80°，受击动画提取出的旋转增量为 20°。
+
+受击权重为 50%。
+
+\[
+80+20\times0.5=90°
+\]
+
+攻击姿势仍然是基础，同时额外产生了受击偏移。
+
+## 8.3 总结
+
+| 对比项 | 普通融合 | 分层融合 | 增量叠加 |
+|---|---|---|---|
+| 数据来源 | 两个完整姿势 | 多个完整姿势 | 基础姿势和增量姿势 |
+| 权重控制 | 通常全局统一 | 逐骨骼控制 | 控制增量强度，也可配合遮罩 |
+| 计算方式 | 插值 | 按骨骼插值 | 平移相加、旋转组合等 |
+| Alpha 为 0 | 姿势 A | 基础姿势 | 基础姿势 |
+| Alpha 为 1 | 姿势 B | 完整应用对应遮罩 | 完整应用增量 |
+| 常见用途 | 动作切换 | 上下半身分离 | 呼吸、后坐力、轻微受击 |
+
+还有一个重要结论：
+
+**分层融合和增量叠加可以同时使用。**
+
+例如只让身体上半部分叠加受击动画，而腿部继续保持移动状态。
+
+---
+
+# 九、UE5 Blend Space 混合空间原理
+
+Blend Space 本质上是一个根据输入参数，动态计算多个动画权重的系统。
+
+## 9.1 一维混合空间 Blend Space 1D
+
+假设有三个移动动画。
+
+| 动画 | 对应速度 |
+|---|---:|
+| Idle 待机 | 0 cm/s |
+| Walk 走路 | 200 cm/s |
+| Run 跑步 | 600 cm/s |
+
+当前角色速度为 300 cm/s。
+
+位于 Walk 和 Run 之间。
+
+计算跑步动画权重：
+
+\[
+W_{Run}=\frac{300-200}{600-200}=0.25
+\]
+
+走路动画权重：
+
+\[
+W_{Walk}=1-0.25=0.75
+\]
+
+最终姿势为：
+
+\[
+Pose=Blend(Walk,Run,0.25)
+\]
+
+不同速度下的理论权重如下。
+
+| 速度 | Idle | Walk | Run |
+|---:|---:|---:|---:|
+| 0 | 100% | 0% | 0% |
+| 100 | 50% | 50% | 0% |
+| 200 | 0% | 100% | 0% |
+| 300 | 0% | 75% | 25% |
+| 400 | 0% | 50% | 50% |
+| 500 | 0% | 25% | 75% |
+| 600 | 0% | 0% | 100% |
+
+---
+
+## 9.2 二维混合空间 Blend Space 2D
+
+常用于八方向移动。
+
+例如：
+
+- X 轴为移动方向 Direction。
+- Y 轴为移动速度 Speed。
+
+| Direction | Speed | 动画 |
+|---:|---:|---|
+| 0° | 600 | 向前跑 |
+| 90° | 600 | 向右跑 |
+| -90° | 600 | 向左跑 |
+| 180° | 600 | 向后跑 |
+| 0° | 200 | 向前走 |
+| 90° | 200 | 向右走 |
+
+UE 的 Blend Space 可以通过三角剖分等方式计算输入位置附近的动画采样权重。[Epic Developer Community](https://dev.epicgames.com/documentation/en-us/unreal-engine/blend-spaces-in-unreal-engine?utm_source=chatgpt.com)
+
+假设有三个采样点：
+
+- A 为待机。
+- B 为向前跑。
+- C 为向右跑。
+
+输入点 P 位于三个采样点构成的三角形内部。
+
+可以通过 Barycentric Coordinates（重心坐标）计算权重。
+
+\[
+P=w_AA+w_BB+w_CC
+\]
+
+满足：
+
+\[
+w_A+w_B+w_C=1
+\]
+
+例如：
+
+```cpp
+IdleWeight     = 0.2f;
+ForwardWeight  = 0.5f;
+RightWeight    = 0.3f;
+```
+
+之后根据这些权重，对每根骨骼进行多姿势融合。
+
+平移可以直接进行加权求和：
+
+\[
+T=\sum_{i=1}^{n}w_iT_i
+\]
+
+旋转则还需要处理四元数方向统一和归一化等问题。
+
+---
+
+## 9.3 为什么走路和跑步融合时容易出现滑步？
+
+仅仅计算动画权重并不能保证动作正确。
+
+假设：
+
+| 动画 | 当前动作 |
+|---|---|
+| Walk | 左脚着地 |
+| Run | 右脚着地 |
+
+此时进行 50% 融合，就可能出现：
+
+- 双腿同时向中间收缩。
+- 两脚都没有稳定落地。
+- 脚部滑动。
+- 步伐显得无力。
+
+根本原因是两个动画的**运动相位没有对齐**。
+
+### 解决方法一：Sync Group（同步组）
+
+将 Walk 和 Run 放入同一个同步组。
+
+例如：
+
+```cpp
+SyncGroup = "Locomotion";
+```
+
+UE 通过同步组中的 Leader（领导动画）和 Follower（跟随动画）协调动画播放进度。
+
+### 解决方法二：Sync Marker（同步标记）
+
+在不同动画中添加相同的关键事件标记。
+
+```cpp
+LeftFootPlant   // 左脚着地
+
+RightFootPlant  // 右脚着地
+```
+
+| 动画 | 左脚着地 | 右脚着地 | 动画周期 |
+|---|---:|---:|---:|
+| Walk | 0.0s | 0.5s | 1.0s |
+| Run | 0.0s | 0.3s | 0.6s |
+
+当 Walk 播放到 0.25s 时，它位于左右脚着地事件之间的 50%。
+
+对应的 Run 应播放到 0.15s 附近。
+
+这样不同长度的动画也可以按照相同的运动阶段融合。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/animation-sync-groups-in-unreal-engine?utm_source=chatgpt.com)
+
+### 解决方法三：Stride Warping（步幅扭曲）
+
+根据实际移动速度调整脚步跨度。
+
+实际项目通常结合使用：
+
+- Sync Group，同步组。
+- Sync Marker，同步标记。
+- Play Rate，播放速率。
+- Stride Warping，步幅修正。
+- Foot IK，脚部贴地。
+- Foot Lock，落脚锁定。
+
+同步标记解决动画相位问题，实际移动速度和动画步幅不匹配仍然需要单独处理。
+
+---
+
+# 十、UE5 动画蓝图如何实现边跑边攻击？
+
+这是动作游戏中非常实用的一套方案。
+
+## 10.1 使用 Montage + Slot + Layered Blend Per Bone
+
+需要准备以下资源：
+
+| 资源 | 用途 |
+|---|---|
+| `BS_Locomotion` | 移动混合空间 |
+| `AM_LightAttack` | 轻攻击蒙太奇 |
+| `UpperBody` | 上半身动画插槽 |
+| `BM_UpperBody` | 上半身混合遮罩 |
+| `AS_Hit_Additive` | 增量受击动画 |
+| `AS_Breath_Additive` | 增量呼吸动画 |
+
+动画蓝图可以这样连接。
+
+```mermaid
+flowchart TD
+    A["Locomotion 状态机"] --> B["Save Cached Pose<br/>缓存移动姿势"]
+
+    B --> C["Use Cached Pose"]
+    B --> D["Use Cached Pose"]
+
+    D --> E["Slot UpperBody<br/>播放攻击 Montage"]
+
+    C -->|Base Pose| F["Layered Blend Per Bone"]
+    E -->|Blend Pose| F
+
+    F --> G["Apply Additive<br/>叠加呼吸"]
+
+    H["呼吸增量动画"] --> G
+
+    G --> I["Apply Additive<br/>叠加轻微受击"]
+
+    J["受击增量动画"] --> I
+
+    I --> K["Slot FullBody<br/>全身技能与重受击"]
+
+    K --> L["手脚 IK 修正"]
+    L --> M["Output Pose"]
+
+    style F fill:#2878b5,color:#fff
+    style G fill:#d97706,color:#fff
+    style I fill:#d97706,color:#fff
+    style K fill:#8b5bb5,color:#fff
+```
+
+这是一个示例架构，具体战斗层级和覆盖顺序需要根据技能设计调整。
+
+---
+
+## 10.2 为什么需要 Save Cached Pose？
+
+因为移动姿势需要被使用两次。
+
+第一次作为分层融合的基础姿势。
+
+第二次作为攻击 Slot 的输入姿势。
+
+如果直接重复连接或重复构建相同的状态机逻辑，可能带来额外的求值开销以及状态管理问题。
+
+可以使用：
+
+```cpp
+Save Cached Pose
+```
+
+将移动姿势缓存，再通过：
+
+```cpp
+Use Cached Pose
+```
+
+在不同分支中复用。
+
+底层对应：
+
+```cpp
+FAnimNode_SaveCachedPose
+
+FAnimNode_UseCachedPose
+```
+
+缓存主要用于同一次动画图求值中的姿势复用，并不表示后续每一帧都无需重新计算。
+
+---
+
+## 10.3 Slot 为什么能够播放攻击动画？
+
+Slot 可以理解为动画蓝图中允许 Montage 动态插入动画的位置。
+
+假设：
+
+```cpp
+SlotName = "UpperBody";
+```
+
+当没有攻击 Montage 播放时，Slot 通常会将输入姿势直接传递出去。
+
+当攻击 Montage 播放时，Slot 就会根据相应轨道和播放权重参与姿势混合。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/AnimGraphRuntime/AnimNodes/FAnimNode_Slot?application_version=5.5\&utm_source=chatgpt.com)
+
+C++ 代码：
+
+```cpp
+void ACombatCharacter::PlayLightAttack()
+{
+    UAnimInstance* AnimInstance =
+        GetMesh()->GetAnimInstance();
+
+    if (!AnimInstance || !LightAttackMontage)
+    {
+        return;
+    }
+
+    // 播放轻攻击动画蒙太奇
+    AnimInstance->Montage_Play(
+        LightAttackMontage,
+        1.0f
+    );
+}
+```
+
+这里有一个非常容易理解错误的地方。
+
+**将 Slot 命名为 UpperBody，并不会自动限制动画只能影响上半身。**
+
+真正决定骨骼影响范围的是：
+
+- Layered Blend Per Bone。
+- Branch Filter。
+- Blend Mask。
+- 动画图中的连接关系。
+
+Slot 主要负责动画插入和播放。
+
+另外，如果希望多个 Montage 同时播放，还要合理配置 Slot Group，避免它们因为属于同一组而互相打断。
+
+---
+
+# 十一、UE5 如何制作增量动画？
+
+以轻微受击动画为例。
+
+## 11.1 准备动画资源
+
+假设当前有：
+
+```cpp
+AS_CombatIdle      // 战斗待机姿势
+
+AS_HitFront        // 正面受击动画
+```
+
+美术制作受击动画时，以战斗待机姿势作为起始参考。
+
+打开受击 Animation Sequence，在 Asset Details 中找到 Additive Settings。
+
+设置：
+
+| 属性 | 设置值 |
+|---|---|
+| Additive Anim Type | Local Space |
+| Base Pose Type | Selected Animation Frame |
+| Base Pose Animation | AS_CombatIdle |
+| Ref Frame Index | 0 |
+
+UE 会根据指定的参考动画和目标动画计算增量。参考姿势的选择会直接影响提取结果。[Epic Developer Community](https://dev.epicgames.com/documentation/en-us/unreal-engine/animation-sequence-editor-in-unreal-engine?utm_source=chatgpt.com)
+
+---
+
+## 11.2 在动画蓝图中应用
+
+使用：
+
+```cpp
+Apply Additive
+```
+
+输入三个参数：
+
+| 输入 | 作用 |
+|---|---|
+| Base | 当前攻击或移动姿势 |
+| Additive | 受击增量动画 |
+| Alpha | 受击叠加强度 |
+
+例如：
+
+```cpp
+HitReactAlpha = 0.6f;
+```
+
+可以根据伤害类型、攻击方向和霸体状态动态控制。
+
+```cpp
+// 教学示例
+float CalculateHitReactAlpha(
+    float Damage,
+    float ReferenceDamage,
+    bool bHasSuperArmor)
+{
+    if (ReferenceDamage <= 0.f)
+    {
+        return 0.f;
+    }
+
+    // 根据伤害计算反馈强度
+    float Alpha = FMath::Clamp(
+        Damage / ReferenceDamage,
+        0.f,
+        1.f
+    );
+
+    // 霸体状态只保留轻微的身体反馈
+    if (bHasSuperArmor)
+    {
+        Alpha *= 0.2f;
+    }
+
+    return Alpha;
+}
+```
+
+可以结合动画曲线控制叠加强度随时间变化。
+
+| 受击后时间 | Alpha |
+|---|---:|
+| 0.00s | 0.0 |
+| 0.03s | 1.0 |
+| 0.08s | 0.8 |
+| 0.15s | 0.3 |
+| 0.25s | 0.0 |
+
+这样角色会快速产生受击反馈，然后自然恢复。
+
+---
+
+## 11.3 为什么有时叠加动画会导致角色严重扭曲？
+
+最常见的原因之一是参考姿势选择错误。
+
+假设美术制作受击动画时，角色处于持剑战斗姿势。
+
+但配置 Additive 时，却错误地选择了 T Pose 作为参考姿势。
+
+提取出来的增量就会包含两种变化：
+
+1. 从 T Pose 到持剑战斗姿势的变化。
+2. 从持剑战斗姿势到受击姿势的变化。
+
+当增量再应用到一个已经持剑的角色上，就可能导致：
+
+- 手臂旋转过大。
+- 肩膀严重变形。
+- 武器穿过身体。
+- 角色出现奇怪的弯曲。
+
+因此，应该尽量保证参考姿势与动作的实际制作基准一致。
+
+---
+
+# 十二、Aim Offset 瞄准偏移的原理
+
+Aim Offset 可以理解为一个专门处理方向性增量姿势的混合空间。
+
+常用于：
+
+- 射击游戏上下瞄准。
+- 动作游戏头部锁敌。
+- 弓箭角色瞄准。
+- 上半身朝向敌人。
+- 移动方向和攻击方向分离。
+
+假设美术制作九个瞄准姿势：
+
+| Pitch / Yaw | 左 -90° | 中 0° | 右 90° |
+|---|---|---|---|
+| 上 60° | 左上 | 上 | 右上 |
+| 中 0° | 左 | 正前方 | 右 |
+| 下 -60° | 左下 | 下 | 右下 |
+
+每个姿势都以正前方瞄准姿势作为参考，提取 Mesh Space 增量。
+
+运行时计算：
+
+```cpp
+// 获取玩家控制器瞄准朝向
+FRotator AimRotation =
+    Character->GetBaseAimRotation();
+
+// 获取角色当前身体朝向
+FRotator ActorRotation =
+    Character->GetActorRotation();
+
+// 计算瞄准方向相对于身体方向的偏差
+FRotator DeltaRotation =
+    (AimRotation - ActorRotation)
+    .GetNormalized();
+
+// 水平方向偏差
+AimYaw = FMath::Clamp(
+    DeltaRotation.Yaw,
+    -90.f,
+    90.f
+);
+
+// 垂直方向偏差
+AimPitch = FMath::Clamp(
+    DeltaRotation.Pitch,
+    -60.f,
+    60.f
+);
+```
+
+然后将 `AimYaw` 和 `AimPitch` 输入 Aim Offset 节点。
+
+```mermaid
+flowchart TD
+    A["控制器或锁敌方向"] --> C["计算方向差值"]
+    B["角色身体方向"] --> C
+
+    C --> D["Aim Yaw"]
+    C --> E["Aim Pitch"]
+
+    D --> F["Aim Offset"]
+    E --> F
+
+    G["移动和攻击基础姿势"] --> F
+    H["多个 Mesh Space 增量姿势"] --> F
+
+    F --> I["最终瞄准姿势"]
+```
+
+底层主要包含：
+
+1. 根据 Yaw 和 Pitch 计算采样点权重。
+2. 对多个增量姿势进行融合。
+3. 将融合后的旋转增量应用到当前基础姿势。
+
+动作游戏中通常还需要对极限转身角度进行限制，超过一定角度时，驱动角色整体转身，避免腰部扭曲。
+
+---
+
+# 十三、惯性融合 Inertialization
+
+普通融合还有一个问题。
+
+假设角色正在高速挥刀，玩家突然按下闪避键。
+
+此时角色需要快速从攻击切换到闪避。
+
+如果过渡时间太长：
+
+- 操作响应迟缓。
+- 闪避动作不够干脆。
+- 攻击残留姿势影响闪避。
+
+如果过渡时间太短：
+
+- 骨骼突然跳动。
+- 武器突然改变方向。
+- 动画失去运动连续性。
+
+因此，可以使用惯性融合。
+
+## 13.1 普通融合原理
+
+普通 Cross Fade 在过渡期间持续计算两个动画，再根据权重进行混合。
+
+\[
+P(t)=Blend(P_A(t),P_B(t),\alpha(t))
+\]
+
+## 13.2 惯性融合原理
+
+惯性融合在切换时记录之前的运动信息，例如：
+
+- 骨骼位置。
+- 骨骼旋转。
+- 线速度。
+- 角速度。
+- 动画曲线变化。
+
+之后通过一个逐渐衰减的偏移，将原来的运动连续性带入目标动画。
+
+简化表达为：
+
+\[
+P_{Final}(t)=P_{Target}(t)\oplus Offset(t)
+\]
+
+随着时间推移：
+
+\[
+Offset(t)\rightarrow 0
+\]
+
+例如：
+
+假设动画切换瞬间：
+
+- 旧动画的手部位置为 100cm。
+- 新动画的手部位置为 60cm。
+- 初始位置偏差为 40cm。
+
+可以设计如下偏移衰减过程。
+
+| 时间 | 目标动画位置 | 惯性偏移 | 最终位置 |
+|---|---:|---:|---:|
+| 0.00s | 60 | +40 | 100 |
+| 0.05s | 65 | +27 | 92 |
+| 0.10s | 70 | +15 | 85 |
+| 0.15s | 75 | +5 | 80 |
+| 0.20s | 80 | 0 | 80 |
+
+这里的数值用于演示偏移衰减，实际算法还会考虑速度连续性。
+
+UE 的惯性融合激活后，可以停止对原始来源姿势的持续求值，利用已有运动信息向目标姿势过渡。[Epic Developer Community](https://dev.epicgames.com/documentation/en-us/unreal-engine/animation-blueprint-blend-nodes-in-unreal-engine?utm_source=chatgpt.com)
+
+## 13.3 两者对比
+
+| 对比项 | Cross Fade | Inertialization |
+|---|---|---|
+| 中文 | 交叉淡化 | 惯性融合 |
+| 过渡期来源动画 | 持续参与计算 | 可停止来源姿势求值 |
+| 计算依据 | 两个姿势和权重 | 目标姿势、历史运动信息和偏移 |
+| 运动连续性 | 依赖动画匹配程度 | 更容易延续之前的运动趋势 |
+| 适用场景 | 待机、行走、跑步切换 | 快速攻击取消、闪避、频繁状态切换 |
+| 需要注意 | 两套动画同时求值 | 来源动画后续 Notify 等行为需要单独考虑 |
+
+UE5 中可以使用：
+
+```cpp
+Inertialization
+
+Dead Blending
+```
+
+例如状态机过渡选择 Inertialization，并在后续动画图中配置对应的处理节点。
+
+---
+
+# 十四、UE5 动作融合底层源码分析
+
+## 14.1 核心类
+
+建议重点阅读以下引擎类。
+
+| 类名 | 作用 | 重要程度 |
+|---|---|---|
+| `FAnimNode_Base` | 动画节点基类 | ★★★★★ |
+| `FPoseContext` | 姿势求值上下文 | ★★★★★ |
+| `FCompactPose` | 紧凑骨骼姿势 | ★★★★★ |
+| `FAnimationRuntime` | 动画运行时核心计算函数 | ★★★★★ |
+| `FAnimNode_TwoWayBlend` | 双姿势融合 | ★★★★★ |
+| `FAnimNode_BlendSpacePlayer` | 混合空间播放器 | ★★★★★ |
+| `FAnimNode_StateMachine` | 动画状态机 | ★★★★★ |
+| `FAnimNode_LayeredBoneBlend` | 逐骨骼分层融合 | ★★★★★ |
+| `FAnimNode_ApplyAdditive` | 局部空间增量叠加 | ★★★★★ |
+| `FAnimNode_ApplyMeshSpaceAdditive` | 网格体空间增量叠加 | ★★★★★ |
+| `FAnimNode_Slot` | Montage 插槽 | ★★★★★ |
+| `FAnimNode_Inertialization` | 惯性融合 | ★★★★ |
+| `FAnimNode_SaveCachedPose` | 姿势缓存 | ★★★★ |
+
+---
+
+## 14.2 Update 和 Evaluate 的区别
+
+UE 的动画节点通常存在两个非常重要的阶段。
+
+### Update_AnyThread
+
+负责更新动画状态。
+
+例如：
+
+- 更新动画播放时间。
+- 更新状态机状态。
+- 计算融合权重。
+- 更新 Blend Space 参数。
+- 更新动画节点关联权重。
+- 确定哪些动画分支需要参与更新。
+
+### Evaluate_AnyThread
+
+负责根据已经计算好的权重，求出实际骨骼姿势。
+
+例如：
+
+- 动画资源采样。
+- 骨骼变换解压。
+- 逐骨骼融合。
+- 增量姿势叠加。
+- 输出动画曲线和属性。
+
+UE 的动画节点求值接口会根据 Update 阶段设置的权重计算局部空间骨骼变换，并允许在适当的线程上下文中执行。[Epic Developer Community](https://dev.epicgames.com/documentation/en-us/unreal-engine/API/Runtime/Engine/Animation/FAnimNode_Base/Evaluate_AnyThread?application_version=5.5\&utm_source=chatgpt.com)
+
+```mermaid
+flowchart TD
+    A["动画系统开始更新"] --> B["Update_AnyThread"]
+
+    B --> C["更新状态机"]
+    B --> D["计算动画权重"]
+    B --> E["更新播放参数"]
+
+    C --> F["Evaluate_AnyThread"]
+    D --> F
+    E --> F
+
+    F --> G["递归请求输入姿势"]
+    G --> H["动画采样"]
+    H --> I["分层融合与增量叠加"]
+    I --> J["输出 FPoseContext"]
+```
+
+实际执行还会涉及动画播放器 Tick、同步组、Proxy 和并行任务调度。
+
+---
+
+## 14.3 Apply Additive 节点的底层原理
+
+以 `FAnimNode_ApplyAdditive` 为例。
+
+简化后的逻辑如下。
+
+```cpp
+// 教学伪代码
+void FAnimNode_ApplyAdditive::Evaluate_AnyThread(
+    FPoseContext& Output)
+{
+    // 1.先计算基础姿势
+    Base.Evaluate(Output);
+
+    // 2.如果叠加权重接近0
+    // 则不需要继续计算增量姿势
+    if (!FAnimWeight::IsRelevant(ActualAlpha))
+    {
+        return;
+    }
+
+    // 3.创建临时增量姿势上下文
+    FPoseContext AdditiveContext(Output, true);
+
+    // 4.计算增量动画姿势
+    Additive.Evaluate(AdditiveContext);
+
+    // 5.包装基础姿势和增量姿势
+    FAnimationPoseData BaseData(Output);
+
+    FAnimationPoseData AdditiveData(
+        AdditiveContext
+    );
+
+    // 6.将增量应用到基础姿势
+    FAnimationRuntime::AccumulateAdditivePose(
+        BaseData,
+        AdditiveData,
+        ActualAlpha,
+        AAT_LocalSpaceBase
+    );
+
+    // 7.保证骨骼旋转归一化
+    Output.Pose.NormalizeRotations();
+}
+```
+
+可以重点查看：
+
+```cpp
+FAnimationRuntime::AccumulateAdditivePose()
+```
+
+以及：
+
+```cpp
+FTransform::AccumulateWithAdditiveScale()
+```
+
+前者负责根据增量类型累积动画姿势，后者体现了骨骼变换的增量组合规则。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/Engine/FAnimationRuntime/AccumulateAdditivePose?utm_source=chatgpt.com)
+
+---
+
+## 14.4 Layered Blend Per Bone 底层原理
+
+UE 需要记录每根骨骼受到哪个动画层影响以及影响程度。
+
+可以简化理解为：
+
+```cpp
+struct FPerBoneBlendWeight
+{
+    // 当前骨骼使用哪个动画层
+    int32 SourceIndex;
+
+    // 当前骨骼的融合权重
+    float BlendWeight;
+};
+```
+
+假设目前有三个动画来源：
+
+```cpp
+BasePose    // 跑步
+
+BlendPose0  // 上半身攻击
+
+BlendPose1  // 头部动作
+```
+
+则可以形成类似的数据：
+
+| 骨骼 | 来源 | 权重 |
+|---|---|---:|
+| Root | BasePose | 0 |
+| Pelvis | BasePose | 0 |
+| Spine_01 | BlendPose0 | 0.3 |
+| Spine_02 | BlendPose0 | 0.6 |
+| UpperArm_R | BlendPose0 | 1.0 |
+| Neck | BlendPose1 | 0.7 |
+| Head | BlendPose1 | 1.0 |
+
+其中表内权重表示覆盖层对基础姿势的影响。
+
+核心思路是提前根据 Skeleton、Branch Filter 或 Blend Mask 建立骨骼影响关系，在运行时结合实际动画层权重进行计算。
+
+这样可以避免每帧都从骨骼名称开始搜索整个骨骼树。
+
+---
+
+# 十五、鸣潮类动作游戏中的实际架构设计
+
+下面是一套适用于高速动作游戏的示例方案，不代表《鸣潮》实际内部实现。
+
+## 15.1 动画层级设计
+
+```mermaid
+flowchart TD
+    A["基础移动层<br/>待机、跑步、跳跃、落地"]
+    A --> B["战斗姿势层<br/>持剑、持枪、战斗待机"]
+    B --> C["技能动作层<br/>普攻、蓄力、技能 Montage"]
+    C --> D["方向修正层<br/>锁敌、瞄准、转身"]
+    D --> E["增量反馈层<br/>呼吸、受击、后坐力"]
+    E --> F["高优先级全身动作<br/>击飞、倒地、处决"]
+    F --> G["IK 修正层<br/>武器握持、脚部贴地"]
+    G --> H["最终角色姿势"]
+
+    style A fill:#2878b5,color:#fff
+    style C fill:#8b5bb5,color:#fff
+    style E fill:#d97706,color:#fff
+    style F fill:#be4545,color:#fff
+    style H fill:#16835d,color:#fff
+```
+
+不同层级的职责如下。
+
+| 动画层 | 实现技术 |
+|---|---|
+| 基础移动 | State Machine、Blend Space |
+| 战斗姿势 | Layered Blend Per Bone、姿势切换 |
+| 技能播放 | Montage、Slot |
+| 锁敌瞄准 | Aim Offset、骨骼旋转修正 |
+| 轻微受击 | Additive Animation |
+| 强制受击 | Full Body Montage |
+| 脚部贴地 | Two Bone IK、Control Rig |
+| 双手握武器 | Hand IK、FABRIK、Two Bone IK |
+
+---
+
+## 15.2 不同攻击动作应该如何选择融合方式？
+
+| 场景 | 推荐技术 | 原因 |
+|---|---|---|
+| 站立切换跑步 | Blend Space | 连续速度变化 |
+| 跑步中开枪 | 分层融合 | 保留下半身移动 |
+| 开枪后坐力 | Additive | 增加枪口和身体反馈 |
+| 移动中轻攻击 | 分层融合或专用移动攻击 | 根据攻击是否依赖下半身发力决定 |
+| 大剑全力劈砍 | 全身 Montage | 需要腰部、腿部共同发力 |
+| 攻击被轻微命中 | Additive | 保留当前攻击动作 |
+| 攻击被打断 | 全身受击 Montage | 进入受击状态 |
+| 被击飞 | 全身动画结合移动逻辑或物理 | 改变角色运动状态 |
+| 攻击取消进入闪避 | 短过渡或惯性融合 | 降低动作切换突变 |
+| 战斗呼吸 | Additive | 可复用到多个基础姿势 |
+| 锁定敌人 | Aim Offset | 增加方向偏移 |
+| 双手持剑 | IK | 保证手部与武器接触 |
+
+---
+
+## 15.3 为什么很多近战攻击不能简单地做上下半身分离？
+
+因为真实的攻击动作往往是一条完整的发力链。
+
+以大剑横扫为例：
+
+```mermaid
+flowchart LR
+    A["腿部蹬地"] --> B["骨盆旋转"]
+    B --> C["腰部转动"]
+    C --> D["肩膀发力"]
+    D --> E["手臂挥刀"]
+```
+
+如果强制将下半身替换为跑步动画，可能产生：
+
+- 腰部旋转不足。
+- 攻击没有力量感。
+- 武器轨迹改变。
+- 脚部滑动。
+- 身体上下半部分脱节。
+- 技能攻击距离出现偏差。
+
+因此，在高质量动作游戏中，重攻击、突进攻击、处决动作等通常更适合采用全身动作方案。
+
+再结合：
+
+- Root Motion，根运动。
+- Motion Warping，运动扭曲。
+- Orientation Warping，朝向修正。
+- Distance Matching，距离匹配。
+- IK，末端约束。
+
+这些技术共同保证动作的空间表现。
+
+---
+
+# 十六、动作融合对攻击判定有什么影响？
+
+这一点对动作游戏客户端开发尤其重要。
+
+假设角色挥刀过程中，使用武器 Socket 进行攻击检测。
+
+原始攻击动画中：
+
+```cpp
+SwordTip = (150, 0, 100);
+```
+
+但是融合跑步、瞄准和受击增量之后：
+
+```cpp
+SwordTip = (135, 20, 110);
+```
+
+武器的实际位置已经发生变化。
+
+那么攻击检测应该使用哪个位置？
+
+取决于项目的判定设计。
+
+## 16.1 方案一：使用最终骨骼姿势进行检测
+
+```cpp
+FVector SwordTip =
+    WeaponMesh->GetSocketLocation(
+        TEXT("SwordTip")
+    );
+
+FVector SwordBase =
+    WeaponMesh->GetSocketLocation(
+        TEXT("SwordBase")
+    );
+```
+
+使用完成相关动画求值、骨骼刷新和武器挂接更新后的 Socket 位置进行 Sweep 检测。
+
+优点：
+
+- 视觉动作与碰撞轨迹容易保持一致。
+- 能够体现动态的骨骼姿势变化。
+
+缺点：
+
+- 动画融合可能改变实际攻击范围。
+- 不同端动画求值差异可能导致判定差异。
+- 专用服务器需要考虑骨骼更新成本。
+
+## 16.2 方案二：使用独立的攻击轨迹数据
+
+提前从攻击动画中烘焙武器轨迹。
+
+```cpp
+struct FWeaponTraceSample
+{
+    float Time;
+
+    FVector SwordBase;
+
+    FVector SwordTip;
+};
+```
+
+运行时按照技能时间采样轨迹，并根据角色的权威变换转换到世界空间。
+
+这样可以减少呼吸、轻微受击、视觉修正等动画层对实际攻击范围的干扰。
+
+但如果攻击使用了 Motion Warping、动态转向等机制，也需要同步修正烘焙轨迹。
+
+## 16.3 推荐设计思路
+
+对于多人高速动作游戏，可以明确区分：
+
+- **判定相关动作**，例如攻击姿势、突进位移、允许影响攻击方向的瞄准修正。
+- **纯视觉动作**，例如待机呼吸、装饰性抖动、轻微身体反馈。
+
+根据技能需求选择是否让某个动画层影响战斗判定，并由服务器执行或验证最终伤害。
+
+---
+
+# 十七、动作融合的性能优化
+
+假设：
+
+- 同屏 100 个角色。
+- 每个角色有 200 根参与计算的骨骼。
+- 每个角色需要处理 5 个动画层。
+- 游戏每秒运行 60 帧。
+
+粗略估算骨骼层处理规模：
+
+\[
+100\times200\times5\times60
+=6,000,000
+\]
+
+即每秒可能涉及数百万次骨骼与动画层相关的处理。
+
+这只是工作量的粗略估算，真实开销还取决于动画解压、节点裁剪、骨骼数量、内存访问和并行调度。
+
+### 常用优化方式
+
+| 优化技术 | 原理 |
+|---|---|
+| Cached Pose | 避免相同动画图分支重复求值 |
+| LOD Threshold | 远距离关闭不必要的动画节点 |
+| Bone LOD | 减少参与计算的骨骼数量 |
+| 权重裁剪 | 权重接近零时跳过无关姿势求值 |
+| Parallel Animation | 将符合条件的动画任务交给工作线程 |
+| URO | 降低部分角色动画更新频率 |
+| Animation Budget Allocator | 根据预算和重要度分配动画计算资源 |
+| Animation Sharing | 多角色共享适合共享的动画状态与计算结果 |
+| 减少空间转换 | 避免不必要的 Local 和 Component Space 转换 |
+| Inertialization | 减少部分过渡中的双动画持续求值 |
+
+特别要注意：
+
+**使用了骨骼遮罩，并不意味着被遮罩排除的骨骼一定不会进行动画采样。**
+
+例如，一个只有右手受到影响的动画层，其输入动画仍可能求值整个所需骨骼姿势，随后才执行逐骨骼混合。
+
+实际优化需要结合 Unreal Insights 的动画性能数据进行分析。
+
+---
+
+# 十八、高频面试题及参考答案
+
+## 1. 动作融合和动作叠加有什么区别？★★★★★
+
+普通动作融合通过权重在多个完整姿势之间进行插值。
+
+动作叠加先计算目标姿势相对于参考姿势的变化量，再将变化量应用到当前基础姿势。
+
+普通融合主要用于动作切换，增量叠加主要用于呼吸、后坐力和轻微受击等可复用的动作反馈。
+
+---
+
+## 2. 骨骼动画融合的底层原理是什么？★★★★★
+
+首先对参与融合的动画进行采样，得到各自的骨骼姿势。
+
+然后遍历需要计算的骨骼：
+
+- 平移使用线性插值。
+- 旋转使用四元数插值或归一化加权混合。
+- 缩放使用线性插值。
+
+计算完成后，得到最终局部空间姿势，再根据骨骼层级计算组件空间变换，最终用于骨骼蒙皮。
+
+---
+
+## 3. 为什么旋转需要使用四元数？★★★★★
+
+欧拉角存在角度跨越、旋转顺序和万向节死锁等问题。
+
+单位四元数能够稳定表示三维旋转，并且可以通过 Nlerp 和 Slerp 等方式实现平滑插值。
+
+计算时还需要注意四元数的双重表示、最短路径选择以及归一化。
+
+---
+
+## 4. 如何实现角色一边跑步一边攻击？★★★★★
+
+使用移动状态机或 Blend Space 生成基础移动姿势，通过 Save Cached Pose 缓存。
+
+在一个分支中使用 Slot 播放攻击 Montage，再通过 Layered Blend Per Bone 从脊椎骨骼开始融合攻击姿势。
+
+下半身保留移动动画，上半身使用攻击动画，腰部通过 Blend Depth 或 Blend Mask 实现平滑过渡。
+
+---
+
+## 5. Additive 动画是如何计算出来的？★★★★★
+
+平移增量：
+
+\[
+\Delta T=T_{Target}-T_{Reference}
+\]
+
+旋转增量：
+
+\[
+Q_\Delta=Q_{Target}Q_{Reference}^{-1}
+\]
+
+缩放增量：
+
+\[
+\Delta S=S_{Target}/S_{Reference}-1
+\]
+
+运行时，将带有权重的变化量应用到当前基础姿势。
+
+---
+
+## 6. Local Space Additive 和 Mesh Space Additive 有什么区别？★★★★★
+
+Local Space 以父骨骼坐标系作为旋转参考，适合呼吸、局部受击等需要跟随身体姿势的动作。
+
+Mesh Space 以骨骼网格体组件坐标系作为旋转参考，可以减少父骨骼朝向对旋转偏移方向的影响，适合瞄准和方向修正。
+
+Mesh Space 通常需要额外的空间转换计算。
+
+---
+
+## 7. 为什么走路和跑步融合时会出现滑步？★★★★★
+
+主要原因包括：
+
+- 动画相位不一致。
+- 左右脚着地时机不一致。
+- 实际移动速度与动画步幅不一致。
+- 混合后的落脚位置发生变化。
+
+可以使用 Sync Group、Sync Marker、播放速率调整、Stride Warping、Foot IK 和 Foot Lock 等技术解决。
+
+---
+
+## 8. Layered Blend Per Bone 的 Blend Depth 有什么作用？★★★★★
+
+用于控制骨骼分支上的融合权重变化。
+
+- 0 表示指定骨骼及其子骨骼完整受到影响。
+- 正数控制权重由分支起点到后续子骨骼逐渐增加。
+- 负数可以用于减弱或排除已有分支影响。
+
+---
+
+## 9. 为什么多个增量动画的叠加顺序会影响结果？★★★★
+
+因为三维旋转使用四元数乘法，而四元数乘法通常不满足交换律。
+
+此外，不同动画层还可能处于不同坐标空间，后续的完整姿势覆盖和 IK 修正也会改变之前的叠加效果。
+
+---
+
+## 10. 惯性融合和普通融合有什么区别？★★★★★
+
+普通融合在过渡期间持续对来源动画和目标动画进行求值，再根据权重混合。
+
+惯性融合利用历史骨骼姿势、速度和偏移信息，使旧动作的运动趋势逐渐衰减到目标姿势。
+
+适合快速切换、攻击取消等场景，同时可以降低部分过渡阶段的动画求值成本。
+
+---
+
+## 11. 两个动画都影响同一根骨骼时，应该怎么处理？★★★★
+
+需要根据动画的业务含义决定：
+
+- 两个完整姿势之间平滑切换，使用普通融合。
+- 不同身体区域需要不同动作，使用逐骨骼分层融合。
+- 需要在原动作上增加额外变化，使用增量叠加。
+- 高优先级动作需要打断当前动作，使用覆盖层和状态切换。
+- 需要保证手脚满足空间约束，使用 IK。
+
+同时需要明确动画层优先级和节点顺序。
+
+---
+
+## 12. 为什么角色在播放攻击动画时，武器会偏离原来的攻击轨迹？★★★★★
+
+可能是因为：
+
+- 上下半身分层改变了骨盆和脊椎的朝向。
+- Aim Offset 改变了上半身旋转。
+- 受击增量改变了手臂位置。
+- IK 修改了手掌最终位置。
+- 动画融合权重尚未达到 100%。
+- Socket 查询发生在骨骼刷新之前。
+
+解决时需要检查最终求值姿势、动画层影响范围、骨骼更新时序以及攻击轨迹判定方案。
+
+---
+
+# 十九、最后总结
+
+整套动作融合系统可以归纳成以下几个问题。
+
+| 核心技术 | 解决的问题 |
+|---|---|
+| Animation Sampling | 当前时刻动画是什么姿势？ |
+| Animation Blending | 多个姿势如何平滑过渡？ |
+| Blend Space | 如何根据速度和方向计算动画权重？ |
+| Layered Blend Per Bone | 哪些骨骼受到哪些动画影响？ |
+| Additive Animation | 如何在已有动作基础上增加变化？ |
+| Mesh Space Additive | 如何让旋转偏移方向保持稳定？ |
+| Sync Group | 如何让多个动画的运动阶段一致？ |
+| Inertialization | 如何保持动作切换时的运动连续性？ |
+| IK | 如何让最终姿势满足空间约束？ |
+| Motion Warping | 如何让动作位移适应实际目标位置？ |
+
+对于 **UE5 中高级动作游戏客户端开发岗位**，最值得深入掌握的是下面这条计算链。
+
+```mermaid
+flowchart TD
+    A["动画资源采样"] --> B["FCompactPose 骨骼姿势"]
+    B --> C["四元数与变换融合"]
+    C --> D["逐骨骼分层融合"]
+    D --> E["Additive 增量叠加"]
+    E --> F["骨骼空间转换"]
+    F --> G["IK 与程序化修正"]
+    G --> H["最终骨骼姿势"]
+    H --> I["蒙皮渲染与 Socket 更新"]
+```
+
+**普通融合决定姿势之间如何过渡，分层融合决定每根骨骼受到谁的影响，动作叠加决定在当前姿势上额外增加什么变化，IK 则负责最终的空间约束。**
+
+理解这四者的数学原理和计算顺序，就掌握了现代动作游戏动画系统中非常核心的一部分。
