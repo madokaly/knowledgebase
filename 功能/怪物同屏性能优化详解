@@ -1,0 +1,3627 @@
+# UE5 上万只怪物同屏性能优化详解
+
+以 UE5 开发的商业动作游戏为背景，假设现在有这样一个需求。
+
+- 同屏存在 10000 只怪物。
+- 所有怪物都需要移动、追击玩家。
+- 怪物之间需要一定程度的碰撞和避让。
+- 每只怪物都可以独立受到伤害、死亡。
+- 玩家释放大范围技能时，可以同时攻击上千只怪物。
+- 目标帧率为 60 FPS。
+
+这类需求常见于割草类游戏、大规模军团战斗、开放世界怪物围攻、丧尸潮等场景。
+
+**核心优化思路是数据导向设计、分级模拟、批量计算、空间划分、GPU 实例化渲染，以及逻辑层与表现层分离。**
+
+如果采用传统的 UE Character 架构直接生成 10000 只完整怪物，即使每只怪物的逻辑非常简单，也很容易产生严重的性能问题。
+
+---
+
+# 一、整体优化方案
+
+先看一张整体架构图，后面逐个模块详细讲解。
+
+```mermaid
+flowchart TD
+    A["10000 只怪物"] --> B["怪物管理系统"]
+    B --> C["ECS / MassEntity<br/>集中管理怪物数据"]
+    C --> D["重要性评估与分级"]
+    D --> E["近距离 50只"]
+    D --> F["中距离 450只"]
+    D --> G["远距离 9500只"]
+
+    E --> H["完整战斗AI<br/>骨骼动画<br/>精细碰撞"]
+    F --> I["简化AI<br/>共享动画<br/>简化碰撞"]
+    G --> J["群体AI<br/>GPU动画<br/>实例化渲染"]
+
+    C --> K["空间网格"]
+    K --> L["邻居查询与避让"]
+    K --> M["技能范围检测"]
+    K --> N["目标搜索"]
+
+    C --> O["多线程批量更新"]
+    O --> P["批量提交渲染数据"]
+```
+
+整体优化可以分为以下几个模块。
+
+| 优化模块 | 核心技术 | 优先级 |
+|---|---|---|
+| 对象架构 | ECS、MassEntity、数据导向设计 | ★★★★★ |
+| Tick 优化 | 集中更新、分帧、降频 | ★★★★★ |
+| AI 优化 | 分级AI、群体AI、简化状态机 | ★★★★★ |
+| 寻路优化 | Flow Field 流场寻路、路径共享 | ★★★★★ |
+| 碰撞优化 | 空间网格、简化碰撞、局部避让 | ★★★★★ |
+| 动画优化 | 动画共享、动画预算、VAT | ★★★★★ |
+| 渲染优化 | GPU Instancing、ISM、LOD | ★★★★★ |
+| 战斗优化 | 范围查询、批量伤害计算 | ★★★★★ |
+| 多线程优化 | ParallelFor、UE Tasks | ★★★★★ |
+| 生命周期优化 | 对象池、分帧创建与回收 | ★★★★ |
+| 特效优化 | Niagara 批处理、数量预算 | ★★★★ |
+| 网络优化 | AOI、分级同步、数据压缩 | ★★★★ |
+| 性能分析 | Unreal Insights、GPU Profiler | ★★★★★ |
+
+---
+
+# 二、为什么直接生成 10000 个 Character 会卡？
+
+## 2.1 传统怪物架构
+
+正常情况下，我们可能会这样定义一个怪物。
+
+```cpp
+class AMonsterCharacter : public ACharacter
+{
+    // AI控制器
+    AAIController* AIController;
+
+    // 行为树组件
+    UBehaviorTreeComponent* BehaviorTree;
+
+    // 技能系统组件
+    UAbilitySystemComponent* AbilitySystem;
+
+    // 属性组件
+    UAttributeSet* Attributes;
+
+    // 感知组件
+    UAIPerceptionComponent* Perception;
+
+    // Character 本身还拥有
+
+    // 胶囊体碰撞组件
+    // UCapsuleComponent
+
+    // 骨骼网格体组件
+    // USkeletalMeshComponent
+
+    // 角色移动组件
+    // UCharacterMovementComponent
+};
+```
+
+一只怪物实际上可能拥有大量 UObject、ActorComponent 和运行时状态。
+
+```mermaid
+flowchart TD
+    A["AMonsterCharacter"] --> B["AIController"]
+    A --> C["CharacterMovementComponent"]
+    A --> D["SkeletalMeshComponent"]
+    A --> E["CapsuleComponent"]
+    A --> F["AbilitySystemComponent"]
+
+    B --> G["行为树"]
+    B --> H["黑板"]
+    B --> I["感知系统"]
+
+    D --> J["AnimInstance"]
+    J --> K["动画状态机"]
+    J --> L["动画混合"]
+    J --> M["IK计算"]
+
+    F --> N["AttributeSet"]
+    F --> O["GameplayAbility"]
+    F --> P["GameplayEffect"]
+```
+
+如果每只怪物平均关联 15 个 UObject，那么 10000 只怪物就可能关联约 15 万个 UObject。
+
+这些对象会带来额外的开销。
+
+- UObject 创建和初始化。
+- 组件注册和反注册。
+- Tick 调度。
+- 内存分配。
+- GC 垃圾回收。
+- CPU Cache Miss（缓存未命中）。
+- 物理场景更新。
+- 动画姿势计算。
+- 渲染状态更新。
+
+## 2.2 每帧性能预算
+
+60 FPS 下，每帧只有：
+
+\[
+\frac{1000}{60}=16.67ms
+\]
+
+假设每只怪物的各项 CPU 串行开销如下。
+
+| 模块 | 单只怪物耗时 | 10000只累计耗时 |
+|---|---:|---:|
+| AI | 3 μs | 30 ms |
+| 移动 | 5 μs | 50 ms |
+| 动画 | 8 μs | 80 ms |
+| 碰撞 | 3 μs | 30 ms |
+| 其他逻辑 | 1 μs | 10 ms |
+| 合计 | 20 μs | 200 ms |
+
+即使每只怪物只需要 20 微秒，串行执行也需要 200 毫秒。
+
+如果希望将怪物逻辑控制在 4 ms 内。
+
+\[
+\frac{4ms}{10000}=0.4\mu s
+\]
+
+平均每只怪物每帧只有 400 纳秒的串行计算预算。
+
+以上是用于理解数量级的假设数据，并非 UE 实测结果。实际工程还需要考虑多线程、流水线并行及等待时间。
+
+这也是为什么面对上万单位时，需要从架构层面解决问题。
+
+---
+
+# 三、第一大核心优化：ECS 数据导向架构
+
+这是整个万人同屏系统的基础，也是面试非常容易深入追问的部分。
+
+## 3.1 传统面向对象架构的问题
+
+传统 OOP（Object-Oriented Programming，面向对象编程）。
+
+```cpp
+TArray<AMonsterCharacter*> Monsters;
+
+for (AMonsterCharacter* Monster : Monsters)
+{
+    Monster->UpdateAI();
+
+    Monster->UpdateMovement();
+
+    Monster->UpdateCombat();
+}
+```
+
+这里虽然 `TArray` 中的指针连续存储，但指针指向的怪物对象可能分散在内存各处。
+
+```mermaid
+flowchart LR
+    A["指针数组"] --> B["怪物1"]
+    A --> C["怪物2"]
+    A --> D["怪物3"]
+    B --> E["移动组件1"]
+    C --> F["移动组件2"]
+    D --> G["移动组件3"]
+```
+
+CPU 更新怪物移动时，可能需要反复访问不同内存区域。
+
+例如：
+
+```cpp
+Monster
+    ->GetCharacterMovement()
+    ->Velocity;
+```
+
+访问过程可能涉及多次指针间接寻址。
+
+当对象数量达到上万时，CPU 可能消耗大量时间等待内存数据。
+
+---
+
+## 3.2 ECS 架构
+
+ECS 全称为 Entity Component System。
+
+| 名称 | 中文 | 作用 |
+|---|---|---|
+| Entity | 实体 | 表示怪物身份 |
+| Component | 数据组件 | 保存位置、速度、生命值等数据 |
+| System | 系统 | 批量处理具有某类数据的实体 |
+
+例如将怪物拆分为以下数据。
+
+```cpp
+// 位置数据
+struct FMonsterPosition
+{
+    FVector3f Position;
+};
+
+// 移动数据
+struct FMonsterMovement
+{
+    FVector3f Velocity;
+
+    float MoveSpeed;
+};
+
+// 生命值数据
+struct FMonsterHealth
+{
+    float HP;
+
+    float MaxHP;
+};
+
+// AI数据
+struct FMonsterAI
+{
+    uint8 State;
+
+    int32 TargetID;
+};
+```
+
+然后由不同系统统一更新。
+
+```mermaid
+flowchart TD
+    A["怪物实体 ID"] --> B["位置数据"]
+    A --> C["速度数据"]
+    A --> D["生命值数据"]
+    A --> E["AI状态数据"]
+
+    F["移动系统"] --> B
+    F --> C
+
+    G["战斗系统"] --> D
+
+    H["AI系统"] --> E
+    H --> C
+```
+
+移动系统只需要关心位置和速度。
+
+战斗系统只需要关心生命值、属性和状态。
+
+减少无关数据访问，提高 CPU 缓存利用率。
+
+---
+
+## 3.3 AoS 和 SoA 的区别
+
+这是 ECS 相关的高频面试题。
+
+### AoS（Array of Structures，结构体数组）
+
+```cpp
+struct FMonster
+{
+    FVector3f Position;
+    FVector3f Velocity;
+
+    float HP;
+    float Attack;
+
+    uint8 AIState;
+};
+
+TArray<FMonster> Monsters;
+```
+
+内存逻辑布局如下。
+
+| 怪物 | 数据 |
+|---|---|
+| 怪物1 | Position1、Velocity1、HP1、Attack1、State1 |
+| 怪物2 | Position2、Velocity2、HP2、Attack2、State2 |
+| 怪物3 | Position3、Velocity3、HP3、Attack3、State3 |
+
+如果只需要更新位置和速度，读取缓存行时可能同时带入大量无关数据。
+
+### SoA（Structure of Arrays，数组结构）
+
+```cpp
+struct FMonsterData
+{
+    TArray<FVector3f> Positions;
+
+    TArray<FVector3f> Velocities;
+
+    TArray<float> Healths;
+
+    TArray<float> Attacks;
+
+    TArray<uint8> AIStates;
+};
+```
+
+内存逻辑布局如下。
+
+| 数据类型 | 连续存储的数据 |
+|---|---|
+| Positions | P1、P2、P3、P4…… |
+| Velocities | V1、V2、V3、V4…… |
+| Healths | HP1、HP2、HP3、HP4…… |
+| Attacks | A1、A2、A3、A4…… |
+
+移动系统可以直接批量遍历。
+
+```cpp
+void UpdateMovement(float DeltaTime)
+{
+    const int32 Count = Positions.Num();
+
+    for (int32 i = 0; i < Count; ++i)
+    {
+        // 连续访问位置与速度数据
+        Positions[i] += Velocities[i] * DeltaTime;
+    }
+}
+```
+
+这样做主要有四个优势。
+
+- 内存连续，减少 Cache Miss。
+- 减少指针间接访问。
+- 更容易进行 SIMD（单指令多数据）优化。
+- 更容易进行多线程分块计算。
+
+假设常见 CPU Cache Line（缓存行）大小为 64 字节。
+
+如果每个怪物结构体为 256 字节，而我们只需要其中的 4 字节生命值，那么遍历生命值时会浪费大量缓存带宽。
+
+使用连续的 `float` 数组，一条 64 字节缓存行可以容纳 16 个生命值。
+
+当然，如果某个系统每次都需要访问一个怪物的全部数据，AoS 也可能更合适。
+
+---
+
+# 四、UE5 中如何使用 MassEntity 实现 ECS？
+
+UE5 提供了原生的数据导向框架 **MassEntity**。
+
+Epic 的 MassGameplay 还提供了表现形式切换、LOD、生成、网络复制、StateTree 等相关功能，适合大规模群体模拟。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/overview-of-mass-entity-in-unreal-engine?utm_source=chatgpt.com)
+
+## 4.1 MassEntity 核心概念
+
+| UE 类型 | 中文解释 | 作用 |
+|---|---|---|
+| FMassEntityHandle | 实体句柄 | 标识一只怪物 |
+| FMassFragment | 数据片段 | 保存具体数据 |
+| FMassTag | 标签 | 标识实体具有某种特征 |
+| FMassArchetype | 原型 | 相同数据组成的实体集合 |
+| Chunk | 数据块 | 批量存储实体数据 |
+| UMassProcessor | 处理器 | 批量执行逻辑 |
+| FMassEntityQuery | 实体查询 | 筛选符合要求的实体 |
+| FMassEntityManager | 实体管理器 | 管理实体生命周期 |
+
+## 4.2 定义怪物 Fragment
+
+```cpp
+// 怪物移动数据
+USTRUCT()
+struct FMonsterMoveFragment : public FMassFragment
+{
+    GENERATED_BODY()
+
+    FVector3f Velocity = FVector3f::ZeroVector;
+
+    float MaxSpeed = 300.0f;
+};
+
+// 怪物生命值
+USTRUCT()
+struct FMonsterHealthFragment : public FMassFragment
+{
+    GENERATED_BODY()
+
+    float HP = 100.0f;
+
+    float MaxHP = 100.0f;
+};
+
+// 怪物AI状态
+USTRUCT()
+struct FMonsterAIFragment : public FMassFragment
+{
+    GENERATED_BODY()
+
+    uint8 State = 0;
+
+    float NextThinkTime = 0.0f;
+};
+```
+
+## 4.3 Archetype 和 Chunk 的底层原理
+
+假设现在有三种怪物。
+
+| 怪物类型 | Fragment 组成 |
+|---|---|
+| 普通怪物 | 位置、移动、生命 |
+| 远程怪物 | 位置、移动、生命、远程攻击 |
+| Boss | 位置、移动、生命、技能、霸体 |
+
+MassEntity 会根据 Fragment 等组成，将不同实体放入不同 Archetype。
+
+```mermaid
+flowchart TD
+    A["MassEntityManager"] --> B["Archetype A 普通怪"]
+    A --> C["Archetype B 远程怪"]
+    A --> D["Archetype C Boss"]
+
+    B --> E["Chunk 1"]
+    B --> F["Chunk 2"]
+
+    E --> G["连续的位置数组"]
+    E --> H["连续的速度数组"]
+    E --> I["连续的生命值数组"]
+
+    C --> J["包含远程攻击数据"]
+    D --> K["包含技能与霸体数据"]
+```
+
+移动处理器可以查询所有同时具有位置和移动数据的 Archetype，然后逐个 Chunk 更新。
+
+```cpp
+// 核心逻辑示意，省略Processor注册及版本相关接口
+
+void UpdateMonsterChunk(
+    TArrayView<FTransformFragment> Transforms,
+    TConstArrayView<FMonsterMoveFragment> Moves,
+    float DeltaTime)
+{
+    for (int32 i = 0; i < Transforms.Num(); ++i)
+    {
+        FTransform& Transform =
+            Transforms[i].GetMutableTransform();
+
+        const FVector Velocity(Moves[i].Velocity);
+
+        // 批量更新怪物位置
+        Transform.AddToTranslation(
+            Velocity * DeltaTime
+        );
+    }
+}
+```
+
+### MassEntity 使用中需要注意的问题
+
+**不要频繁修改实体的 Fragment 组成。**
+
+例如用添加和删除 Tag 的方式，频繁切换怪物的各种瞬时状态。
+
+```cpp
+// 每隔几帧就添加、删除不同的状态Tag
+FMonsterMovingTag
+FMonsterAttackingTag
+FMonsterHitTag
+```
+
+实体组成发生变化时，可能需要迁移到其他 Archetype，产生数据移动与结构修改开销。
+
+对于高频变化的状态，通常可以直接使用枚举。
+
+```cpp
+enum class EMonsterState : uint8
+{
+    Idle,
+    Move,
+    Attack,
+    Hit,
+    Dead
+};
+```
+
+对于稳定的分类，例如飞行怪物、地面怪物、远程怪物，可以使用 Tag 方便系统筛选。
+
+---
+
+# 五、第二大核心优化：分级模拟 LOD
+
+很多人一提到 LOD，就只想到模型减面。
+
+实际上，大规模怪物系统需要对多个模块分别进行 LOD。
+
+LOD 全称为 Level of Detail，细节层次。
+
+## 5.1 不同类型的 LOD
+
+| LOD 类型 | 降低的开销 |
+|---|---|
+| Mesh LOD | 模型顶点、三角形数量 |
+| Animation LOD | 骨骼数量、动画更新频率 |
+| AI LOD | 决策复杂度、决策频率 |
+| Physics LOD | 碰撞复杂度、物理模拟 |
+| Simulation LOD | 移动、行为、状态更新频率 |
+| Render LOD | 材质、阴影、渲染方式 |
+| Network LOD | 网络同步频率与数据量 |
+| Effect LOD | 粒子数量、特效复杂度 |
+
+## 5.2 具体分级方案
+
+假设玩家周围有 10000 只怪物。
+
+以下为一套初始设计参数，实际需要根据目标平台压测调整。
+
+| 属性 | LOD0 近距离 | LOD1 中距离 | LOD2 远距离 |
+|---|---:|---:|---:|
+| 数量预算 | 50 | 450 | 9500 |
+| 表现形式 | Character / Actor | 简化Actor / ISM | ISM |
+| AI决策 | 20 Hz | 5 Hz | 1 Hz |
+| 移动模拟 | 60 Hz | 20 Hz | 5 Hz |
+| 动画 | 完整骨骼动画 | 共享或降频动画 | GPU动画 |
+| 碰撞 | 胶囊体 | 简化几何体 | 数学检测 |
+| 寻路 | 精细寻路 | 共享路径 | 流场 |
+| 战斗 | 完整技能逻辑 | 简化战斗 | 数据化结算 |
+| 阴影 | 动态阴影 | 简化阴影 | 关闭或廉价阴影 |
+| IK | 按需开启 | 关闭 | 关闭 |
+
+## 5.3 分级之后能节省多少计算？
+
+假设所有怪物原本每秒更新 60 次 AI。
+
+\[
+10000\times60=600000
+\]
+
+每秒需要执行 60 万次 AI 更新。
+
+分级之后：
+
+\[
+50\times20=1000
+\]
+
+\[
+450\times5=2250
+\]
+
+\[
+9500\times1=9500
+\]
+
+总计：
+
+\[
+1000+2250+9500=12750
+\]
+
+AI 更新次数减少约：
+
+\[
+1-\frac{12750}{600000}=97.875\%
+\]
+
+| 方案 | 每秒AI更新次数 |
+|---|---:|
+| 全部60Hz | 600000 |
+| 分级模拟 | 12750 |
+| 减少比例 | 97.875% |
+
+注意，这里减少的是更新次数，实际 CPU 耗时还取决于每次更新的复杂度及调度开销。
+
+---
+
+## 5.4 如何判断怪物的重要性？
+
+只根据距离判断存在问题。
+
+例如：
+
+- 一只距离玩家 30 米的弓箭手正在攻击玩家。
+- 一只距离玩家 5 米的怪物已经死亡。
+- 一只距离玩家 50 米的 Boss 正在释放大招。
+- 一只处于镜头外的怪物即将偷袭玩家。
+
+这些怪物的优先级不能只由距离决定。
+
+可以设计 Significance（重要性评分）系统。
+
+```cpp
+float CalculateSignificance(const FMonster& Monster)
+{
+    float Score = 0.0f;
+
+    // 距离越近，重要性越高
+    Score += Monster.DistanceScore * 40.0f;
+
+    // 屏幕占比
+    Score += Monster.ScreenSizeScore * 20.0f;
+
+    // 正在攻击玩家
+    if (Monster.bAttackingPlayer)
+    {
+        Score += 50.0f;
+    }
+
+    // 被玩家锁定
+    if (Monster.bLockedByPlayer)
+    {
+        Score += 80.0f;
+    }
+
+    // Boss强制提高重要性
+    if (Monster.bIsBoss)
+    {
+        Score += 100.0f;
+    }
+
+    return Score;
+}
+```
+
+再根据重要性分配高精度模拟预算。
+
+UE 的 MassLOD 本身也支持按距离、数量上限等条件划分不同等级，并且允许视觉、模拟、网络采用不同的 LOD。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/overview-of-mass-gameplay-in-unreal-engine?utm_source=chatgpt.com)
+
+---
+
+## 5.5 如何避免怪物频繁切换 LOD？
+
+假设规定 10 米以内使用完整 Actor。
+
+当玩家与怪物的距离不断变化：
+
+```text
+9.9m → 10.1m → 9.8m → 10.2m
+```
+
+就会频繁产生升级、降级、组件启停等操作。
+
+解决方案是 **Hysteresis（迟滞机制）**。
+
+```mermaid
+stateDiagram-v2
+    state "高精度怪物" as High
+    state "低精度怪物" as Low
+
+    Low --> High : 距离小于8米
+    High --> Low : 距离大于12米
+```
+
+```cpp
+if (LOD == EMonsterLOD::Low)
+{
+    if (Distance < 800.0f)
+    {
+        PromoteToHighLOD();
+    }
+}
+else
+{
+    if (Distance > 1200.0f)
+    {
+        DemoteToLowLOD();
+    }
+}
+```
+
+还可以配合：
+
+- 最短停留时间。
+- 每帧最大切换数量。
+- 高精度怪物数量上限。
+- 预加载和提前升级。
+- 正在执行关键技能时延迟降级。
+
+---
+
+# 六、第三大核心优化：Tick 集中管理、降频与分帧
+
+## 6.1 为什么不建议上万个独立 Tick？
+
+```cpp
+void AMonster::Tick(float DeltaTime)
+{
+    UpdateAI();
+
+    UpdateMovement();
+
+    UpdateCombat();
+}
+```
+
+10000 个独立 Actor Tick 会产生大量调度和对象访问成本。
+
+尤其当每个 Actor 还拥有多个独立 Tick 的组件时，整体开销会进一步增加。
+
+可以使用统一管理器。
+
+```cpp
+class UMonsterManagerSubsystem
+    : public UTickableWorldSubsystem
+{
+public:
+
+    virtual void Tick(float DeltaTime) override
+    {
+        UpdateMonsterAI(DeltaTime);
+
+        UpdateMonsterMovement(DeltaTime);
+
+        UpdateMonsterCombat(DeltaTime);
+
+        UpdateMonsterRendering(DeltaTime);
+    }
+};
+```
+
+每只简化怪物只保存数据，由管理器统一更新。
+
+也可以直接采用 MassProcessor 实现类似的批量调度。
+
+---
+
+## 6.2 降频更新
+
+AI 判断通常没有必要跟随渲染帧率运行。
+
+例如怪物正在追击玩家。
+
+```cpp
+struct FMonsterAIData
+{
+    float ThinkInterval = 0.2f;
+
+    float NextThinkTime = 0.0f;
+};
+```
+
+```cpp
+if (CurrentTime >= AI.NextThinkTime)
+{
+    // 每0.2秒进行一次决策
+    UpdateAI();
+
+    AI.NextThinkTime =
+        CurrentTime + AI.ThinkInterval;
+}
+```
+
+即使 AI 每秒只执行 5 次，移动系统依旧可以持续按照上一次计算得到的方向移动。
+
+**AI 决策频率、移动模拟频率、动画播放频率、渲染频率可以相互独立。**
+
+---
+
+## 6.3 分帧更新
+
+如果所有怪物都设置为每秒更新一次，却都在同一时间执行，就会产生周期性卡顿。
+
+例如：
+
+| 帧数 | AI 更新数量 |
+|---|---:|
+| 第1帧 | 10000 |
+| 第2帧 | 0 |
+| 第3帧 | 0 |
+| …… | 0 |
+| 第61帧 | 10000 |
+
+解决方案是将怪物分组。
+
+假设游戏运行在稳定的 60 FPS，将怪物分成 10 组。
+
+每帧更新一组。
+
+```cpp
+constexpr int32 GroupCount = 10;
+
+const int32 CurrentGroup =
+    FrameCounter % GroupCount;
+
+for (int32 i = CurrentGroup;
+     i < MonsterCount;
+     i += GroupCount)
+{
+    UpdateAI(i);
+}
+```
+
+| 帧数 | 更新组 | 更新数量 |
+|---|---|---:|
+| 第1帧 | 第0组 | 1000 |
+| 第2帧 | 第1组 | 1000 |
+| 第3帧 | 第2组 | 1000 |
+| …… | …… | …… |
+| 第10帧 | 第9组 | 1000 |
+
+这样每只怪物每秒大约更新 6 次。
+
+正式项目中可以进一步采用时间桶调度，避免游戏帧率变化导致 AI 更新频率发生明显变化。也可以将分组数据连续存储，保持缓存访问效率。
+
+---
+
+## 6.4 降频之后如何保证移动流畅？
+
+假设远处怪物每秒只进行 5 次移动模拟，每隔 200 ms 更新一次位置。
+
+如果直接显示模拟位置，怪物就会出现明显的跳动。
+
+可以使用插值。
+
+\[
+P_{render}=P_{previous}+(P_{current}-P_{previous})\times\alpha
+\]
+
+```cpp
+float Alpha = FMath::Clamp(
+    TimeSinceLastUpdate / SimulationInterval,
+    0.0f,
+    1.0f
+);
+
+// 视觉位置插值
+FVector RenderPosition = FMath::Lerp(
+    PreviousPosition,
+    CurrentPosition,
+    Alpha
+);
+```
+
+```mermaid
+flowchart LR
+    A["逻辑位置 A"] --> B["逻辑位置 B"]
+    B --> C["逻辑位置 C"]
+
+    D["视觉位置 A"] --> E["平滑插值"]
+    E --> F["视觉位置 B"]
+    F --> G["平滑插值至 C"]
+```
+
+这种插值方式会带来一个模拟周期左右的显示延迟。
+
+对于远距离怪物通常可以接受，也可以使用速度外推减少延迟，并在收到新的模拟结果后平滑纠正。
+
+对于即将参与近战判定的怪物，应提前提高模拟精度。
+
+**受击检测使用战斗逻辑位置，显示使用平滑后的视觉位置。** 两者偏差需要控制在允许范围内。
+
+---
+
+# 七、第四大核心优化：AI 系统
+
+## 7.1 避免每只怪物运行完整行为树
+
+传统怪物可能拥有以下 AI 逻辑。
+
+```mermaid
+flowchart TD
+    A["AI决策"] --> B["是否死亡"]
+    B --> C["是否受到控制"]
+    C --> D["是否发现玩家"]
+    D --> E["是否进入攻击范围"]
+    E --> F["寻找合适技能"]
+    E --> G["进行寻路"]
+    F --> H["判断技能冷却"]
+    H --> I["释放技能"]
+    G --> J["移动与避障"]
+```
+
+UE 的行为树本身支持事件驱动，可以减少无效轮询。但上万个独立 AIController、黑板、行为树实例、感知组件以及高频 Service 依然可能产生较大开销。
+
+对于普通小怪，可以使用轻量状态机。
+
+```cpp
+enum class EMonsterState : uint8
+{
+    Idle,       // 待机
+    Chase,      // 追击
+    Attack,     // 攻击
+    Stunned,    // 眩晕
+    Dead        // 死亡
+};
+```
+
+```cpp
+void UpdateMonsterAI(FMonster& Monster)
+{
+    switch (Monster.State)
+    {
+        case EMonsterState::Idle:
+            CheckTarget(Monster);
+            break;
+
+        case EMonsterState::Chase:
+            UpdateChase(Monster);
+            break;
+
+        case EMonsterState::Attack:
+            UpdateAttack(Monster);
+            break;
+
+        case EMonsterState::Stunned:
+            CheckStunEnd(Monster);
+            break;
+
+        case EMonsterState::Dead:
+            break;
+    }
+}
+```
+
+甚至对于远处怪物，只需要一个移动目标。
+
+```cpp
+Velocity =
+    (TargetPosition - Position)
+    .GetSafeNormal() * MoveSpeed;
+```
+
+---
+
+## 7.2 群体 AI
+
+例如 10000 只怪物分为 100 个小队，每个小队 100 只怪物。
+
+每个小队拥有一个群体决策对象。
+
+```mermaid
+flowchart TD
+    A["群体AI管理器"] --> B["第1小队"]
+    A --> C["第2小队"]
+    A --> D["第100小队"]
+
+    B --> E["共享追击目标"]
+    B --> F["共享路径"]
+    B --> G["共享行为状态"]
+
+    E --> H["100只怪物"]
+    F --> H
+    G --> H
+
+    H --> I["每只怪物独立移动与局部避让"]
+```
+
+群体 AI 负责：
+
+- 选择攻击目标。
+- 决定进攻或撤退。
+- 计算大方向路径。
+- 选择包围区域。
+- 分配进攻位置。
+
+每只怪物只负责：
+
+- 跟随群体目标。
+- 局部避障。
+- 自己的生命值。
+- 自己的攻击、受击状态。
+
+原本 10000 次复杂决策，可以减少为 100 次群体决策和 10000 次简单个体计算。
+
+---
+
+## 7.3 攻击令牌机制
+
+假设有 500 只怪物到达玩家附近，所有怪物同时攻击玩家会造成两个问题。
+
+- 攻击判定、动画、技能计算出现峰值。
+- 玩家几乎没有躲避空间，战斗体验很差。
+
+可以设计 Attack Token（攻击令牌）机制。
+
+```mermaid
+flowchart TD
+    A["500只附近怪物"] --> B["攻击管理器"]
+    B --> C["8只获得攻击令牌"]
+    B --> D["32只等待接近"]
+    B --> E["460只外围移动"]
+    C --> F["执行攻击技能"]
+    F --> G["归还攻击令牌"]
+    G --> B
+```
+
+```cpp
+bool TryAcquireAttackToken()
+{
+    if (ActiveAttackCount >= MaxAttackCount)
+    {
+        return false;
+    }
+
+    ++ActiveAttackCount;
+
+    return true;
+}
+```
+
+令牌在攻击结束、死亡、被打断、超时等情况下归还。
+
+还可以细分为：
+
+- 近战攻击令牌。
+- 远程攻击令牌。
+- 重型攻击令牌。
+- 控制技能令牌。
+
+这项优化会改变同时攻击的数量，需要符合游戏设计。如果玩法要求上千只怪物同时攻击，就需要采用批量攻击模拟和判定。
+
+---
+
+# 八、第五大核心优化：寻路系统
+
+这是万人同屏非常重要的性能瓶颈。
+
+## 8.1 为什么不能每只怪物独立 A* 寻路？
+
+假设 10000 只怪物都要追击玩家。
+
+传统做法：
+
+```cpp
+AIController->MoveToActor(Player);
+```
+
+如果频繁为所有怪物独立请求路径，将产生大量导航查询。
+
+假设每次寻路平均需要 0.05 ms，每秒进行一次。
+
+\[
+10000\times0.05ms=500ms
+\]
+
+平均分摊到 60 帧也需要约 8.33 ms 的计算量，还没有考虑局部避障、导航更新和路径跟随。
+
+当大量怪物拥有相同目标时，路径计算存在大量重复工作。
+
+---
+
+## 8.2 Flow Field（流场寻路）
+
+流场寻路特别适合：
+
+- RTS 即时战略游戏。
+- 大规模军团移动。
+- 丧尸潮。
+- 大量怪物追击同一个玩家。
+- 大规模塔防游戏。
+
+### 核心思想
+
+从目标位置反向计算地图上各个区域应该向哪个方向移动。
+
+所有怪物共享计算结果。
+
+Flow Field 常见实现包括 Cost Field、Integration Field 和 Flow Field 三个阶段。[gameaipro.com](https://www.gameaipro.com/GameAIPro/GameAIPro_Chapter23_Crowd_Pathfinding_and_Steering_Using_Flow_Field_Tiles.pdf?utm_source=chatgpt.com#page=3)
+
+---
+
+## 8.3 第一步：Cost Field（代价场）
+
+将地图划分为网格，每个网格设置移动代价。
+
+| 地形 | 移动代价 |
+|---|---:|
+| 普通道路 | 1 |
+| 草地 | 2 |
+| 泥地 | 5 |
+| 危险区域 | 20 |
+| 墙壁 | ∞ |
+
+假设地图如下。
+
+|  |  |  |  |  |
+|---|---|---|---|---|
+| 1 | 1 | 1 | 1 | 玩家 |
+| 1 | 1 | ⛔ | 1 | 1 |
+| 1 | 1 | ⛔ | 1 | 1 |
+| 1 | 1 | ⛔ | 1 | 1 |
+| 怪物 | 1 | 1 | 1 | 1 |
+
+---
+
+## 8.4 第二步：Integration Field（积分场、累计代价场）
+
+从玩家位置开始反向搜索。
+
+使用 Dijkstra 算法计算每个格子到目标位置的最小累计移动代价。
+
+如果所有可行走格子的代价相同，并且只有四方向移动，也可以使用 BFS（广度优先搜索）。
+
+计算结果如下。
+
+|  |  |  |  |  |
+|---|---|---|---|---|
+| 4 | 3 | 2 | 1 | 🎯 0 |
+| 5 | 4 | ⛔ | 2 | 1 |
+| 6 | 5 | ⛔ | 3 | 2 |
+| 7 | 6 | ⛔ | 4 | 3 |
+| 8 | 7 | 6 | 5 | 4 |
+
+数字越小，表示到达玩家的累计代价越低。
+
+---
+
+## 8.5 第三步：Flow Field（方向场）
+
+根据累计代价，为每个网格选择一个代价更低的邻居作为移动方向。
+
+|  |  |  |  |  |
+|---|---|---|---|---|
+| → | → | → | → | 🎯 |
+| ↑ | ↑ | ⛔ | ↑ | ↑ |
+| ↑ | ↑ | ⛔ | ↑ | ↑ |
+| ↑ | ↑ | ⛔ | ↑ | ↑ |
+| → | → | → | ↑ | ↑ |
+
+每只怪物只需要获取当前位置对应的网格方向。
+
+```cpp
+struct FFlowFieldCell
+{
+    // 地形代价
+    float Cost;
+
+    // 到达目标的累计代价
+    float IntegrationCost;
+
+    // 推荐移动方向
+    FVector2f Direction;
+};
+```
+
+```cpp
+FVector2f GetMoveDirection(
+    const FVector2f& Position)
+{
+    // 世界坐标转换为网格坐标
+    const int32 X = FMath::FloorToInt(
+        (Position.X - Origin.X) / CellSize
+    );
+
+    const int32 Y = FMath::FloorToInt(
+        (Position.Y - Origin.Y) / CellSize
+    );
+
+    if (X < 0 || X >= Width ||
+        Y < 0 || Y >= Height)
+    {
+        return FVector2f::ZeroVector;
+    }
+
+    const int32 Index = Y * Width + X;
+
+    // 直接读取方向
+    return FlowField[Index].Direction;
+}
+```
+
+怪物移动：
+
+```cpp
+const FVector2f Direction =
+    GetMoveDirection(Position);
+
+Velocity = Direction * MoveSpeed;
+
+Position += Velocity * DeltaTime;
+```
+
+流场计算完成后，每只怪物查询方向的时间复杂度接近 O(1)。
+
+### A* 和流场对比
+
+| 对比项 | A* | Flow Field |
+|---|---|---|
+| 路径计算 | 通常针对单个起点和目标 | 多个单位共享目标场 |
+| 大量相同目标 | 容易重复计算 | 非常适合 |
+| 每只怪物查询方向 | 跟随独立路径 | 读取网格 |
+| 不同目标数量很多 | 更灵活 | 需要维护多个场 |
+| 动态地形 | 可按请求重新计算 | 需要更新相关区域 |
+| 大规模群体移动 | 需要额外优化 | 适合 |
+
+## 8.6 玩家一直移动，是否每帧重新计算流场？
+
+通常不需要。
+
+可以采用：
+
+- 玩家跨越指定网格后更新。
+- 每隔一定时间更新。
+- 只重建目标附近区域。
+- 使用分块流场。
+- 后台线程计算新的流场。
+- 通过双缓冲切换新旧流场。
+
+近处怪物可以脱离流场，使用更精确的路径跟随和直接追击。
+
+对于立体开放世界，还需要处理桥梁、楼层、悬崖等高度信息，不能简单地将整个地图投影到一张二维平面。
+
+---
+
+# 九、第六大核心优化：空间划分与碰撞检测
+
+**这一部分通常是万人同屏最容易被面试官深入追问的内容。**
+
+## 9.1 暴力遍历的问题
+
+假设每只怪物都需要检测与其他怪物的距离，防止重叠。
+
+```cpp
+for (int32 i = 0; i < Count; ++i)
+{
+    for (int32 j = 0; j < Count; ++j)
+    {
+        if (i == j)
+        {
+            continue;
+        }
+
+        CheckCollision(i, j);
+    }
+}
+```
+
+时间复杂度：
+
+\[
+O(N^2)
+\]
+
+10000 只怪物每帧需要检查：
+
+\[
+10000\times9999=99990000
+\]
+
+接近 1 亿次。
+
+如果每对怪物只检测一次：
+
+\[
+\frac{10000\times9999}{2}=49995000
+\]
+
+依旧接近 5000 万次。
+
+---
+
+## 9.2 Spatial Grid（空间网格）
+
+将地图划分为固定大小的网格。
+
+每个网格只保存其中的怪物 ID。
+
+假设每个格子大小为 2 米。
+
+|  |  |  |  |  |
+|---|---|---|---|---|
+| 👾 | 👾 |  | 👾👾 |  |
+|  | 🟦 👾 | 🟦 | 🟦 👾 | 👾 |
+| 👾 | 🟦 👾👾 | 🟥 当前怪物 | 🟦 👾 |  |
+| 👾 | 🟦 | 🟦 👾 | 🟦 👾👾 | 👾 |
+|  | 👾 | 👾 |  | 👾 |
+
+当查询半径不超过网格边长，且怪物中心点被放入对应网格时，只需要检查自身所在格子及周围八个格子。
+
+也就是九宫格查询。
+
+---
+
+## 9.3 C++ 实现空间网格
+
+```cpp
+class FMonsterSpatialGrid
+{
+public:
+
+    // 网格边长 200cm
+    float CellSize = 200.0f;
+
+    // 网格坐标 -> 怪物ID列表
+    TMap<FIntPoint, TArray<int32>> Cells;
+
+    FIntPoint GetCell(
+        const FVector& Position) const
+    {
+        return FIntPoint(
+            FMath::FloorToInt(Position.X / CellSize),
+            FMath::FloorToInt(Position.Y / CellSize)
+        );
+    }
+
+    void AddMonster(
+        int32 MonsterID,
+        const FVector& Position)
+    {
+        const FIntPoint Cell = GetCell(Position);
+
+        Cells.FindOrAdd(Cell).Add(MonsterID);
+    }
+};
+```
+
+注意使用 `FloorToInt`，这样负坐标也可以正确映射到网格。
+
+查找指定范围附近的怪物。
+
+```cpp
+void QueryNearby(
+    const FVector& Position,
+    float Radius,
+    TArray<int32>& OutCandidates) const
+{
+    OutCandidates.Reset();
+
+    const FIntPoint Center = GetCell(Position);
+
+    // 根据查询半径动态计算搜索格子范围
+    const int32 Range =
+        FMath::CeilToInt(Radius / CellSize);
+
+    for (int32 X = -Range; X <= Range; ++X)
+    {
+        for (int32 Y = -Range; Y <= Range; ++Y)
+        {
+            const FIntPoint Cell(
+                Center.X + X,
+                Center.Y + Y
+            );
+
+            const TArray<int32>* IDs =
+                Cells.Find(Cell);
+
+            if (IDs)
+            {
+                OutCandidates.Append(*IDs);
+            }
+        }
+    }
+}
+```
+
+这里得到的是候选怪物，还需要进行精确距离判断。
+
+```cpp
+const float RadiusSq = Radius * Radius;
+
+for (int32 ID : Candidates)
+{
+    const float DistSq =
+        FVector::DistSquared2D(
+            Position,
+            MonsterPositions[ID]
+        );
+
+    if (DistSq <= RadiusSq)
+    {
+        // 确实位于范围内
+        ProcessMonster(ID);
+    }
+}
+```
+
+为什么使用距离平方？
+
+因为：
+
+\[
+\sqrt{x^2+y^2}<R
+\]
+
+等价于：
+
+\[
+x^2+y^2<R^2
+\]
+
+可以避免不必要的开方运算。
+
+正式项目还可以优化 `TMap` 和大量小型 `TArray` 的内存分配问题，例如采用连续网格数组、计数排序、前缀和及连续 ID 缓冲区。
+
+---
+
+## 9.4 空间网格实际能减少多少检查？
+
+我做了一个简单的算法计数实验。
+
+将 10000 只怪物按照 100×100 的规则排列，使用边长 2 米的空间网格，每只怪物查询九宫格，排除自己。
+
+| 怪物间距 | 每只平均候选数 | 总候选检查次数 | 相比全遍历减少倍数 |
+|---|---:|---:|---:|
+| 2 米 | 7.88 | 78804 | 1269 倍 |
+| 1 米 | 34.05 | 340464 | 294 倍 |
+| 0.5 米 | 133.56 | 1335600 | 75 倍 |
+| 0.25 米 | 504.35 | 5043504 | 20 倍 |
+| 全遍历 | 9999 | 99990000 | 1 倍 |
+
+这是候选检查次数的实际计算结果，没有包含 UE 引擎运行耗时。
+
+可以看到一个非常重要的问题。
+
+**空间网格的性能受到怪物密度影响。**
+
+如果所有怪物都挤在同一个网格中，空间网格依旧可能退化为 O(N²)。
+
+这也是很多游戏平时非常流畅，但是所有怪物挤在门口时突然掉帧的原因。
+
+---
+
+## 9.5 怪物密度过高怎么办？
+
+可以采用以下方案。
+
+### 方案一：限制局部避障的邻居数量
+
+例如每只怪物只考虑附近最重要的 8～16 个邻居。
+
+```cpp
+constexpr int32 MaxAvoidanceNeighbors = 12;
+```
+
+注意，如果为了寻找最近的 12 个单位，依然完整遍历并排序数千个候选对象，计算量也会很大。
+
+可以配合局部网格细分、有限候选采样和固定容量的小数组。
+
+### 方案二：限制区域容量
+
+例如某区域只允许 30 只怪物进入。
+
+超出时降低进入速度，或者引导其他怪物前往相邻区域。
+
+### 方案三：自适应网格
+
+在密集区域继续细分。
+
+```mermaid
+flowchart TD
+    A["大网格"] --> B["低密度区域"]
+    A --> C["高密度区域"]
+    C --> D["子网格1"]
+    C --> E["子网格2"]
+    C --> F["子网格3"]
+    C --> G["子网格4"]
+```
+
+这也是四叉树的一种典型应用。
+
+### 方案四：密度场
+
+对于特别密集的大规模单位，可以将附近怪物的分布转换为密度信息。
+
+怪物根据密度梯度向拥挤程度较低的方向移动，减少逐个邻居计算。
+
+需要注意，**限制邻居数量适用于近似避让，技能伤害查询必须保证符合玩法规则的目标不会被遗漏。**
+
+---
+
+## 9.6 空间网格、四叉树和动态 AABB 树怎么选？
+
+结合你之前学习的 Broad Phase（碰撞粗检测）和 Dynamic AABB Tree（动态包围盒树）。
+
+| 算法 | 优点 | 缺点 | 适用场景 |
+|---|---|---|---|
+| 均匀空间网格 | 简单、查询快、容易并行 | 密度不均容易退化 | 大量大小接近的怪物 |
+| Spatial Hash 空间哈希 | 适合稀疏大地图 | 存在哈希和随机访问开销 | 开放世界 |
+| Quadtree 四叉树 | 自适应空间密度 | 动态维护有成本 | 地面单位密度差异大 |
+| Octree 八叉树 | 支持三维空间查询 | 数据结构较复杂 | 飞行单位、立体空间 |
+| Dynamic AABB Tree | 适合不同大小的动态对象 | 树维护和遍历成本 | 通用物理场景 |
+
+如果是大量体积接近、在地面移动的小怪，我会优先尝试均匀空间网格或空间哈希。
+
+---
+
+# 十、第七大核心优化：移动和局部避障
+
+## 10.1 为什么不直接使用 CharacterMovementComponent？
+
+UE 的 CMC（CharacterMovementComponent，角色移动组件）功能非常强大。
+
+它需要处理的内容可能包括：
+
+- 重力。
+- 加速度。
+- 摩擦力。
+- 地面检测。
+- 斜坡判断。
+- 台阶检测。
+- 碰撞扫掠。
+- 碰撞滑动。
+- 移动模式切换。
+- 网络预测与纠正。
+- Root Motion。
+- 移动平台。
+
+以地面移动为例，其部分关键流程可以概括为：
+
+```mermaid
+flowchart TD
+    A["TickComponent"] --> B["PerformMovement"]
+    B --> C["StartNewPhysics"]
+    C --> D["PhysWalking"]
+    D --> E["CalcVelocity"]
+    E --> F["MoveAlongFloor"]
+    F --> G["碰撞扫掠"]
+    G --> H["StepUp / SlideAlongSurface"]
+    F --> I["按需 FindFloor"]
+```
+
+例如 `FindFloor` 就涉及向下查找可站立地面，部分情况下需要执行碰撞扫掠，也可能复用已有结果。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/Engine/GameFramework/UCharacterMovementComponent/FindFloor?application_version=5.5\&utm_source=chatgpt.com)
+
+对于远处几千只只需要沿地面向玩家移动的怪物，可以使用简化运动模型。
+
+---
+
+## 10.2 简化移动公式
+
+最基本的移动公式：
+
+\[
+P_{new}=P_{old}+V\Delta t
+\]
+
+```cpp
+// 计算目标方向
+FVector3f Direction =
+    (TargetPosition - Position).GetSafeNormal();
+
+// 计算速度
+FVector3f Velocity = Direction * MoveSpeed;
+
+// 更新位置
+Position += Velocity * DeltaTime;
+```
+
+地面高度可以通过以下方式获取：
+
+- 预烘焙高度图。
+- 导航网格高度信息。
+- 地形高度缓存。
+- 分帧射线检测。
+- 复杂区域的局部精确查询。
+
+避免每只怪物每帧执行一次甚至多次地面射线。
+
+对于悬崖、桥梁、动态平台，以及即将参与近战的怪物，仍需使用满足玩法要求的精确移动约束。
+
+---
+
+## 10.3 如何避免怪物互相穿插？
+
+可以使用简化的圆形碰撞与 Separation（分离力）。
+
+假设两只怪物在水平面上分别拥有：
+
+- 位置 \(P_A\)、\(P_B\)。
+- 半径 \(R_A\)、\(R_B\)。
+
+当：
+
+\[
+|P_A-P_B|<R_A+R_B
+\]
+
+说明两只怪物发生重叠。
+
+穿透深度：
+
+\[
+Depth=R_A+R_B-|P_A-P_B|
+\]
+
+分离方向：
+
+\[
+N=\frac{P_A-P_B}{|P_A-P_B|}
+\]
+
+可以根据穿透深度生成排斥速度。
+
+```cpp
+FVector2f CalculateSeparation(
+    int32 SelfID,
+    const TArray<int32>& Neighbors)
+{
+    FVector2f Result = FVector2f::ZeroVector;
+
+    for (int32 OtherID : Neighbors)
+    {
+        if (OtherID == SelfID)
+        {
+            continue;
+        }
+
+        const FVector2f Delta =
+            Positions[SelfID] - Positions[OtherID];
+
+        const float DistSq = Delta.SizeSquared();
+
+        const float MinDistance =
+            Radii[SelfID] + Radii[OtherID];
+
+        if (DistSq >= MinDistance * MinDistance)
+        {
+            continue;
+        }
+
+        const float Distance = FMath::Sqrt(DistSq);
+
+        // 完全重合时需要一个确定的分离方向
+        const FVector2f Normal =
+            Distance > KINDA_SMALL_NUMBER
+            ? Delta / Distance
+            : GetFallbackDirection(SelfID, OtherID);
+
+        const float Penetration =
+            MinDistance - Distance;
+
+        // 穿透越深，分离速度越大
+        Result += Normal * Penetration * AvoidStrength;
+    }
+
+    return Result;
+}
+```
+
+最终速度：
+
+```cpp
+// 追击速度
+FVector2f ChaseVelocity =
+    TargetDirection * MoveSpeed;
+
+// 局部避让速度
+FVector2f AvoidVelocity =
+    CalculateSeparation(SelfID, Neighbors);
+
+// 合成最终速度，并限制最大速度
+FVector2f FinalVelocity =
+    (ChaseVelocity + AvoidVelocity)
+    .GetClampedToMaxSize(MaxSpeed);
+```
+
+这种方式是一种近似的软碰撞，允许少量穿插，比较适合割草类怪物。
+
+---
+
+## 10.4 更复杂的避障算法
+
+| 算法 | 中文 | 特点 |
+|---|---|---|
+| Separation | 分离力 | 简单，计算成本低 |
+| Boids | 群体行为算法 | 分离、对齐、聚集 |
+| RVO | 互惠速度障碍 | 根据相对速度预测碰撞 |
+| ORCA | 最优互惠碰撞避免 | 通过速度约束计算避障速度 |
+| Density Field | 密度场 | 根据群体密度控制移动 |
+
+建议采用分级避障。
+
+- 近距离怪物使用更精确的避障。
+- 中距离怪物采用有限邻居的分离力。
+- 远距离怪物采用群体方向与密度控制。
+
+---
+
+# 十一、第八大核心优化：骨骼动画
+
+上万只怪物同屏时，骨骼动画很可能成为主要性能瓶颈之一。
+
+## 11.1 骨骼动画有哪些开销？
+
+```mermaid
+flowchart TD
+    A["动画蓝图更新"] --> B["状态机判断"]
+    B --> C["动画资源采样"]
+    C --> D["骨骼姿势混合"]
+    D --> E["IK与程序化动画"]
+    E --> F["计算骨骼变换"]
+    F --> G["提交骨骼数据"]
+    G --> H["GPU蒙皮"]
+    H --> I["顶点变形与绘制"]
+```
+
+假设每只怪物拥有 100 根骨骼。
+
+10000 只怪物：
+
+\[
+10000\times100=1000000
+\]
+
+相当于 100 万根骨骼。
+
+假设每只怪物拥有 10000 个顶点。
+
+\[
+10000\times10000=100000000
+\]
+
+相当于 1 亿个顶点。
+
+实际动画和渲染开销还受到可见性、LOD、蒙皮权重数量、动画混合层数和渲染 Pass 数量影响。
+
+---
+
+## 11.2 优化方案一：骨骼 LOD
+
+远距离怪物不需要完整的骨骼细节。
+
+| LOD | 骨骼数量示例 | 保留内容 |
+|---|---:|---|
+| LOD0 | 120 | 手指、面部、武器、辅助骨骼 |
+| LOD1 | 60 | 主要身体、四肢、武器 |
+| LOD2 | 25 | 躯干和主要四肢 |
+| LOD3 | 0 根实时求值骨骼 | 烘焙动画表现 |
+
+同时可以关闭：
+
+- 足部 IK。
+- 面部动画。
+- 布料模拟。
+- 发丝模拟。
+- 次级骨骼物理。
+- 复杂的 BlendSpace。
+- 无关的动画曲线与程序化节点。
+
+---
+
+## 11.3 优化方案二：URO
+
+URO 全称为 Update Rate Optimization，动画更新频率优化。
+
+允许角色以较低频率更新或求值骨骼动画。
+
+```cpp
+GetMesh()->bEnableUpdateRateOptimizations = true;
+```
+
+例如：
+
+| 距离 | 动画更新频率示例 |
+|---|---:|
+| 近距离 | 60Hz |
+| 中距离 | 30Hz |
+| 远距离 | 15Hz |
+| 极远距离 | 5Hz |
+
+跳过部分动画计算，并根据需要插值。
+
+需要注意 Root Motion、动画通知、武器骨骼位置及实际战斗判定的正确性。
+
+---
+
+## 11.4 优化方案三：Animation Budget Allocator
+
+Animation Budget Allocator（动画预算分配器）是 UE 提供的动画性能管理插件。
+
+可以为受管理的 SkeletalMeshComponent 设置动画 CPU 时间预算，根据角色重要性动态调整动画更新。[Epic Developer Community](https://dev.epicgames.com/documentation/en-us/unreal-engine/animation-budget-allocator-in-unreal-engine?utm_source=chatgpt.com)
+
+例如为怪物动画设定 2 ms 的游戏线程预算。
+
+```mermaid
+flowchart TD
+    A["动画预算 2ms"] --> B["角色重要性排序"]
+    B --> C["Boss与锁定目标"]
+    B --> D["附近普通怪物"]
+    B --> E["远处普通怪物"]
+
+    C --> F["保持高频更新"]
+    D --> G["降低更新频率"]
+    E --> H["进一步降频或暂停部分更新"]
+```
+
+适用于怪物数量动态变化的情况。
+
+URO 和动画预算分配器存在更新调度职责上的重叠，接入时应根据组件类型及版本选择统一的预算控制方式。
+
+---
+
+## 11.5 优化方案四：Animation Sharing 动画共享
+
+假设现在有 1000 只相同骨架的怪物，其中：
+
+- 500 只正在跑步。
+- 300 只正在待机。
+- 200 只正在攻击。
+
+传统方式需要大量独立动画实例分别进行求值。
+
+动画共享允许相同动画状态的怪物共享姿势计算结果。
+
+```mermaid
+flowchart TD
+    A["动画共享管理器"] --> B["跑步动画实例"]
+    A --> C["待机动画实例"]
+    A --> D["攻击动画实例"]
+
+    B --> E["500只怪物共享跑步姿势"]
+    C --> F["300只怪物共享待机姿势"]
+    D --> G["200只怪物共享攻击姿势"]
+```
+
+UE 的 Animation Sharing Plugin 会将角色分配到不同的动画状态桶，通过 Leader Pose 等机制共享求值结果。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/animation-sharing-plugin-in-unreal-engine?utm_source=chatgpt.com)
+
+### 面试追问：这样所有怪物的动作岂不是完全一致？
+
+可以为同一个动画状态建立多个播放相位。
+
+| 动画组 | 播放进度 |
+|---|---:|
+| Run_A | 0% |
+| Run_B | 25% |
+| Run_C | 50% |
+| Run_D | 75% |
+
+500 只怪物随机分配到这几个动画组。
+
+这样大幅减少动画求值次数，同时避免所有怪物完全同步迈腿。
+
+需要注意，动画共享主要降低动画姿势求值成本，每只怪物仍然可能产生独立的骨骼网格绘制、蒙皮和组件管理成本。
+
+---
+
+# 十二、第九大核心优化：VAT GPU 动画
+
+**对于数千到上万只远距离怪物，这是非常值得重点掌握的方案。**
+
+VAT 全称为 Vertex Animation Texture，顶点动画纹理。
+
+UE 中可以研究 AnimToTexture 插件，将动画烘焙为纹理并通过静态网格材质播放。[Epic Developer Community](https://dev.epicgames.com/community/learning/tutorials/3xKm/unreal-engine-animtotexture-plugin-how-to-use-it-to-make-vertex-animation-textures-for-crowds?locale=pt-br\&utm_source=chatgpt.com)
+
+## 12.1 VAT 的实现原理
+
+假设一个怪物模型有 1000 个顶点，一个跑步动画有 60 帧。
+
+提前离线计算每一帧所有顶点的位置。
+
+将数据存储到纹理中。
+
+| 动画帧 | 顶点0 | 顶点1 | 顶点2 | …… | 顶点999 |
+|---|---|---|---|---|---|
+| Frame0 | XYZ | XYZ | XYZ | …… | XYZ |
+| Frame1 | XYZ | XYZ | XYZ | …… | XYZ |
+| Frame2 | XYZ | XYZ | XYZ | …… | XYZ |
+| …… | …… | …… | …… | …… | …… |
+| Frame59 | XYZ | XYZ | XYZ | …… | XYZ |
+
+常见编码方式中：
+
+- R 通道保存 X。
+- G 通道保存 Y。
+- B 通道保存 Z。
+
+还可以额外保存法线等数据。
+
+```mermaid
+flowchart TD
+    A["骨骼模型与动画资源"] --> B["离线采样动画"]
+    B --> C["计算每帧顶点位置"]
+    C --> D["烘焙动画纹理"]
+
+    D --> E["运行时GPU读取"]
+    F["静态网格体"] --> E
+    G["动画时间与实例参数"] --> E
+
+    E --> H["顶点着色器计算位置偏移"]
+    H --> I["WPO顶点变形"]
+    I --> J["显示运动中的怪物"]
+```
+
+WPO 全称为 World Position Offset，世界位置偏移。
+
+运行时，GPU 根据动画播放时间和顶点对应的纹理坐标读取动画数据。
+
+---
+
+## 12.2 VAT 动画播放原理
+
+假设跑步动画为 30 FPS。
+
+当前时间为 0.5 秒。
+
+\[
+Frame=0.5\times30=15
+\]
+
+GPU 就可以读取第 15 帧的顶点数据。
+
+为了平滑播放，需要对前后两帧进行插值。
+
+```hlsl
+// 伪代码，展示VAT核心采样逻辑
+
+float Frame = Time * AnimationFPS;
+
+float Frame0 = floor(Frame);
+
+float Frame1 = Frame0 + 1;
+
+float Alpha = frac(Frame);
+
+// 读取当前帧顶点位置
+float3 Pos0 = SampleVAT(VertexID, Frame0);
+
+// 读取下一帧顶点位置
+float3 Pos1 = SampleVAT(VertexID, Frame1);
+
+// 帧间插值
+float3 AnimatedPosition = lerp(Pos0, Pos1, Alpha);
+
+// 计算相对于原始模型的顶点偏移
+float3 Offset = AnimatedPosition - OriginalPosition;
+```
+
+实际材质还要处理动画区间循环、纹理解码、局部空间到世界空间转换等问题。
+
+---
+
+## 12.3 每只怪物如何播放不同动画？
+
+通过实例自定义数据 Per Instance Custom Data。
+
+每只怪物可以携带自己的动画参数。
+
+```cpp
+struct FMonsterRenderData
+{
+    float AnimationIndex;  // 动画编号
+
+    float StartTime;       // 开始时间
+
+    float PlayRate;        // 播放速度
+
+    float RandomOffset;    // 随机相位
+
+    float HitTime;         // 受击时间
+};
+```
+
+例如：
+
+| 怪物 | 动画 | 播放速度 | 播放偏移 |
+|---|---|---:|---:|
+| 怪物1 | Run | 1.0 | 0.2 |
+| 怪物2 | Attack | 1.2 | 0.0 |
+| 怪物3 | Idle | 0.9 | 0.8 |
+| 怪物4 | Run | 1.1 | 0.6 |
+
+即使使用同一份 Mesh 和材质，每只怪物依旧可以表现出不同的动画状态。
+
+还可以通过 `HitTime` 实现受击闪白，无须为每只怪物创建独立的动态材质实例。
+
+---
+
+## 12.4 VAT 与骨骼动画的区别
+
+| 对比项 | 骨骼动画 | VAT |
+|---|---|---|
+| CPU动画求值 | 较高 | 很低 |
+| 独立AnimInstance | 通常需要 | 不需要 |
+| GPU成本 | 骨骼蒙皮 | 纹理采样与顶点变形 |
+| 动画灵活性 | 高 | 依赖预烘焙内容 |
+| 动态IK | 支持 | 实现困难 |
+| 获取骨骼位置 | 方便 | 需要额外数据 |
+| 动画混合 | 灵活 | 需要额外采样和计算 |
+| 动画资源内存 | 与骨骼、关键帧有关 | 顶点模式可能较大 |
+| 大量实例化 | 需要专门方案 | 适合与ISM组合 |
+| 使用场景 | Boss、近战怪物 | 大规模普通怪物 |
+
+VAT 也有内存代价。
+
+例如 5000 个顶点，300 帧动画，使用每像素 8 字节的位置纹理。
+
+\[
+5000\times300\times8=12MB
+\]
+
+如果再使用同等大小的法线纹理，就需要约 24 MB，尚未计入纹理填充等额外开销。
+
+还可以使用骨骼动画纹理方案，将骨骼变换烘焙进纹理，运行时由 GPU 进行蒙皮。它通常能减少动画纹理的数据量，但会增加相应的变换计算。
+
+---
+
+# 十三、第十大核心优化：GPU Instancing 实例化渲染
+
+## 13.1 Draw Call 为什么会成为瓶颈？
+
+假设有 10000 只怪物，每只怪物拥有三个材质槽。
+
+如果每个材质 Section 在一个渲染 Pass 中独立提交，理论上可能产生：
+
+\[
+10000\times3=30000
+\]
+
+次绘制提交。
+
+还可能存在：
+
+- Depth Pass 深度预处理。
+- Base Pass 基础渲染。
+- Shadow Pass 阴影渲染。
+- Velocity Pass 运动矢量。
+- Custom Depth Pass 自定义深度。
+
+实际 Draw Call 数量会受到引擎合批和剔除影响。
+
+---
+
+## 13.2 GPU Instancing 原理
+
+多个怪物共享同一个 Mesh、Material 和渲染状态。
+
+每个实例只需要提供不同的数据，例如位置、旋转、缩放和动画参数。
+
+```mermaid
+flowchart TD
+    A["共享Mesh"] --> D["实例化绘制"]
+    B["共享Material"] --> D
+    C["实例数据缓冲区"] --> D
+
+    C --> E["怪物1 Transform"]
+    C --> F["怪物2 Transform"]
+    C --> G["怪物10000 Transform"]
+
+    D --> H["GPU并行绘制多个实例"]
+```
+
+CPU 可以通过较少的绘制命令提交大量怪物。
+
+UE 中常用：
+
+- ISM（Instanced Static Mesh，实例化静态网格）。
+- HISM（Hierarchical Instanced Static Mesh，层次化实例静态网格）。
+
+---
+
+## 13.3 UE C++ 实现
+
+```cpp
+// 创建实例化网格组件
+MonsterISM =
+    CreateDefaultSubobject<
+        UInstancedStaticMeshComponent
+    >(TEXT("MonsterISM"));
+
+// 设置怪物模型
+MonsterISM->SetStaticMesh(MonsterMesh);
+
+// 设置材质
+MonsterISM->SetMaterial(0, MonsterMaterial);
+
+// 怪物碰撞由逻辑系统统一负责
+MonsterISM->SetCollisionEnabled(
+    ECollisionEnabled::NoCollision
+);
+
+// 远距离怪物关闭投射阴影
+MonsterISM->SetCastShadow(false);
+
+// 预留每实例动画参数
+MonsterISM->NumCustomDataFloats = 5;
+```
+
+创建实例：
+
+```cpp
+TArray<FTransform> Transforms;
+
+Transforms.Reserve(10000);
+
+for (int32 i = 0; i < 10000; ++i)
+{
+    Transforms.Add(MonsterTransforms[i]);
+}
+
+// 批量添加实例，使用世界空间变换
+MonsterISM->AddInstances(
+    Transforms,
+    false,
+    true,
+    false
+);
+```
+
+批量更新：
+
+```cpp
+MonsterISM->BatchUpdateInstancesTransforms(
+    0,               // 起始实例索引
+    Transforms,      // 新的变换数组
+    true,            // 使用世界空间
+    true,            // 标记渲染状态更新
+    false            // 非Teleport
+);
+```
+
+UE 的批量更新接口允许一次更新多个实例。大量逐项修改时，应避免每次修改都触发渲染状态刷新。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/Engine/Components/UInstancedStaticMeshComponent/BatchUpdateInsta-/1?application_version=5.5\&utm_source=chatgpt.com)
+
+---
+
+## 13.4 ISM 和 HISM 怎么选？
+
+| 对比项 | ISM | HISM |
+|---|---|---|
+| 空间层次结构 | 无静态层次树 | 有 |
+| 高频移动 | 通常更适合 | 可能产生层次维护成本 |
+| 大量静止对象 | 适合 | 非常适合 |
+| LOD | 现代UE版本支持逐实例LOD | 基于层次分组处理 |
+| 常见场景 | 移动怪物、动态单位 | 树木、石头、植被 |
+
+Epic 文档也指出，HISM 的静态层次结构对大量静止实例具有优势，高频移动的实例需要谨慎评估。[Epic Developer Community](https://dev.epicgames.com/documentation/en-us/unreal-engine/instanced-static-mesh-component-in-unreal-engine?utm_source=chatgpt.com)
+
+因此，对于上万只持续移动的怪物，我会优先测试：
+
+**ISM + VAT + Per Instance Custom Data。**
+
+---
+
+## 13.5 使用 Instancing 后，为什么 GPU 依旧很卡？
+
+这是非常高频的一道面试追问。
+
+Instancing 主要减少 CPU 绘制提交及相关管理开销。
+
+模型的顶点处理和像素着色依然存在。
+
+例如：
+
+| 单只怪物三角形 | 10000只总三角形 |
+|---|---:|
+| 30000 | 3亿 |
+| 10000 | 1亿 |
+| 3000 | 3000万 |
+| 500 | 500万 |
+| 200 | 200万 |
+
+即使合并到了很少的 Draw Call，GPU 仍然可能需要处理大量顶点、三角形和片元。
+
+因此必须配合其他渲染优化。
+
+---
+
+# 十四、渲染方面的进一步优化
+
+## 14.1 Mesh LOD 模型减面
+
+假设设计以下模型精度。
+
+| 类型 | 数量 | 单只三角形 | 合计 |
+|---|---:|---:|---:|
+| 近距离 | 50 | 20000 | 100万 |
+| 中距离 | 450 | 3000 | 135万 |
+| 远距离 | 9500 | 300 | 285万 |
+| 总计 | 10000 | — | 520万 |
+
+如果全部使用 20000 三角形模型：
+
+\[
+10000\times20000=2亿
+\]
+
+分级后：
+
+\[
+520万
+\]
+
+理论几何数量减少约 97.4%。
+
+具体 LOD 阈值建议结合屏幕尺寸选择，因为相同距离下，不同体型怪物和不同摄像机 FOV 的视觉大小可能完全不同。
+
+---
+
+## 14.2 视锥体剔除 Frustum Culling
+
+摄像机视野之外的怪物无需提交正常的可见表面渲染。
+
+```mermaid
+flowchart TD
+    A["10000只怪物"] --> B["视锥体判断"]
+    B --> C["视野内怪物"]
+    B --> D["视野外怪物"]
+    C --> E["进一步遮挡与LOD判断"]
+    D --> F["跳过主视图绘制"]
+```
+
+对于真正的万人同屏，视锥剔除提供的帮助有限，因为大量单位确实处在屏幕中。
+
+此时更加依赖实例化、低模、低成本动画，以及像素着色优化。
+
+---
+
+## 14.3 遮挡剔除 Occlusion Culling
+
+利用之前你学习过的 Hi-Z（Hierarchical Z Buffer，层次深度缓冲）等技术，判断怪物是否被其他物体遮挡。
+
+例如：
+
+- 被建筑完全挡住的怪物。
+- 被山体遮挡的怪物。
+- 被前排密集怪物完全遮挡的后排单位。
+
+通过包围盒与层次深度信息进行保守判断，减少不可见几何体的绘制工作。
+
+使用 VAT 时需要保证模型 Bounds（包围盒）能够覆盖动画运动范围，否则怪物可能在屏幕边缘突然消失。
+
+---
+
+## 14.4 阴影优化
+
+大量动态角色的阴影开销可能非常高。
+
+建议采用分级阴影。
+
+| 怪物类型 | 阴影方案 |
+|---|---|
+| Boss | 高质量动态阴影 |
+| 近距离怪物 | 动态阴影 |
+| 中距离怪物 | 简化投影或圆片阴影 |
+| 远距离怪物 | 关闭或使用极低成本表现 |
+| 极远距离 | 无阴影 |
+
+尤其是使用 VAT 和 WPO 时，需要注意 Virtual Shadow Maps（虚拟阴影贴图）的缓存失效问题，持续变形的几何体可能造成额外阴影更新开销。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/virtual-shadow-maps-in-unreal-engine?application_version=5.9\&utm_source=chatgpt.com)
+
+---
+
+## 14.5 材质优化
+
+远距离怪物可以减少以下内容：
+
+- 复杂 PBR 材质计算。
+- 多层材质混合。
+- 高成本的法线细节。
+- 次表面散射。
+- 透明与半透明效果。
+- 复杂动态分支。
+- 不必要的纹理采样。
+- 独立动态材质实例。
+
+尽量统一材质，使用 Texture Atlas（纹理图集）或者 Texture Array（纹理数组）表现不同外观。
+
+不同颜色、受击闪白、溶解进度等信息可通过实例自定义数据传递。
+
+---
+
+## 14.6 Overdraw 过度绘制
+
+大量怪物密集堆叠时，同一个屏幕像素可能被重复覆盖。
+
+尤其要注意：
+
+- 半透明怪物。
+- 半透明毛发。
+- 大量受击特效。
+- 大面积火焰、烟雾。
+- 全屏技能覆盖。
+- 每只怪物的血条和伤害数字。
+
+即使 Draw Call 很低，也可能因为像素着色和透明混合产生严重 GPU 瓶颈。
+
+---
+
+# 十五、第十一大核心优化：战斗系统与伤害判定
+
+假设玩家释放一个半径 10 米的范围技能，攻击附近所有怪物。
+
+## 15.1 暴力检测方案
+
+```cpp
+for (int32 i = 0; i < MonsterCount; ++i)
+{
+    const float Distance =
+        FVector::Distance(
+            PlayerPosition,
+            MonsterPositions[i]
+        );
+
+    if (Distance <= SkillRadius)
+    {
+        ApplyDamage(i);
+    }
+}
+```
+
+每次技能需要遍历 10000 只怪物。
+
+如果有大量持续范围技能、飞行道具和怪物攻击，计算量会快速增加。
+
+---
+
+## 15.2 空间网格粗检测 + 几何精检测
+
+```mermaid
+flowchart TD
+    A["玩家释放范围技能"] --> B["根据技能范围查询空间网格"]
+    B --> C["获取候选怪物"]
+    C --> D["距离或几何精确检测"]
+    D --> E["过滤无敌、死亡、阵营"]
+    E --> F["批量计算伤害"]
+    F --> G["更新生命值与死亡状态"]
+    G --> H["按表现预算生成受击效果"]
+```
+
+仍以前面 100×100、间距 1 米的怪物排列为例。
+
+玩家处于中心，技能半径 10 米。
+
+| 步骤 | 数量 |
+|---|---:|
+| 怪物总数 | 10000 |
+| 查询网格获取的候选怪物 | 484 |
+| 实际圆形范围内的怪物中心 | 316 |
+
+只需要对 484 个候选对象进行精确距离判断，就能找到 316 个目标。
+
+如果需要考虑怪物碰撞半径，则粗检测范围也需要相应扩大。
+
+---
+
+## 15.3 扇形技能检测
+
+动作游戏中常见的近战挥砍。
+
+先检查距离，再通过点积判断角度。
+
+\[
+\vec F\cdot\vec D\geq\cos(\frac{\theta}{2})
+\]
+
+其中：
+
+- \(\vec F\) 为玩家单位朝向。
+- \(\vec D\) 为指向怪物的单位方向。
+- \(\theta\) 为技能总夹角。
+
+```cpp
+bool IsInSector(
+    const FVector& Origin,
+    const FVector& Forward,
+    const FVector& Target,
+    float Radius,
+    float Angle)
+{
+    FVector Delta = Target - Origin;
+
+    Delta.Z = 0.0f;
+
+    // 距离检测
+    if (Delta.SizeSquared() > Radius * Radius)
+    {
+        return false;
+    }
+
+    if (Delta.IsNearlyZero())
+    {
+        return true;
+    }
+
+    const float CosHalfAngle =
+        FMath::Cos(
+            FMath::DegreesToRadians(Angle * 0.5f)
+        );
+
+    const float Dot = FVector::DotProduct(
+        Forward.GetSafeNormal2D(),
+        Delta.GetSafeNormal()
+    );
+
+    return Dot >= CosHalfAngle;
+}
+```
+
+正式批量处理时，可以将 `CosHalfAngle` 和玩家的单位朝向提前计算一次。
+
+---
+
+## 15.4 高速飞行道具如何避免穿透？
+
+如果怪物以低频率更新，而飞行道具速度很快，只检查当前帧位置可能漏判。
+
+可以使用连续检测。
+
+将子弹上一帧位置与当前帧位置形成一条线段。
+
+\[
+P(t)=P_0+t(P_1-P_0)
+\]
+
+计算怪物中心到线段的最短距离，判断是否小于两个碰撞半径之和。
+
+如果怪物本身也在高速移动，需要考虑双方的相对运动。
+
+```mermaid
+flowchart TD
+    A["子弹上一帧位置"] --> B["构造扫掠区域"]
+    C["子弹当前帧位置"] --> B
+    B --> D["空间网格粗检测"]
+    D --> E["线段与圆或胶囊体检测"]
+    E --> F["计算命中目标及时间"]
+```
+
+这样可以对大量怪物使用轻量几何检测，减少对完整物理查询的依赖。
+
+---
+
+## 15.5 万人同屏还能使用 GAS 吗？
+
+可以使用，但需要根据单位复杂度进行划分。
+
+如果每只怪物都配置完整的：
+
+- ASC。
+- AttributeSet。
+- GameplayAbility。
+- GameplayEffect。
+- GameplayTag。
+- GameplayCue。
+- AbilityTask。
+
+再同时进行大量 Buff、技能和网络复制操作，很容易产生较高开销。
+
+建议根据实际战斗复杂度采用混合架构。
+
+| 对象 | 战斗系统 |
+|---|---|
+| 玩家 | 完整 GAS |
+| Boss | 完整 GAS |
+| 精英怪 | 完整或简化 GAS |
+| 普通小怪 | 数据化战斗系统 |
+| 大规模远处怪物 | 轻量属性和状态数据 |
+
+例如：
+
+```cpp
+struct FMonsterCombatData
+{
+    float HP;
+
+    float Attack;
+
+    float Defense;
+
+    float AttackCooldown;
+
+    float StunEndTime;
+
+    uint32 StateFlags;
+};
+```
+
+批量计算伤害。
+
+```cpp
+for (const FDamageEventData& Event : DamageEvents)
+{
+    FMonsterCombatData& Target =
+        CombatData[Event.TargetID];
+
+    if (Target.HP <= 0.0f)
+    {
+        continue;
+    }
+
+    const float Damage = FMath::Max(
+        Event.Attack - Target.Defense,
+        0.0f
+    );
+
+    Target.HP = FMath::Max(
+        0.0f,
+        Target.HP - Damage
+    );
+
+    if (Target.HP <= 0.0f)
+    {
+        PendingDeaths.Add(Event.TargetID);
+    }
+}
+```
+
+上面使用的是简化伤害公式。
+
+玩家的 GAS 技能可以通过统一战斗接口向怪物系统提交伤害请求，普通小怪由数据化系统结算。
+
+关键在于保持伤害公式、免疫、控制、死亡和服务器权威规则的一致性。
+
+---
+
+# 十六、第十二大核心优化：多线程计算
+
+在使用连续数据和批处理架构后，就可以比较方便地进行多线程优化。
+
+## 16.1 使用 ParallelFor
+
+```cpp
+#include "Async/ParallelFor.h"
+
+void FMonsterSystem::UpdateMovement(
+    float DeltaTime)
+{
+    const int32 Count = Positions.Num();
+
+    ParallelFor(Count, [&](int32 Index)
+    {
+        // 每个任务只写入自己负责的位置
+        Positions[Index] +=
+            Velocities[Index] * DeltaTime;
+    });
+}
+```
+
+逻辑上可以将 10000 只怪物分配到不同工作线程处理。
+
+```mermaid
+flowchart TD
+    A["10000只怪物数据"] --> B["任务划分"]
+    B --> C["Worker 1"]
+    B --> D["Worker 2"]
+    B --> E["Worker 3"]
+    B --> F["Worker 4"]
+
+    C --> G["汇总结果"]
+    D --> G
+    E --> G
+    F --> G
+
+    G --> H["游戏线程提交表现数据"]
+```
+
+如果每只怪物只有一次简单向量加法，多线程调度成本可能超过收益。
+
+可以进行分块处理。
+
+```cpp
+constexpr int32 BatchSize = 256;
+
+const int32 BatchCount =
+    FMath::DivideAndRoundUp(
+        MonsterCount,
+        BatchSize
+    );
+
+ParallelFor(BatchCount, [&](int32 BatchIndex)
+{
+    const int32 Start = BatchIndex * BatchSize;
+
+    const int32 End = FMath::Min(
+        Start + BatchSize,
+        MonsterCount
+    );
+
+    for (int32 i = Start; i < End; ++i)
+    {
+        UpdateMonsterData(i, DeltaTime);
+    }
+});
+```
+
+具体 BatchSize 需要通过性能分析确定。
+
+---
+
+## 16.2 多线程避障为什么容易出现问题？
+
+假设怪物 A 和 B 同时更新位置。
+
+线程1：
+
+```cpp
+// 读取B的位置
+// 更新A的位置
+```
+
+线程2：
+
+```cpp
+// 读取A的位置
+// 更新B的位置
+```
+
+如果一个线程正在写入另一个线程正在读取的位置，就会产生 Data Race（数据竞争）。
+
+解决方案是 Double Buffer（双缓冲）。
+
+```cpp
+TArray<FVector3f> ReadPositions;
+
+TArray<FVector3f> WritePositions;
+```
+
+```cpp
+ParallelFor(MonsterCount, [&](int32 i)
+{
+    // 所有线程读取同一份旧位置
+    const FVector3f OldPosition =
+        ReadPositions[i];
+
+    // 邻居查询也只读取旧位置和只读网格
+    const FVector3f Velocity =
+        CalculateVelocity(i, ReadPositions);
+
+    // 每个线程写入独立结果
+    WritePositions[i] =
+        OldPosition + Velocity * DeltaTime;
+});
+
+// 等待计算完成后交换缓冲区
+Swap(ReadPositions, WritePositions);
+```
+
+```mermaid
+flowchart TD
+    A["上一帧位置缓冲区<br/>只读"] --> B["线程1"]
+    A --> C["线程2"]
+    A --> D["线程3"]
+
+    B --> E["写入各自负责的新位置"]
+    C --> E
+    D --> E
+
+    E --> F["所有任务完成"]
+    F --> G["交换读写缓冲区"]
+```
+
+这样所有怪物都基于同一个时刻的世界状态计算。
+
+---
+
+## 16.3 哪些逻辑适合放到工作线程？
+
+| 逻辑 | 是否适合并行 |
+|---|---|
+| 向量距离计算 | 适合 |
+| AI简单状态判断 | 适合 |
+| 流场计算 | 适合 |
+| 空间网格构建 | 适合，需要合理分区 |
+| 局部避障 | 适合，使用只读快照 |
+| 伤害公式计算 | 适合，需要处理冲突 |
+| 数据化Buff处理 | 适合 |
+| Actor创建销毁 | 通常在游戏线程 |
+| Actor组件修改 | 通常在游戏线程 |
+| 蓝图调用 | 通常在游戏线程 |
+| UObject任意读写 | 不能默认线程安全 |
+| ISM组件更新 | 通常由游戏线程提交 |
+
+### 多线程的另一个常见问题
+
+`ParallelFor` 默认会等待任务完成后返回。
+
+如果游戏线程一直等待工作线程，依然可能出现明显卡顿。
+
+对于可以跨帧完成的计算，例如流场重建、远距离群体决策，可以使用 UE Tasks 建立异步任务，并在安全的时机消费结果。
+
+---
+
+# 十七、第十三大核心优化：对象池与生命周期
+
+## 17.1 为什么需要对象池？
+
+假设玩家释放一个大招，同时击杀 2000 只怪物。
+
+如果在同一帧执行：
+
+- 2000 次 Actor 销毁。
+- 2000 次组件反注册。
+- 2000 次死亡特效创建。
+- 2000 次掉落物创建。
+- 2000 次死亡音效。
+- 2000 次资源引用释放。
+
+即使平时帧率稳定，也可能在这一帧产生明显卡顿，并增加后续 GC 压力。
+
+---
+
+## 17.2 Actor 对象池
+
+提前创建一定数量的高精度怪物 Actor。
+
+```mermaid
+flowchart TD
+    A["Actor对象池"] --> B["怪物进入近距离"]
+    B --> C["获取空闲Actor"]
+    C --> D["绑定怪物实体数据"]
+    D --> E["执行完整战斗表现"]
+
+    E --> F["死亡或离开近距离"]
+    F --> G["清理运行状态"]
+    G --> A
+```
+
+```cpp
+AMonster* AcquireMonster()
+{
+    if (FreeMonsters.Num() > 0)
+    {
+        AMonster* Monster = FreeMonsters.Pop();
+
+        Monster->ResetForReuse();
+
+        Monster->SetActorHiddenInGame(false);
+        Monster->SetActorEnableCollision(true);
+        Monster->SetActorTickEnabled(true);
+
+        return Monster;
+    }
+
+    return nullptr;
+}
+```
+
+回收：
+
+```cpp
+void ReleaseMonster(AMonster* Monster)
+{
+    Monster->ClearRuntimeState();
+
+    Monster->SetActorHiddenInGame(true);
+
+    Monster->SetActorEnableCollision(false);
+
+    Monster->SetActorTickEnabled(false);
+
+    FreeMonsters.Add(Monster);
+}
+```
+
+对象池必须额外清理：
+
+- AI 行为树。
+- 定时器。
+- 委托绑定。
+- 技能和 Buff。
+- GameplayTag。
+- 动画 Montage。
+- Niagara 特效。
+- 异步资源加载回调。
+- 组件自身 Tick。
+- 上一次绑定的怪物 ID。
+
+仅仅设置 Actor 隐藏和关闭 Actor Tick，并不能保证所有组件停止运行。
+
+---
+
+## 17.3 逻辑死亡和表现死亡分离
+
+假设玩家同时击杀 2000 只怪物。
+
+可以在同一次战斗结算中立即完成：
+
+- 生命值归零。
+- 标记死亡。
+- 停止攻击。
+- 排除后续战斗查询。
+- 记录击杀和奖励。
+
+随后根据性能预算处理表现。
+
+| 表现内容 | 处理方式 |
+|---|---|
+| 近处死亡动画 | 优先播放 |
+| 远处死亡动画 | VAT播放 |
+| 死亡特效 | 限制并发数量 |
+| 尸体 | 数量上限、定时回收 |
+| 掉落物 | 数据合并或延迟生成表现 |
+| Actor回收 | 分帧处理 |
+
+保证游戏逻辑在正确时间发生，同时平滑处理表现层的峰值。
+
+---
+
+# 十八、第十四大核心优化：特效、血条与伤害数字
+
+这些内容在实际项目中非常容易成为隐藏的性能瓶颈。
+
+## 18.1 Niagara 特效优化
+
+假设一次攻击命中 1000 只怪物。
+
+每只怪物创建一个 NiagaraComponent，就可能产生 1000 个独立特效系统。
+
+可以采用 Niagara Systems as a Service 的思路，将多个同类事件交给少量持续存在的 Niagara 系统处理。[Epic Developer Community](https://dev.epicgames.com/documentation/en-us/unreal-engine/niagara-systems-as-a-service?utm_source=chatgpt.com)
+
+```mermaid
+flowchart TD
+    A["1000次命中事件"] --> B["受击事件缓冲区"]
+    B --> C["按区域和效果分类"]
+    C --> D["批量Niagara系统"]
+    D --> E["在对应位置产生粒子"]
+```
+
+还可以使用：
+
+- Niagara Data Channel（数据通道）。
+- GPU 粒子模拟。
+- Niagara 对象池。
+- 特效距离剔除。
+- 每帧最大粒子生成数量。
+- 重要性排序。
+- 相邻受击效果合并。
+
+---
+
+## 18.2 血条优化
+
+如果每只怪物都有一个 `UWidgetComponent`，10000 个 Widget 组件就会产生大量管理及渲染开销。
+
+推荐方案：
+
+- 只显示正在战斗、受伤、被锁定的怪物血条。
+- 限制屏幕同时显示的血条数量。
+- 使用统一 HUD 或 Slate 批量绘制。
+- 使用材质实例化绘制血条。
+- 远距离怪物隐藏血条。
+- 避免频繁的 UMG 布局更新。
+
+---
+
+## 18.3 伤害数字优化
+
+例如一次攻击造成 2000 次伤害。
+
+没有必要向玩家展示 2000 个重叠的独立 UI 控件。
+
+可以：
+
+- 近处显示独立伤害数字。
+- 远处按区域合并。
+- 同一目标多段伤害进行累积展示。
+- 使用对象池。
+- 使用 Niagara 或批量绘制数字。
+- 根据字体大小、屏幕空间和重要性限制数量。
+
+伤害结算依然保持准确。
+
+---
+
+# 十九、第十五大核心优化：网络同步
+
+如果是一款多人联机万人同屏游戏，还会遇到严重的网络带宽问题。
+
+## 19.1 直接同步所有怪物会有多大开销？
+
+假设每只怪物每次同步需要 32 字节，包括量化后的位置、旋转、速度、状态等。
+
+10000 只怪物每秒同步 20 次。
+
+\[
+10000\times32\times20
+=6400000Bytes/s
+\]
+
+约为：
+
+\[
+6.4MB/s=51.2Mbps
+\]
+
+这还只是单个客户端的理论数据量，没有包含协议头、重传、其他游戏状态等开销。
+
+如果服务器需要同时服务大量玩家，压力会更大。
+
+---
+
+## 19.2 AOI 兴趣区域管理
+
+AOI 全称为 Area of Interest，兴趣区域。
+
+服务器根据客户端关心的区域和战斗关系决定需要同步哪些怪物。
+
+```mermaid
+flowchart TD
+    A["服务器10000只怪物"] --> B["玩家兴趣区域判断"]
+    B --> C["近处战斗怪物"]
+    B --> D["中距离怪物"]
+    B --> E["远距离怪物"]
+    B --> F["无关区域怪物"]
+
+    C --> G["高频精确同步"]
+    D --> H["中频状态同步"]
+    E --> I["低频或群体同步"]
+    F --> J["暂时不发送"]
+```
+
+UE 网络系统也提供相关性和复制优先级机制，可以根据游戏重要性分配网络资源。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/actor-priority-in-unreal-engine?utm_source=chatgpt.com)
+
+---
+
+## 19.3 分级网络同步
+
+| 怪物类型 | 数量 | 同步频率 | 单次数据大小 |
+|---|---:|---:|---:|
+| 近距离 | 50 | 20 Hz | 32 B |
+| 中距离 | 450 | 5 Hz | 20 B |
+| 远距离 | 9500 | 1 Hz | 12 B |
+
+理论数据量：
+
+\[
+50\times20\times32=32000B/s
+\]
+
+\[
+450\times5\times20=45000B/s
+\]
+
+\[
+9500\times1\times12=114000B/s
+\]
+
+合计：
+
+\[
+191000B/s
+\]
+
+约 191 KB/s。
+
+以上是简化的载荷估算，可以进一步使用：
+
+- 坐标量化。
+- 相对区域坐标。
+- 增量同步。
+- 状态位压缩。
+- 群体目标同步。
+- 速度外推。
+- 客户端插值。
+
+如果一万只怪物确实都在玩家画面中，单纯依靠 AOI 不能解决问题，还要依赖分级同步和群体状态压缩。
+
+---
+
+## 19.4 能不能只同步怪物生成位置和随机种子？
+
+部分情况下可以。
+
+例如远处的一群怪物沿固定道路前进，可以同步：
+
+```cpp
+struct FMonsterGroupNetData
+{
+    int32 GroupID;
+
+    FVector Origin;
+
+    FVector Target;
+
+    int32 RandomSeed;
+
+    float StartTime;
+
+    uint16 MonsterCount;
+};
+```
+
+客户端根据相同的信息生成群体表现。
+
+但如果怪物需要独立承受伤害、随机选择技能、动态避障，那么只同步随机种子很容易出现状态分歧。
+
+商业联机项目中可以采用混合方案：
+
+- 服务器维护权威战斗状态。
+- 客户端模拟远距离群体表现。
+- 服务器同步关键行为与状态变化。
+- 定期发送纠正数据。
+- 怪物进入交互距离前切换为更精确的同步。
+
+---
+
+# 二十、进阶优化：GPU Driven 大规模怪物模拟
+
+如果目标进一步提高到几万甚至十万单位，可以考虑 GPU Driven（GPU 驱动）方案。
+
+将部分适合并行的计算放到 Compute Shader（计算着色器）。
+
+```mermaid
+flowchart TD
+    A["CPU发送目标和少量控制数据"] --> B["GPU怪物数据缓冲区"]
+    B --> C["Compute Shader"]
+    C --> D["移动与群体模拟"]
+    C --> E["空间划分与局部避让"]
+    C --> F["视锥与遮挡剔除"]
+    C --> G["LOD计算"]
+
+    D --> H["可见实例缓冲区"]
+    E --> H
+    F --> H
+    G --> H
+
+    H --> I["Indirect Draw 间接绘制"]
+    I --> J["GPU动画与渲染"]
+```
+
+核心技术包括：
+
+- Compute Shader。
+- Structured Buffer（结构化缓冲区）。
+- GPU Culling（GPU剔除）。
+- GPU Spatial Hash（GPU空间哈希）。
+- Draw Indirect（间接绘制）。
+- VAT。
+- UE RDG（Render Dependency Graph，渲染依赖图）。
+
+### 为什么不把所有逻辑都放到 GPU？
+
+因为 GPU 计算结果如果需要立即返回 CPU，可能产生昂贵的 GPU Readback（GPU 数据回读）与同步等待。
+
+例如：
+
+- CPU 需要知道哪只怪物死亡。
+- 服务器需要进行权威伤害结算。
+- 玩家技能需要立刻命中目标。
+- AI 需要访问复杂的世界对象。
+- 需要获取精确骨骼和物理碰撞结果。
+
+因此可以采用：
+
+| CPU负责 | GPU负责 |
+|---|---|
+| 权威生命值 | 顶点动画 |
+| 核心战斗判定 | 大规模实例绘制 |
+| 关键AI决策 | 视觉群体移动 |
+| 重要怪物位置 | 视锥与遮挡剔除 |
+| 服务器同步 | 视觉特效 |
+| 关键碰撞 | 非关键群体细节 |
+
+对于所有怪物都能被独立攻击的需求，需要在设计 GPU 模拟时特别保证 CPU 战斗位置与 GPU 表现位置的一致性。
+
+---
+
+# 二十一、最重要的工程问题：远近怪物如何无缝切换？
+
+假设一只怪物距离玩家 50 米，当前使用 ISM + VAT。
+
+当它进入玩家附近时，需要切换成完整的 Character 和骨骼动画。
+
+如何保证：
+
+- 位置不跳变。
+- 动画不重新开始。
+- 血量不重置。
+- Buff 不丢失。
+- 攻击不会重复触发。
+- 不会出现两只相同怪物。
+
+## 21.1 逻辑实体与表现对象分离
+
+每只怪物始终拥有一个独立的逻辑实体。
+
+```cpp
+struct FMonsterEntityData
+{
+    // 稳定身份
+    FMonsterHandle Handle;
+
+    // 逻辑位置
+    FVector Position;
+
+    // 移动速度
+    FVector Velocity;
+
+    // 生命值
+    float HP;
+
+    // 当前行为状态
+    EMonsterState State;
+
+    // 动画信息
+    uint16 AnimationID;
+
+    float AnimationStartTime;
+
+    // 技能运行状态
+    float AttackStartTime;
+
+    uint32 AttackSequence;
+
+    // 当前表现等级
+    uint8 RepresentationLOD;
+};
+```
+
+逻辑实体始终保留，表现对象可以随时替换。
+
+```mermaid
+flowchart TD
+    A["怪物逻辑实体 ID 10086"] --> B["生命值 80"]
+    A --> C["攻击状态"]
+    A --> D["位置与速度"]
+    A --> E["动画播放进度"]
+
+    A --> F{"表现等级"}
+    F --> G["远处 ISM + VAT"]
+    F --> H["中距离 简化Actor"]
+    F --> I["近处 Character"]
+```
+
+---
+
+## 21.2 远距离升级到近距离
+
+```mermaid
+sequenceDiagram
+    participant M as 怪物管理器
+    participant E as 逻辑实体
+    participant P as Actor对象池
+    participant A as 高精度Actor
+    participant I as ISM实例
+
+    M->>E: 判断需要升级
+    M->>P: 申请空闲Actor
+    P-->>M: 返回Actor
+    M->>A: 绑定实体ID
+    E->>A: 同步位置与战斗状态
+    E->>A: 恢复动画进度
+    M->>I: 停止原实例显示
+    M->>A: 启用高精度表现
+```
+
+假设远处怪物正在播放一个 2 秒的攻击动画，已经播放了 1.2 秒。
+
+动画归一化进度：
+
+\[
+\frac{1.2}{2}=0.6
+\]
+
+切换到近处骨骼动画时，直接从 60% 的位置开始播放对应动画。
+
+---
+
+## 21.3 如何避免切换后重复造成伤害？
+
+例如攻击动画在第 0.8 秒时产生伤害。
+
+远处怪物已经完成伤害结算，在第 1.2 秒切换为 Character。
+
+如果新 Actor 重新从头播放 Montage，就可能再次触发攻击。
+
+因此需要保存技能执行状态。
+
+```cpp
+struct FMonsterAttackState
+{
+    // 本次攻击唯一序号
+    uint32 AttackSequence;
+
+    // 攻击开始时间
+    float StartTime;
+
+    // 已执行命中阶段
+    uint32 ProcessedHitMask;
+};
+```
+
+对于多段攻击，还需要保存每段攻击是否已经处理，并按玩法记录命中过的目标。
+
+**攻击时间轴由战斗逻辑控制，动画主要负责表现。**
+
+这对于 VAT、骨骼动画切换以及服务器低频动画更新尤其重要。
+
+另外，ISM 的实例索引可能随着删除和重排发生变化，因此怪物身份不能直接等同于实例数组下标，应额外维护实体句柄和实例索引之间的映射关系。
+
+---
+
+# 二十二、完整的一帧应该如何执行？
+
+假设由我们来设计一套 UE5 万人怪物系统，我会采用以下更新顺序。
+
+```mermaid
+flowchart TD
+    A["开始一帧"] --> B["处理生成、死亡与网络事件"]
+    B --> C["重要性计算与LOD分配"]
+    C --> D["准备只读位置快照"]
+    D --> E["构建空间网格"]
+
+    E --> F["分帧AI决策"]
+    E --> G["局部避让计算"]
+
+    F --> H["合成移动速度"]
+    G --> H
+
+    H --> I["并行移动模拟"]
+    I --> J["更新战斗查询空间数据"]
+    J --> K["技能检测与伤害结算"]
+    K --> L["死亡与状态变更"]
+    L --> M["处理Actor与ISM切换"]
+    M --> N["批量提交实例和动画参数"]
+    N --> O["生成受击特效和UI"]
+    O --> P["结束本帧"]
+```
+
+建议的模块划分：
+
+| 系统 | 主要职责 |
+|---|---|
+| MonsterEntitySystem | 怪物数据与生命周期 |
+| MonsterLODSystem | 重要性与模拟精度 |
+| MonsterSpatialSystem | 空间查询 |
+| MonsterAISystem | AI决策 |
+| MonsterFlowFieldSystem | 群体寻路 |
+| MonsterMovementSystem | 移动与避障 |
+| MonsterCombatSystem | 技能与伤害 |
+| MonsterRepresentationSystem | Actor与ISM切换 |
+| MonsterAnimationSystem | 动画状态 |
+| MonsterEffectSystem | 特效预算 |
+| MonsterReplicationSystem | 网络同步 |
+
+这些模块可以使用 MassProcessor 实现，也可以使用项目自研的连续数据数组和统一管理器。
+
+---
+
+# 二十三、如何进行性能分析？
+
+实际工作中，首先需要明确瓶颈究竟在 CPU、GPU、渲染线程还是内存。
+
+UE 提供了 Stat Commands、Unreal Insights 等性能分析工具，可以逐帧定位耗时。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/introduction-to-performance-profiling-and-configuration-in-unreal-engine?utm_source=chatgpt.com)
+
+## 23.1 常用性能分析命令
+
+| 命令 | 作用 |
+|---|---|
+| `stat fps` | 查看帧率 |
+| `stat unit` | 查看游戏线程、渲染线程、GPU耗时 |
+| `stat game` | 游戏逻辑耗时 |
+| `stat anim` | 动画统计 |
+| `stat ai` | AI统计 |
+| `stat physics` | 物理统计 |
+| `stat scenerendering` | 场景渲染统计 |
+| `stat rhi` | Draw Call、渲染资源等 |
+| `stat gpu` | GPU模块耗时 |
+| `stat memory` | 内存统计 |
+| `stat gc` | 垃圾回收统计 |
+| `stat niagara` | Niagara统计 |
+| `ProfileGPU` | GPU性能分析 |
+| `MemReport -full` | 输出详细内存报告 |
+
+部分命令的可用性与 UE 版本、构建配置有关。
+
+---
+
+## 23.2 stat unit 怎么分析？
+
+假设得到以下结果。
+
+| 指标 | 耗时 |
+|---|---:|
+| Frame | 35 ms |
+| Game | 34 ms |
+| Draw | 12 ms |
+| GPU | 14 ms |
+
+说明主要瓶颈在 Game Thread（游戏线程）。
+
+此时重点检查：
+
+- AI。
+- Tick。
+- CharacterMovement。
+- 碰撞。
+- 动画更新。
+- GAS。
+- Actor 创建销毁。
+- 垃圾回收。
+
+如果是：
+
+| 指标 | 耗时 |
+|---|---:|
+| Frame | 32 ms |
+| Game | 8 ms |
+| Draw | 30 ms |
+| GPU | 15 ms |
+
+重点检查：
+
+- Draw Call。
+- 渲染对象数量。
+- Mesh Draw Command 处理。
+- 渲染状态频繁更新。
+- 实例数据提交。
+- 大量独立的骨骼网格组件。
+
+如果是：
+
+| 指标 | 耗时 |
+|---|---:|
+| Frame | 40 ms |
+| Game | 8 ms |
+| Draw | 10 ms |
+| GPU | 39 ms |
+
+重点检查：
+
+- 顶点数量。
+- 材质复杂度。
+- 骨骼蒙皮。
+- VAT纹理采样。
+- 动态阴影。
+- Overdraw。
+- Niagara。
+- 屏幕分辨率。
+
+Game、Draw 和 GPU 通常存在流水线并行，不能简单地将三者耗时相加作为最终帧时间。
+
+---
+
+## 23.3 使用 Unreal Insights 定位具体模块
+
+在重要模块中添加性能标记。
+
+```cpp
+void FMonsterSystem::UpdateMovement(
+    float DeltaTime)
+{
+    TRACE_CPUPROFILER_EVENT_SCOPE(
+        Monster_UpdateMovement
+    );
+
+    // 移动计算
+}
+```
+
+```cpp
+void FMonsterSystem::UpdateAI()
+{
+    TRACE_CPUPROFILER_EVENT_SCOPE(
+        Monster_UpdateAI
+    );
+
+    // AI计算
+}
+```
+
+```cpp
+void FMonsterSystem::BuildSpatialGrid()
+{
+    TRACE_CPUPROFILER_EVENT_SCOPE(
+        Monster_BuildSpatialGrid
+    );
+
+    // 空间网格构建
+}
+```
+
+在 Unreal Insights 中分别查看：
+
+- 单次调用耗时。
+- 每帧调用次数。
+- Inclusive Time（包含子调用的耗时）。
+- Exclusive Time（自身耗时）。
+- 多线程执行情况。
+- 游戏线程等待任务的时间。
+- GC 卡顿。
+- 周期性峰值。
+
+---
+
+## 23.4 如何设计万人同屏压力测试？
+
+不能只测试一万只怪物站着不动的情况。
+
+至少需要覆盖以下场景。
+
+| 测试场景 | 主要检查内容 |
+|---|---|
+| 10000只静止怪物 | 基础渲染和内存 |
+| 10000只同时跑步 | 动画、实例数据上传 |
+| 10000只追击玩家 | AI与寻路 |
+| 10000只挤在门口 | 空间网格退化、避障 |
+| 玩家高速穿越怪群 | LOD切换与Actor对象池 |
+| 摄像机快速旋转 | 可见性变化、资源加载 |
+| 同时击杀2000只怪物 | 死亡、回收、GC |
+| 大范围持续技能 | 战斗查询、伤害、特效 |
+| 多人同时战斗 | 服务器CPU与网络带宽 |
+| 连续运行30分钟 | 内存泄漏、对象池增长 |
+
+重点记录平均帧时间、P95 和 P99 帧时间、最大卡顿、内存峰值。
+
+例如平均帧率虽然达到 60 FPS，但每隔几秒就产生一次 100 ms 卡顿，实际游戏体验依旧会非常差。
+
+---
+
+# 二十四、面试高频问题及详细答案
+
+## 1. 上万只怪物同屏，你会如何优化？
+
+建议面试回答：
+
+> 我会先通过 Unreal Insights、stat unit 和 GPU Profiler 确定 CPU、渲染线程、GPU 及内存瓶颈。
+>
+> 架构层使用 MassEntity 或自研 ECS，将怪物逻辑数据与 Actor 表现分离，通过连续内存、批量更新和多线程提高计算效率。
+>
+> 根据怪物距离、屏幕占比和战斗重要性进行分级模拟。近处怪物保留完整战斗能力，远处怪物降低 AI 和移动更新频率。
+>
+> 寻路使用流场和共享路径，碰撞与技能查询使用空间网格减少检测数量。
+>
+> 动画方面采用动画共享、动画预算和 VAT，渲染方面采用 ISM、模型 LOD、阴影分级和遮挡剔除。
+>
+> 最后使用对象池及分帧处理降低生成、销毁和大量死亡时的性能峰值。
+
+---
+
+## 2. ECS 为什么比传统 Actor 架构快？
+
+主要原因：
+
+- 数据连续存储，提高 CPU Cache 命中率。
+- 减少对象指针的间接访问。
+- 减少大量独立 Tick 和组件管理。
+- 系统可以只读取需要的数据。
+- 更适合 SIMD。
+- 更容易进行多线程分块处理。
+- 可以批量管理实体生命周期。
+
+ECS 本身不会自动解决 O(N²) 碰撞、复杂寻路和 GPU 瓶颈，仍需要配合对应算法。
+
+---
+
+## 3. 使用对象池能解决万人同屏问题吗？
+
+不能完全解决。
+
+对象池主要优化：
+
+- 对象创建。
+- 对象销毁。
+- 内存分配。
+- 初始化开销。
+- 部分 GC 压力。
+
+如果对象池内仍然有 10000 个完整 Character 在执行 AI、移动、动画和碰撞，它们每帧的运行成本依然存在。
+
+---
+
+## 4. 为什么空间网格可以将碰撞复杂度从 O(N²) 降低？
+
+空间网格利用空间局部性，让每个怪物只查询附近的候选对象。
+
+假设每只怪物平均需要检查 K 个邻居，则总体复杂度约为：
+
+\[
+O(N+NK)
+\]
+
+当 K 相对稳定且较小时，可以近似看作 O(N)。
+
+但如果所有怪物挤在同一个网格，K 会接近 N，最坏情况下仍然是 O(N²)。
+
+---
+
+## 5. 为什么不直接给所有怪物使用 Nanite？
+
+Nanite 主要解决几何细节管理、几何处理和相关的渲染问题。
+
+以下开销依旧需要单独解决：
+
+- AI。
+- Tick。
+- 寻路。
+- 碰撞。
+- 战斗。
+- 网络同步。
+- UObject 数量。
+- 复杂材质和透明特效。
+- 动画逻辑。
+
+另外，具体动画网格和材质特性的支持情况还需要根据项目所用 UE 版本评估。
+
+---
+
+## 6. VAT 动画没有骨骼，怎么做攻击判定？
+
+可以使用以下方案。
+
+- 根据攻击时间轴执行数学形状检测。
+- 离线烘焙武器轨迹。
+- 保存关键骨骼的离线采样数据。
+- 攻击发生时根据动画时间查询轨迹。
+- 近距离怪物升级为真实骨骼动画。
+
+例如提前记录挥剑动画每一帧的刀尖和刀柄位置，运行时对相邻采样之间执行扫掠检测。
+
+这样即使远处怪物没有真实运行的 SkeletalMeshComponent，也能进行攻击判定。
+
+---
+
+## 7. 远距离怪物每秒只更新5次，会不会漏掉技能伤害？
+
+有可能。
+
+需要将低频 AI、低频移动和战斗检测分开。
+
+即使怪物 AI 每秒只更新一次，玩家释放技能时仍然可以立即查询它的逻辑数据。
+
+对于高速目标，还需要结合：
+
+- 时间戳。
+- 速度推算。
+- 连续碰撞检测。
+- 扫掠范围。
+- 动态扩大粗检测区域。
+- 提前提高模拟精度。
+
+---
+
+## 8. 多线程更新怪物为什么需要双缓冲？
+
+因为怪物之间存在读取其他怪物位置、同时写入自己位置的情况。
+
+如果直接读写同一份数组，可能产生数据竞争，也可能导致不同怪物读取到不同时间点的结果。
+
+使用只读旧位置和独立的新位置缓冲区，在所有线程完成后统一交换，可以保证同一批模拟基于一致的数据快照。
+
+---
+
+## 9. 使用 ISM 后为什么还是卡？
+
+需要检查：
+
+- 顶点和三角形数量是否过多。
+- 材质是否复杂。
+- VAT 纹理采样是否过多。
+- 阴影是否重复绘制。
+- Overdraw 是否严重。
+- 是否每帧更新大量实例数据。
+- 是否每次实例修改都刷新渲染状态。
+- 是否创建了过多不同的 Mesh 和材质组合。
+- 是否仍然为实例建立了复杂物理碰撞。
+
+Instancing 解决绘制提交问题，其他计算和显存带宽成本仍需分别优化。
+
+---
+
+## 10. 玩家释放大招同时击杀5000只怪物，如何避免卡顿？
+
+我会将逻辑结算与视觉表现分离。
+
+当帧完成必要的死亡状态、伤害、奖励和战斗数据更新。
+
+对于死亡表现：
+
+- VAT 批量播放死亡动画。
+- 限制同时出现的尸体数量。
+- 死亡粒子使用批量 Niagara 系统。
+- 掉落表现进行合并。
+- UI 数字聚合。
+- Actor 分帧回收。
+- 限制物理布娃娃数量。
+- 批量更新实例数据。
+
+这样可以避免单帧产生大量对象创建、销毁和渲染状态更新。
+
+---
+
+# 二十五、最终总结
+
+如果让我负责一个 UE5 万人同屏怪物系统，初始技术选型会是下面这套。
+
+| 模块 | 技术方案 |
+|---|---|
+| 怪物架构 | MassEntity / 自研ECS |
+| 数据存储 | SoA、Chunk、连续内存 |
+| 更新调度 | 集中管理、分帧、降频 |
+| 多线程 | ParallelFor、UE Tasks、双缓冲 |
+| AI | 群体AI、轻量状态机、攻击令牌 |
+| 寻路 | Flow Field、共享路径 |
+| 空间查询 | Spatial Grid / Spatial Hash |
+| 避障 | 分离力、密度场、局部精确避障 |
+| 移动 | 简化运动学、缓存地形高度 |
+| 近距离动画 | 骨骼动画、动画预算 |
+| 中距离动画 | Animation Sharing |
+| 远距离动画 | VAT / 骨骼动画纹理 |
+| 大规模渲染 | ISM、GPU Instancing |
+| 战斗系统 | GAS与数据化战斗系统结合 |
+| 生命周期 | 实体管理、Actor对象池 |
+| 特效 | Niagara批量处理 |
+| 网络 | AOI、分级同步、增量压缩 |
+| 性能分析 | Unreal Insights、GPU Profiler |
+
+最后记住万人同屏优化最核心的五个原则。
+
+1. **能够共享计算的，就不要让每只怪物重复计算。**
+2. **能够低频更新的，就不要每帧更新。**
+3. **能够批量处理的，就减少独立对象和独立调用。**
+4. **能够通过空间划分缩小范围的，就不要全场遍历。**
+5. **将有限的高精度模拟预算分配给真正影响玩家战斗体验的怪物。**
+
+对于 UE5 中高级客户端面试，尤其建议深入掌握 **ECS 底层内存布局、空间网格、流场寻路、VAT 动画、GPU Instancing、分级模拟以及远近表现切换**。这七个知识点基本贯穿了整个万人同屏系统。
