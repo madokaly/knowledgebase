@@ -1,0 +1,6100 @@
+# UE5 商业动作游戏战斗系统架构详解
+
+以《鸣潮》这类具有高速动作、角色切换、连招、弹反、完美闪避、多人组队战斗的游戏为背景，从**中高级 UE5 游戏客户端开发、引擎源码分析、商业项目架构设计、技术面试**四个角度进行讲解。
+
+本文采用 UE5 的 GAS（Gameplay Ability System，游戏技能系统）作为基础框架，结合自研战斗系统进行设计。
+
+需要说明的是，本文是基于 UE5 公开机制设计的一套可落地方案，不代表《鸣潮》实际使用的内部源码。引擎调用链会省略部分分支，不同 UE5 小版本的函数签名及实现细节也可能存在差异。
+
+另外，我编写了一份可以独立运行的 C++ 战斗规则示例，包含输入缓存、连招图、取消窗口、命中去重、霸体、削韧、弹反和完美闪避。
+
+**配套代码：CombatRules.cpp[CombatRules.cpp](sandbox:/workspace/scratch/f753d9b12c9e/CombatRules.cpp)**
+
+使用 C++17 编译，17 项测试全部通过。该文件不依赖 UE 引擎，方便单独调试战斗逻辑。正文中的 UE C++ 代码属于工程接入示例，尚未在完整 UE 项目中编译验证。
+
+---
+
+# 一、战斗系统知识体系
+
+建议按照下面的顺序学习。
+
+| 章节 | 核心知识 | 面试优先级 |
+|---|---|---|
+| 1 | 战斗系统整体架构 | ⭐⭐⭐⭐⭐ |
+| 2 | GAS 底层架构 | ⭐⭐⭐⭐⭐ |
+| 3 | ASC 组件底层实现 | ⭐⭐⭐⭐⭐ |
+| 4 | GameplayAbilitySpec | ⭐⭐⭐⭐⭐ |
+| 5 | 技能激活与生命周期 | ⭐⭐⭐⭐⭐ |
+| 6 | GameplayTag 状态管理 | ⭐⭐⭐⭐⭐ |
+| 7 | 输入系统与输入缓存 | ⭐⭐⭐⭐⭐ |
+| 8 | 连招图与取消窗口 | ⭐⭐⭐⭐⭐ |
+| 9 | 动画与战斗系统结合 | ⭐⭐⭐⭐⭐ |
+| 10 | 攻击检测与武器轨迹 | ⭐⭐⭐⭐⭐ |
+| 11 | GameplayEffect 底层实现 | ⭐⭐⭐⭐⭐ |
+| 12 | 属性系统与伤害计算 | ⭐⭐⭐⭐⭐ |
+| 13 | 受击、霸体与削韧 | ⭐⭐⭐⭐⭐ |
+| 14 | 弹反与完美闪避 | ⭐⭐⭐⭐⭐ |
+| 15 | 战斗数据驱动 | ⭐⭐⭐⭐⭐ |
+| 16 | GAS 网络预测与回滚 | ⭐⭐⭐⭐⭐ |
+| 17 | 多人战斗与延迟补偿 | ⭐⭐⭐⭐⭐ |
+| 18 | 战斗性能优化 | ⭐⭐⭐⭐ |
+| 19 | 高频面试题及答案 | ⭐⭐⭐⭐⭐ |
+
+---
+
+# 二、战斗系统整体架构
+
+## 2.1 一个商业动作游戏需要哪些模块
+
+假设现在需要实现一个角色的普通攻击。
+
+玩家按下鼠标左键后，需要完成以下操作。
+
+1. 接收玩家输入。
+2. 判断角色是否允许攻击。
+3. 判断当前应该执行普攻第几段。
+4. 判断是否存在输入缓存。
+5. 激活攻击技能。
+6. 播放攻击动画。
+7. 根据锁定目标修正攻击方向。
+8. 处理角色攻击位移。
+9. 在攻击判定窗口内进行碰撞检测。
+10. 判断目标是否处于无敌、闪避、弹反状态。
+11. 计算伤害。
+12. 计算削韧。
+13. 判断目标是否需要播放受击动画。
+14. 播放命中特效、音效、镜头震动。
+15. 判断是否进入下一段攻击。
+16. 处理技能结束及状态恢复。
+17. 进行网络同步及预测校正。
+
+如果全部写在 Character 或 GameplayAbility 中，随着项目规模扩大，很容易出现大量相互依赖的代码。
+
+因此需要进行模块拆分。
+
+## 2.2 推荐的整体架构图
+
+```mermaid
+flowchart TD
+    A["玩家输入 Enhanced Input"] --> B["输入管理组件"]
+    B --> C["输入缓存与指令解析"]
+
+    C --> D["战斗管理组件 CombatComponent"]
+    D --> E["连招图 ComboGraph"]
+    D --> F["状态与取消规则"]
+    E --> G["ASC 技能系统组件"]
+    F --> G
+
+    G --> H["GA 技能执行"]
+    G --> I["GE 效果系统"]
+    G --> J["AttributeSet 属性系统"]
+    G --> K["GameplayTag 状态系统"]
+
+    H --> L["动画与 Montage"]
+    H --> M["移动与 Motion Warping"]
+    H --> N["攻击检测 HitDetection"]
+
+    N --> O["战斗裁决 CombatResolver"]
+    O --> P["弹反与闪避判定"]
+    O --> Q["伤害与削韧计算"]
+
+    Q --> I
+    I --> J
+    J --> R["受击与死亡处理"]
+
+    R --> S["表现系统 GameplayCue"]
+    P --> S
+    L --> S
+```
+
+其中有四个非常重要的层次。
+
+| 层次 | 职责 |
+|---|---|
+| 输入层 | 将玩家操作转换成战斗指令 |
+| 决策层 | 判断当前应该执行哪个动作 |
+| 执行层 | 执行技能、动画、位移、攻击检测 |
+| 结算层 | 处理伤害、弹反、受击、死亡等结果 |
+| 表现层 | 特效、音效、震屏、顿帧、UI |
+
+**核心设计原则是将战斗规则与动画表现分离。**
+
+例如，攻击技能是否成功命中，应由战斗逻辑判断。特效播放失败、动画降频、模型不可见等情况，都不应该直接导致伤害规则失效。
+
+---
+
+## 2.3 GAS 负责什么？哪些需要自研？
+
+GAS 已经提供了大量基础功能，包括技能管理、属性修改、状态标签、效果持续时间和客户端预测等。Epic 的 Lyra 示例也在 GAS 之上扩展了输入标签、技能激活组和技能集合等机制。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/understanding-the-unreal-engine-gameplay-ability-system?lang=en-US\&utm_source=chatgpt.com)
+
+| 功能 | GAS 是否直接提供 | 项目处理方式 |
+|---|---|---|
+| 技能授予与移除 | 支持 | 使用 ASC |
+| 技能生命周期 | 支持 | 继承 GA |
+| 技能冷却 | 支持 | Cooldown GE |
+| 技能消耗 | 支持 | Cost GE |
+| Buff、Debuff | 支持 | GameplayEffect |
+| 属性管理 | 支持 | AttributeSet |
+| 标签状态管理 | 支持 | GameplayTag |
+| 技能网络预测 | 支持 | PredictionKey |
+| 普攻输入缓存 | 无完整实现 | 自研 |
+| 连招图 | 无完整实现 | 自研 |
+| 动作取消规则 | 部分支持 | 标签与自研规则结合 |
+| 武器轨迹检测 | 无完整实现 | 自研 |
+| 削韧与霸体 | 无完整实现 | 自研 |
+| 完美闪避 | 无完整实现 | 自研 |
+| 弹反 | 无完整实现 | 自研 |
+| 历史碰撞回溯 | 无完整实现 | 自研 |
+| 战斗逻辑回滚 | 无完整实现 | 自研 |
+
+对于动作游戏，可以将 GAS 理解为底层战斗基础设施。
+
+---
+
+# 三、GAS 底层架构详解
+
+GAS 全称为 Gameplay Ability System。
+
+它主要解决以下几个问题。
+
+- 一个角色拥有哪些技能？
+- 一个技能现在能否释放？
+- 技能执行过程中有哪些状态？
+- 技能如何影响其他角色？
+- 属性如何动态计算？
+- 多人游戏如何同步技能和属性？
+- 客户端如何预测技能执行？
+
+## 3.1 GAS 核心类
+
+| 类名 | 中文名称 | 核心职责 |
+|---|---|---|
+| `UAbilitySystemComponent` | 技能系统组件，ASC | 管理技能、效果、标签、属性和网络 |
+| `UGameplayAbility` | 游戏技能，GA | 描述技能执行逻辑 |
+| `FGameplayAbilitySpec` | 技能授予记录 | 保存角色持有的技能信息 |
+| `FGameplayAbilitySpecHandle` | 技能句柄 | 标识一条技能授予记录 |
+| `FGameplayAbilityActorInfo` | 技能角色信息 | 缓存技能关联的角色对象 |
+| `UGameplayEffect` | 游戏效果，GE | 定义属性变化和持续效果 |
+| `FGameplayEffectSpec` | 游戏效果规格 | 一次效果应用所需的运行时数据 |
+| `FActiveGameplayEffect` | 活跃效果 | 正在生效的持续效果 |
+| `UAttributeSet` | 属性集合 | 保存生命、攻击、防御等属性 |
+| `FGameplayAttributeData` | 属性数据 | 保存基础值与当前值 |
+| `FGameplayTag` | 游戏标签 | 表示状态以及分类 |
+| `UAbilityTask` | 技能异步任务 | 等待动画、事件、输入等 |
+| `GameplayCue` | 游戏表现事件 | 特效、音效等表现 |
+| `FPredictionKey` | 预测键 | 关联客户端预测和服务器处理 |
+| `FAggregator` | 属性聚合器 | 计算属性最终值 |
+
+## 3.2 GAS 内部关系图
+
+```mermaid
+flowchart TD
+    A["Actor / PlayerState"] --> B["AbilitySystemComponent"]
+
+    B --> C["ActivatableAbilities"]
+    B --> D["ActiveGameplayEffects"]
+    B --> E["AttributeSet"]
+    B --> F["GameplayTagContainer"]
+
+    C --> G["GameplayAbilitySpec"]
+    G --> H["GameplayAbility CDO"]
+    G --> I["GameplayAbility 实例"]
+
+    I --> J["AbilityTask"]
+    I --> K["创建 GameplayEffectSpec"]
+
+    K --> D
+    D --> L["Aggregator 属性聚合器"]
+    L --> E
+
+    D --> F
+    I --> F
+```
+
+理解这张图，基本就掌握了 GAS 的主体框架。
+
+---
+
+# 四、ASC 技能系统组件底层实现
+
+ASC 全称为 Ability System Component。
+
+它是整个 GAS 的核心管理者。
+
+## 4.1 ASC 内部保存了什么
+
+重点源码文件位于以下目录。
+
+```text
+Engine/Plugins/Runtime/GameplayAbilities/
+    Source/GameplayAbilities/
+```
+
+重点阅读下列文件。
+
+| 源码文件 | 主要内容 |
+|---|---|
+| `AbilitySystemComponent.h` | ASC 核心数据结构 |
+| `AbilitySystemComponent.cpp` | 属性、效果及公共逻辑 |
+| `AbilitySystemComponent_Abilities.cpp` | 技能授予、激活、结束 |
+| `GameplayAbility.cpp` | 技能生命周期 |
+| `GameplayAbilitySpec.h` | 技能授予数据 |
+| `GameplayEffect.cpp` | 效果执行与属性修改 |
+| `GameplayEffectAggregator.cpp` | 属性聚合计算 |
+| `GameplayPrediction.h` | 网络预测机制 |
+| `GameplayPrediction.cpp` | 预测键与确认处理 |
+| `AttributeSet.cpp` | 属性系统实现 |
+
+将 ASC 的核心成员进行简化，可以得到下面的结构。
+
+```cpp
+// 教学用简化结构，省略引擎中的大量成员
+class UAbilitySystemComponent
+{
+public:
+
+    // 当前角色已经获得的技能
+    FGameplayAbilitySpecContainer ActivatableAbilities;
+
+    // 当前正在生效的持续性 GameplayEffect
+    FActiveGameplayEffectsContainer ActiveGameplayEffects;
+
+    // 当前角色的属性集合
+    TArray<TObjectPtr<UAttributeSet>> SpawnedAttributes;
+
+    // 角色当前拥有的状态标签及其计数
+    FGameplayTagCountContainer GameplayTagCountContainer;
+
+    // 技能运行所关联的角色信息
+    TSharedPtr<FGameplayAbilityActorInfo> AbilityActorInfo;
+
+    // 当前作用域内使用的预测键
+    FPredictionKey ScopedPredictionKey;
+
+    // 用于服务器确认客户端预测
+    FReplicatedPredictionKeyMap ReplicatedPredictionKeyMap;
+};
+```
+
+ASC 实际上同时承担了以下职责。
+
+- 技能注册中心。
+- 技能调度器。
+- 状态管理器。
+- 属性管理器。
+- 效果管理器。
+- 网络预测管理器。
+- 战斗事件分发器。
+
+这些职责可以从 ASC 的公开成员和接口中直接看到。[Epic Developer Community](https://dev.epicgames.com/documentation/en-us/unreal-engine/API/Plugins/GameplayAbilities/UAbilitySystemComponent?utm_source=chatgpt.com)
+
+---
+
+## 4.2 ASC 应该挂在 Character 还是 PlayerState？
+
+这是非常高频的面试题。
+
+### 方案一：ASC 挂在 Character 上
+
+```mermaid
+flowchart TD
+    A["Character"] --> B["ASC"]
+    B --> C["技能"]
+    B --> D["属性"]
+    B --> E["Buff"]
+    B --> F["状态标签"]
+```
+
+使用这种方式时：
+
+```cpp
+ASC->InitAbilityActorInfo(this, this);
+```
+
+此时：
+
+```cpp
+OwnerActor  = Character;
+AvatarActor = Character;
+```
+
+优点：
+
+- 架构简单。
+- 角色与技能生命周期一致。
+- 适合普通怪物、Boss。
+- 角色销毁时技能系统一起销毁。
+
+缺点：
+
+- 角色死亡重新生成后，原有 ASC 可能被一起销毁。
+- 跨角色保留 Buff、技能冷却以及属性需要额外处理。
+
+---
+
+### 方案二：ASC 挂在 PlayerState 上
+
+```mermaid
+flowchart TD
+    A["PlayerController"] --> B["PlayerState"]
+    A --> C["当前 Character"]
+
+    B --> D["ASC"]
+    D --> E["技能与属性"]
+    D --> F["持续效果"]
+
+    D -. "AvatarActor" .-> C
+    C --> G["动画与移动"]
+```
+
+此时：
+
+```cpp
+ASC->InitAbilityActorInfo(PlayerState, Character);
+```
+
+```cpp
+OwnerActor  = PlayerState;
+AvatarActor = Character;
+```
+
+两个对象的含义非常重要。
+
+| 对象 | 含义 |
+|---|---|
+| OwnerActor | GAS 数据的逻辑拥有者 |
+| AvatarActor | 当前执行技能、播放动画、进行移动的角色实体 |
+
+Lyra 就采用了将 ASC 放在 PlayerState 上，并在 Pawn 生命周期变化时管理技能授予和移除的设计。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/abilities-in-lyra-in-unreal-engine?lang=en-US\&utm_source=chatgpt.com)
+
+### C++ 初始化示例
+
+```cpp
+// PlayerState 构造函数
+AMyPlayerState::AMyPlayerState()
+{
+    // 创建技能系统组件
+    ASC = CreateDefaultSubobject<UMyAbilitySystemComponent>(
+        TEXT("AbilitySystemComponent"));
+
+    // 开启组件网络复制
+    ASC->SetIsReplicated(true);
+
+    // 玩家角色使用 Mixed 复制模式
+    ASC->SetReplicationMode(
+        EGameplayEffectReplicationMode::Mixed);
+
+    // 创建战斗属性集合
+    CombatAttributes =
+        CreateDefaultSubobject<UCombatAttributeSet>(
+            TEXT("CombatAttributes"));
+}
+```
+
+服务器初始化。
+
+```cpp
+void AMyCharacter::PossessedBy(AController* NewController)
+{
+    Super::PossessedBy(NewController);
+
+    InitAbilitySystem();
+}
+```
+
+客户端初始化。
+
+```cpp
+void AMyCharacter::OnRep_PlayerState()
+{
+    Super::OnRep_PlayerState();
+
+    InitAbilitySystem();
+}
+```
+
+公共初始化逻辑。
+
+```cpp
+void AMyCharacter::InitAbilitySystem()
+{
+    AMyPlayerState* PS = GetPlayerState<AMyPlayerState>();
+
+    if (!PS)
+    {
+        return;
+    }
+
+    ASC = PS->GetMyAbilitySystemComponent();
+
+    if (!ASC)
+    {
+        return;
+    }
+
+    // PlayerState 是技能数据的拥有者
+    // 当前 Character 是技能实际执行者
+    ASC->InitAbilityActorInfo(PS, this);
+
+    // 只有服务器可以正式授予技能
+    if (HasAuthority())
+    {
+        // 项目函数，内部需要防止重复授予
+        GrantCharacterAbilitiesOnce();
+    }
+}
+```
+
+### 为什么客户端也需要调用 InitAbilityActorInfo？
+
+因为客户端同样需要知道以下信息。
+
+- 当前技能属于哪个玩家。
+- 哪个 Character 正在执行技能。
+- 当前是否由本地玩家控制。
+- 应该通过哪个 AnimInstance 播放动画。
+- 应该使用哪个 MovementComponent。
+- 是否允许执行本地预测。
+
+仅仅复制 ASC 并不能代替完整的角色关联初始化。
+
+---
+
+## 4.3 鸣潮类游戏的角色切换应该怎么设计？
+
+假设玩家队伍中存在三个角色。
+
+- 角色 A。
+- 角色 B。
+- 角色 C。
+
+三个角色分别拥有独立的生命值、技能冷却、能量和 Buff。
+
+此时需要特别注意，单个 PlayerState ASC 直接切换 AvatarActor，会使 ASC 内的属性、技能、标签等数据继续存在。
+
+如果没有额外隔离，很容易出现以下问题。
+
+- A 角色的霸体效果被 B 角色继承。
+- A 技能的冷却影响 B。
+- A 角色的攻击任务还在操作 B 的模型。
+- 两个角色的同类型 AttributeSet 发生查找冲突。
+
+一种推荐架构如下。
+
+```mermaid
+flowchart TD
+    A["PlayerState"] --> B["队伍管理组件"]
+    A --> C["共享数据 / 队伍效果"]
+
+    B --> D["角色 A"]
+    B --> E["角色 B"]
+    B --> F["角色 C"]
+
+    D --> G["ASC A"]
+    E --> H["ASC B"]
+    F --> I["ASC C"]
+
+    G --> J["独立属性、技能、Buff"]
+    H --> K["独立属性、技能、Buff"]
+    I --> L["独立属性、技能、Buff"]
+```
+
+其中：
+
+- 每个可持久存在的战斗角色拥有独立 ASC。
+- 队伍管理组件负责切人。
+- 队伍共享能量、共享冷却等由队伍层管理。
+- 切人时切换输入路由、相机目标和控制权。
+- 离场角色根据规则保留或移除技能和效果。
+
+究竟采用单 ASC 还是多 ASC，主要取决于角色数据能否共享，以及离场角色是否需要独立运行。
+
+对于存在后台攻击、协同攻击、离场 Buff 的动作游戏，多 ASC 方案往往更容易管理。
+
+---
+
+# 五、GameplayAbilitySpec 底层详解
+
+这是 GAS 中最容易混淆的几个概念之一。
+
+## 5.1 GA、CDO、AbilitySpec、GA 实例有什么区别？
+
+假设我们定义了一个普通攻击技能。
+
+```cpp
+UCLASS()
+class UGA_NormalAttack : public UGameplayAbility
+{
+    GENERATED_BODY()
+};
+```
+
+现在角色 A 和角色 B 都学习了普通攻击。
+
+那么内存中的关系可以表示为：
+
+```mermaid
+flowchart TD
+    A["UGA_NormalAttack Class"] --> B["技能 CDO 默认对象"]
+
+    C["角色 A 的 ASC"] --> D["AbilitySpec A"]
+    E["角色 B 的 ASC"] --> F["AbilitySpec B"]
+
+    D --> B
+    F --> B
+
+    D --> G["GA 实例 A"]
+    F --> H["GA 实例 B"]
+
+    G --> I["当前普攻第 2 段"]
+    H --> J["当前普攻第 4 段"]
+```
+
+| 对象 | 职责 |
+|---|---|
+| GA Class | 技能类型 |
+| GA CDO | 技能默认数据和默认行为 |
+| AbilitySpec | 某个角色获得该技能时的记录 |
+| GA Instance | 技能实际运行时使用的对象 |
+
+一个技能类可以被多个角色共同使用。
+
+每个角色有自己的技能授予记录。是否拥有独立技能实例，由技能实例化策略决定。
+
+---
+
+## 5.2 FGameplayAbilitySpec 内部结构
+
+下面是核心数据的简化形式。
+
+```cpp
+struct FGameplayAbilitySpec
+    : public FFastArraySerializerItem
+{
+    // 技能授予记录的唯一句柄
+    FGameplayAbilitySpecHandle Handle;
+
+    // 技能默认对象 CDO
+    TObjectPtr<UGameplayAbility> Ability;
+
+    // 当前技能等级
+    int32 Level;
+
+    // 传统输入绑定 ID
+    int32 InputID;
+
+    // 技能来源，例如武器、装备、道具
+    TWeakObjectPtr<UObject> SourceObject;
+
+    // 技能当前活跃次数
+    uint8 ActiveCount;
+
+    // 输入当前是否按下
+    uint8 InputPressed;
+
+    // 当前技能的激活信息
+    FGameplayAbilityActivationInfo ActivationInfo;
+
+    // 不进行对象复制的技能实例
+    TArray<TObjectPtr<UGameplayAbility>>
+        NonReplicatedInstances;
+
+    // 参与对象复制的技能实例
+    TArray<TObjectPtr<UGameplayAbility>>
+        ReplicatedInstances;
+};
+```
+
+其中最重要的是：
+
+```cpp
+Spec.Ability
+```
+
+它指向的是技能 CDO。
+
+Epic 的 API 文档明确指出该字段保存 CDO，同时 `ActiveCount` 表示激活次数减去结束次数。[Epic Developer Community](https://dev.epicgames.com/documentation/en-us/unreal-engine/API/Plugins/GameplayAbilities/FGameplayAbilitySpec?utm_source=chatgpt.com)
+
+因此，不应该这样写：
+
+```cpp
+// 错误示例
+auto* AttackGA =
+    Cast<UGA_NormalAttack>(Spec.Ability);
+
+AttackGA->CurrentComboIndex = 3;
+```
+
+因为这可能修改共享的技能默认对象。
+
+对于 `InstancedPerActor` 类型的技能，可以通过下面的方式获取主实例。
+
+```cpp
+UGameplayAbility* Instance =
+    Spec.GetPrimaryInstance();
+```
+
+对于允许多次并发执行的技能，需要根据具体激活实例、预测键或项目运行时 ID 找到对应对象。
+
+---
+
+## 5.3 AbilitySpecHandle 为什么重要？
+
+假设 ASC 内部保存了以下技能。
+
+| 数组下标 | Handle | 技能 |
+|---|---|---|
+| 0 | 1001 | 普通攻击 |
+| 1 | 1002 | 闪避 |
+| 2 | 1003 | 重击 |
+| 3 | 1004 | 大招 |
+
+此时移除闪避技能。
+
+数组下标可能发生变化，但剩余技能的 Handle 仍然可以用于查找原来的 Spec。
+
+```cpp
+FGameplayAbilitySpecHandle AttackHandle;
+```
+
+使用时：
+
+```cpp
+FGameplayAbilitySpec* Spec =
+    ASC->FindAbilitySpecFromHandle(AttackHandle);
+
+if (Spec)
+{
+    ASC->TryActivateAbility(Spec->Handle);
+}
+```
+
+### 为什么不长期保存 FGameplayAbilitySpec*？
+
+因为底层技能记录保存在数组中。
+
+当发生以下操作时：
+
+- 数组扩容。
+- 技能移除。
+- 技能排序或交换。
+- 技能列表发生复制更新。
+
+之前保存的指针可能失效。
+
+因此推荐长期保存 Handle，使用时重新查找。
+
+同样需要注意，技能移除后重新授予通常会得到新的 Handle，不能将 Handle 当成跨存档、跨会话的永久技能 ID。
+
+---
+
+## 5.4 GiveAbility 底层实现
+
+常见的授予技能代码如下。
+
+```cpp
+FGameplayAbilitySpec Spec(
+    UGA_NormalAttack::StaticClass(),
+    1,              // 技能等级
+    INDEX_NONE,     // 不使用传统 InputID
+    Weapon          // 技能来源
+);
+
+FGameplayAbilitySpecHandle Handle =
+    ASC->GiveAbility(Spec);
+```
+
+### 底层调用链
+
+```mermaid
+flowchart TD
+    A["GiveAbility"] --> B{"是否拥有服务器权限"}
+
+    B -->|否| C["返回无效 Handle"]
+    B -->|是| D{"技能列表是否处于锁定状态"}
+
+    D -->|是| E["加入待处理列表"]
+    D -->|否| F["加入 ActivatableAbilities"]
+
+    F --> G{"InstancedPerActor"}
+    G -->|是| H["创建技能实例"]
+    G -->|否| I["OnGiveAbility"]
+    H --> I
+
+    I --> J["注册触发关系"]
+    J --> K["MarkAbilitySpecDirty"]
+    K --> L["返回技能 Handle"]
+```
+
+简化源码逻辑如下。
+
+```cpp
+FGameplayAbilitySpecHandle
+UAbilitySystemComponent::GiveAbility(
+    const FGameplayAbilitySpec& Spec)
+{
+    // 1. 只有权威端可以授予技能
+    if (!IsOwnerActorAuthoritative())
+    {
+        return FGameplayAbilitySpecHandle();
+    }
+
+    // 2. 如果技能列表正在遍历
+    //    则延迟实际添加操作
+    if (AbilityScopeLockCount > 0)
+    {
+        AbilityPendingAdds.Add(Spec);
+        return Spec.Handle;
+    }
+
+    // 3. 将技能记录保存到 ASC
+    FGameplayAbilitySpec& OwnedSpec =
+        ActivatableAbilities.Items.Add_GetRef(Spec);
+
+    // 4. 每个角色一个实例
+    if (OwnedSpec.Ability->GetInstancingPolicy()
+        == EGameplayAbilityInstancingPolicy::InstancedPerActor)
+    {
+        CreateNewInstanceOfAbility(
+            OwnedSpec,
+            OwnedSpec.Ability);
+    }
+
+    // 5. 执行技能授予相关逻辑
+    OnGiveAbility(OwnedSpec);
+
+    // 6. 标记技能数据发生变化
+    MarkAbilitySpecDirty(OwnedSpec, true);
+
+    return OwnedSpec.Handle;
+}
+```
+
+以上是教学简化，实际引擎还包含作用域锁、回调处理、触发事件注册以及更多网络判断。技能授予主路径可以在 ASC 的技能实现文件中找到。[Elysium](https://pudding-evan.github.io/posts/2026-05/GAS%E8%AE%BE%E8%AE%A1%E8%A7%A3%E6%9E%90%E5%9B%9B%EF%BC%9AGA%E4%B8%8EGameplayTag.html?utm_source=chatgpt.com)
+
+---
+
+## 5.5 为什么 GAS 需要技能列表锁？
+
+假设正在遍历所有技能。
+
+```cpp
+for (FGameplayAbilitySpec& Spec : Abilities)
+{
+    ActivateAbility(Spec);
+}
+```
+
+其中某个技能在执行时，又授予了一个新技能。
+
+```cpp
+ASC->GiveAbility(NewAbility);
+```
+
+这可能导致数组扩容，使遍历过程中保存的引用失效。
+
+GAS 通过作用域锁处理此类问题。
+
+```cpp
+ABILITYLIST_SCOPE_LOCK();
+```
+
+其核心思想可以简化为：
+
+```cpp
+// 进入作用域
+++AbilityScopeLockCount;
+
+// 执行遍历及技能逻辑
+
+// 离开作用域
+--AbilityScopeLockCount;
+
+// 最外层作用域结束后处理延迟操作
+if (AbilityScopeLockCount == 0)
+{
+    ProcessPendingAbilityChanges();
+}
+```
+
+这里的锁主要解决容器修改、回调重入和遍历安全问题。
+
+它与多线程中的互斥锁 `FCriticalSection` 有本质区别，不能依赖它保证任意线程访问 ASC 的安全性。
+
+---
+
+## 5.6 AbilitySpec 如何进行网络复制？
+
+底层使用的是 Fast Array Serialization（快速数组增量序列化）。
+
+```cpp
+struct FGameplayAbilitySpec
+    : public FFastArraySerializerItem
+{
+};
+```
+
+```cpp
+struct FGameplayAbilitySpecContainer
+    : public FFastArraySerializer
+{
+    TArray<FGameplayAbilitySpec> Items;
+};
+```
+
+这两个继承关系可以从引擎 API 中确认。[Epic Developer Community](https://dev.epicgames.com/documentation/en-us/unreal-engine/API/Plugins/GameplayAbilities/FGameplayAbilitySpec?utm_source=chatgpt.com)
+
+假设玩家拥有 100 个技能，只有一个技能从 1 级提升到 2 级。
+
+```cpp
+if (FGameplayAbilitySpec* Spec =
+    ASC->FindAbilitySpecFromHandle(Handle))
+{
+    Spec->Level++;
+
+    ASC->MarkAbilitySpecDirty(*Spec);
+}
+```
+
+Fast Array 会跟踪发生变化的条目，在满足复制条件时发送相应增量。
+
+需要注意：
+
+- 技能列表通常面向拥有该 ASC 的客户端复制。
+- Spec 中的运行时成员并非全部参与复制。
+- 技能实例化策略与网络复制策略是两个不同的概念。
+- 其他玩家通常通过动画、属性、标签和表现事件了解你的战斗状态。
+
+---
+
+# 六、GameplayAbility 实例化策略
+
+GAS 提供三种传统技能实例化策略。
+
+| 策略 | 含义 | 适用情况 |
+|---|---|---|
+| `NonInstanced` | 使用 CDO 执行 | 旧版简单无状态技能 |
+| `InstancedPerActor` | 每条角色技能授予记录持有可复用实例 | 普攻、闪避、常规技能 |
+| `InstancedPerExecution` | 每次执行创建独立实例 | 需要并发独立执行的技能 |
+
+较新的 UE5 版本已经逐步弱化或弃用部分旧式非实例化用法，实际项目需要检查当前引擎版本。
+
+## 6.1 InstancedPerActor
+
+```cpp
+UGA_NormalAttack::UGA_NormalAttack()
+{
+    InstancingPolicy =
+        EGameplayAbilityInstancingPolicy::InstancedPerActor;
+}
+```
+
+执行过程如下。
+
+```mermaid
+flowchart TD
+    A["授予普通攻击"] --> B["创建 GA 实例"]
+
+    B --> C["第一次攻击"]
+    C --> D["EndAbility"]
+    D --> E["第二次攻击"]
+    E --> F["EndAbility"]
+    F --> G["第三次攻击"]
+```
+
+多次执行复用同一个技能实例。
+
+优点：
+
+- 减少 UObject 创建。
+- 降低 GC 压力。
+- 方便保存技能状态。
+- 适合大量高频攻击。
+
+缺点：
+
+- 必须正确清理上一次执行的数据。
+- 默认情况下不适合多个相互独立的并发执行。
+- 容易发生旧回调影响下一次攻击的问题。
+
+例如：
+
+```cpp
+void UGA_NormalAttack::ActivateAbility(...)
+{
+    // 重置本次攻击数据
+    HitActors.Reset();
+
+    CurrentComboIndex = 0;
+
+    bHasConsumedInput = false;
+
+    // 生成本次运行标识
+    ++ExecutionSerial;
+}
+```
+
+即使技能实例一直存在，一次技能执行的数据也应有明确的生命周期。
+
+---
+
+## 6.2 InstancedPerExecution
+
+```cpp
+InstancingPolicy =
+    EGameplayAbilityInstancingPolicy::InstancedPerExecution;
+```
+
+```mermaid
+flowchart TD
+    A["技能 AbilitySpec"] --> B["第一次执行实例"]
+    A --> C["第二次执行实例"]
+    A --> D["第三次执行实例"]
+
+    B --> E["独立状态"]
+    C --> F["独立状态"]
+    D --> G["独立状态"]
+```
+
+适用于：
+
+- 同一技能允许同时执行多次。
+- 多个相互独立的持续施法逻辑。
+- 特殊技能执行实例需要完全隔离。
+
+需要关注每次 UObject 分配、回收以及当前版本对技能实例网络复制的限制。
+
+对于大量飞行物，更常见的架构是 GA 负责生成投射物，投射物拥有自己的运行生命周期，GA 不需要一直存活到所有投射物销毁。
+
+---
+
+# 七、技能激活与完整生命周期
+
+这是 GAS 源码中最值得深入学习的部分。
+
+## 7.1 技能完整生命周期图
+
+```mermaid
+flowchart TD
+    A["GiveAbility 授予技能"] --> B["TryActivateAbility"]
+
+    B --> C["InternalTryActivateAbility"]
+
+    C --> D{"CanActivateAbility"}
+
+    D -->|失败| E["返回失败原因"]
+    D -->|成功| F["处理实例及网络预测"]
+
+    F --> G["CallActivateAbility"]
+    G --> H["PreActivate"]
+    H --> I["ActivateAbility"]
+
+    I --> J{"CommitAbility"}
+
+    J -->|失败| K["结束技能"]
+    J -->|成功| L["消耗资源与应用冷却"]
+
+    L --> M["播放 Montage"]
+    M --> N["攻击判定与技能事件"]
+
+    N --> O{"技能是否被打断"}
+
+    O -->|是| P["CancelAbility"]
+    O -->|否| Q["正常完成"]
+
+    P --> R["EndAbility"]
+    Q --> R
+    K --> R
+
+    R --> S["清理任务、标签与运行数据"]
+```
+
+## 7.2 TryActivateAbility 源码调用链
+
+调用入口：
+
+```cpp
+ASC->TryActivateAbility(AttackHandle);
+```
+
+常见路径：
+
+```cpp
+UAbilitySystemComponent::TryActivateAbility()
+
+    -> FindAbilitySpecFromHandle()
+
+    -> 检查 OwnerActor / AvatarActor
+
+    -> 检查网络执行策略
+
+    -> InternalTryActivateAbility()
+
+        -> CanActivateAbility()
+
+        -> 处理实例化策略
+
+        -> 处理 PredictionKey
+
+        -> CallActivateAbility()
+
+            -> PreActivate()
+
+            -> ActivateAbility()
+```
+
+`InternalTryActivateAbility` 位于 `AbilitySystemComponent_Abilities.cpp`，负责内部激活过程中的技能检查、实例处理和网络分支。`CallActivateAbility` 则依次进入 `PreActivate` 和 `ActivateAbility`。[Epic Developer Community](https://dev.epicgames.com/documentation/en-us/unreal-engine/API/Plugins/GameplayAbilities/UAbilitySystemComponent/InternalTryActivateAbility?utm_source=chatgpt.com)
+
+---
+
+## 7.3 CanActivateAbility 做了什么？
+
+简化逻辑：
+
+```cpp
+bool UGameplayAbility::CanActivateAbility(...)
+{
+    // 角色信息是否有效
+    if (!ActorInfo)
+    {
+        return false;
+    }
+
+    // 检查技能冷却
+    if (!CheckCooldown(...))
+    {
+        return false;
+    }
+
+    // 检查资源是否足够
+    if (!CheckCost(...))
+    {
+        return false;
+    }
+
+    // 检查标签要求
+    if (!DoesAbilitySatisfyTagRequirements(...))
+    {
+        return false;
+    }
+
+    // 检查输入是否被禁止等其他条件
+
+    return true;
+}
+```
+
+商业动作游戏一般会进一步扩展。
+
+```cpp
+bool UGA_Attack::CanActivateAbility(
+    const FGameplayAbilitySpecHandle Handle,
+    const FGameplayAbilityActorInfo* ActorInfo,
+    const FGameplayTagContainer* SourceTags,
+    const FGameplayTagContainer* TargetTags,
+    FGameplayTagContainer* OptionalRelevantTags) const
+{
+    // 先执行 GAS 默认检查
+    if (!Super::CanActivateAbility(
+        Handle,
+        ActorInfo,
+        SourceTags,
+        TargetTags,
+        OptionalRelevantTags))
+    {
+        return false;
+    }
+
+    const UAbilitySystemComponent* ASC =
+        ActorInfo->AbilitySystemComponent.Get();
+
+    if (!ASC)
+    {
+        return false;
+    }
+
+    // 死亡状态不能攻击
+    if (ASC->HasMatchingGameplayTag(TAG_State_Dead))
+    {
+        return false;
+    }
+
+    // 冰冻状态不能攻击
+    if (ASC->HasMatchingGameplayTag(TAG_State_Frozen))
+    {
+        return false;
+    }
+
+    return true;
+}
+```
+
+实际项目中，死亡、冰冻等通用条件通常可以通过技能的阻止标签进行数据配置。
+
+### 重点
+
+`CanActivateAbility` 应尽量保持无副作用。
+
+不要在其中执行：
+
+```cpp
+// 不推荐
+ConsumeStamina();
+PlayMontage();
+AddBuff();
+CurrentComboIndex++;
+```
+
+因为 UI、AI、输入系统以及 GAS 本身，都可能多次查询技能是否可激活。
+
+---
+
+## 7.4 PreActivate 做了什么？
+
+很多人只了解 ActivateAbility，却忽略了 PreActivate。
+
+PreActivate 会处理技能进入活跃状态时的准备工作。
+
+典型逻辑包括：
+
+```cpp
+void UGameplayAbility::PreActivate(...)
+{
+    // 保存当前技能执行信息
+    SetCurrentActorInfo(...);
+
+    // 标记技能处于活动状态
+    bIsActive = true;
+
+    // 添加技能激活期间拥有的标签
+    AddActivationOwnedTags();
+
+    // 通知 ASC 技能已激活
+    NotifyAbilityActivated();
+
+    // 应用技能阻止和取消关系
+    ApplyAbilityBlockAndCancelTags();
+
+    // 更新当前 Spec 的活跃计数
+    IncrementActiveCount();
+}
+```
+
+其中部分函数名是为了展示职责而使用的简化表达。
+
+假设普通攻击配置了：
+
+```text
+ActivationOwnedTags
+    State.Action.Attacking
+
+BlockAbilitiesWithTag
+    Ability.Action.HeavyAttack
+
+CancelAbilitiesWithTag
+    Ability.Action.Sprint
+```
+
+普通攻击进入激活状态后：
+
+- 角色获得正在攻击的状态。
+- 重击技能受到阻止。
+- 当前冲刺技能会尝试被取消。
+
+---
+
+## 7.5 ActivateAbility 与 CommitAbility 有什么区别？
+
+这是非常高频的面试题。
+
+| 函数 | 职责 |
+|---|---|
+| `CanActivateAbility` | 检查当前是否具备激活条件 |
+| `ActivateAbility` | 执行技能业务逻辑 |
+| `CommitAbility` | 再次检查并正式提交消耗、冷却 |
+| `EndAbility` | 清理当前技能执行状态 |
+
+### CommitAbility 调用链
+
+```cpp
+CommitAbility()
+
+    -> CommitCheck()
+
+        -> CheckCooldown()
+
+        -> CheckCost()
+
+    -> CommitExecute()
+
+        -> ApplyCooldown()
+
+        -> ApplyCost()
+
+    -> K2_CommitExecute()
+
+    -> NotifyAbilityCommit()
+```
+
+默认提交过程会重新检查消耗和冷却，随后应用对应效果。[Epic Developer Community](https://dev.epicgames.com/documentation/en-us/unreal-engine/API/Plugins/GameplayAbilities/UGameplayAbility?utm_source=chatgpt.com)
+
+### 为什么已经 CanActivateAbility 了，还需要 CommitCheck？
+
+假设一个蓄力技能：
+
+- 当前体力 50。
+- 技能需要体力 30。
+- 蓄力时间 2 秒。
+
+在开始蓄力时，条件满足。
+
+蓄力到第 1.5 秒，由于其他效果，体力降低到了 20。
+
+此时正式出手前，就需要重新检查体力是否足够。
+
+因此不同技能可以选择不同的提交时机。
+
+| 技能类型 | 推荐提交时机 |
+|---|---|
+| 普通攻击 | 技能开始或出手时 |
+| 闪避 | 技能开始时 |
+| 蓄力攻击 | 蓄力释放时 |
+| 需要选择目标的技能 | 确认合法目标后 |
+| 持续施法 | 开始提交并按周期额外消耗 |
+| 大招 | 根据是否允许前摇退款决定 |
+
+注意，`CommitAbility` 需要技能逻辑主动调用。GAS 不会替所有技能自动选择提交时机，也不提供通用的重复提交防护或自动退款机制。
+
+---
+
+## 7.6 完整攻击技能 C++ 示例
+
+以下示例使用 Montage 异步任务处理技能生命周期。
+
+```cpp
+UGA_NormalAttack::UGA_NormalAttack()
+{
+    // 每个角色复用一个技能实例
+    InstancingPolicy =
+        EGameplayAbilityInstancingPolicy::InstancedPerActor;
+
+    // 本地预测执行，服务器进行验证
+    NetExecutionPolicy =
+        EGameplayAbilityNetExecutionPolicy::LocalPredicted;
+}
+```
+
+激活逻辑：
+
+```cpp
+void UGA_NormalAttack::ActivateAbility(
+    const FGameplayAbilitySpecHandle Handle,
+    const FGameplayAbilityActorInfo* ActorInfo,
+    const FGameplayAbilityActivationInfo ActivationInfo,
+    const FGameplayEventData* TriggerEventData)
+{
+    // 检查动画资源
+    if (!AttackMontage)
+    {
+        EndAbility(
+            Handle, ActorInfo, ActivationInfo,
+            true, true);
+
+        return;
+    }
+
+    // 正式提交技能消耗和冷却
+    if (!CommitAbility(
+        Handle,
+        ActorInfo,
+        ActivationInfo))
+    {
+        EndAbility(
+            Handle, ActorInfo, ActivationInfo,
+            true, true);
+
+        return;
+    }
+
+    // 清理上一次攻击留下的数据
+    HitActors.Reset();
+
+    ++ExecutionSerial;
+
+    // 创建动画播放任务
+    UAbilityTask_PlayMontageAndWait* Task =
+        UAbilityTask_PlayMontageAndWait::
+        CreatePlayMontageAndWaitProxy(
+            this,
+            NAME_None,
+            AttackMontage,
+            1.0f,
+            NAME_None,
+            true);
+
+    if (!Task)
+    {
+        EndAbility(
+            Handle, ActorInfo, ActivationInfo,
+            true, true);
+
+        return;
+    }
+
+    // 动画正常结束
+    Task->OnCompleted.AddDynamic(
+        this,
+        &ThisClass::OnAttackCompleted);
+
+    // 动画被其他动画打断
+    Task->OnInterrupted.AddDynamic(
+        this,
+        &ThisClass::OnAttackInterrupted);
+
+    // 任务被取消或播放失败
+    Task->OnCancelled.AddDynamic(
+        this,
+        &ThisClass::OnAttackInterrupted);
+
+    // 正式启动异步任务
+    Task->ReadyForActivation();
+}
+```
+
+动画结束：
+
+```cpp
+void UGA_NormalAttack::OnAttackCompleted()
+{
+    if (!IsActive())
+    {
+        return;
+    }
+
+    EndAbility(
+        CurrentSpecHandle,
+        CurrentActorInfo,
+        CurrentActivationInfo,
+        true,
+        false);
+}
+```
+
+动画打断：
+
+```cpp
+void UGA_NormalAttack::OnAttackInterrupted()
+{
+    if (!IsActive())
+    {
+        return;
+    }
+
+    EndAbility(
+        CurrentSpecHandle,
+        CurrentActorInfo,
+        CurrentActivationInfo,
+        true,
+        true);
+}
+```
+
+清理逻辑：
+
+```cpp
+void UGA_NormalAttack::EndAbility(
+    const FGameplayAbilitySpecHandle Handle,
+    const FGameplayAbilityActorInfo* ActorInfo,
+    const FGameplayAbilityActivationInfo ActivationInfo,
+    bool bReplicateEndAbility,
+    bool bWasCancelled)
+{
+    // 项目自定义操作
+    // 关闭攻击窗口
+    CloseAttackWindow();
+
+    // 关闭当前技能创建的取消窗口
+    ClearCancelWindows();
+
+    // 停止当前技能创建的轨迹检测
+    StopWeaponTrace();
+
+    // 清理命中记录
+    HitActors.Reset();
+
+    // 调用 GAS 基类清理逻辑
+    Super::EndAbility(
+        Handle,
+        ActorInfo,
+        ActivationInfo,
+        bReplicateEndAbility,
+        bWasCancelled);
+}
+```
+
+`PlayMontageAndWait` 提供动画完成、混出、中断和取消等不同回调。混出开始与完全播放结束是不同的时机。[Epic Developer Community](https://dev.epicgames.com/documentation/en-us/unreal-engine/API/Plugins/GameplayAbilities/UAbilityTask_PlayMontageAndWait?utm_source=chatgpt.com)
+
+正式项目还要保证：
+
+- 动态委托对应函数使用 `UFUNCTION()`。
+- 清理操作可以安全地重复调用。
+- 使用执行序号避免旧任务回调清理新技能的数据。
+- 动画播放失败后的费用是否返还由项目规则决定。
+- 不要把 `OnBlendOut` 和 `OnCompleted` 都无条件当成两次技能结束。
+
+---
+
+# 八、GameplayTag 战斗状态管理
+
+如果不使用标签，角色可能出现大量布尔变量。
+
+```cpp
+bool bIsAttacking;
+bool bIsDodging;
+bool bIsStunned;
+bool bIsDead;
+bool bIsInvincible;
+bool bIsBlocking;
+bool bIsParrying;
+bool bIsSuperArmor;
+bool bCanMove;
+bool bCanAttack;
+```
+
+随着项目扩大，这些变量之间的组合关系会越来越复杂。
+
+## 8.1 推荐的战斗标签设计
+
+| GameplayTag | 中文含义 |
+|---|---|
+| `State.Action.Attacking` | 正在攻击 |
+| `State.Action.Dodging` | 正在闪避 |
+| `State.Action.Parrying` | 正在弹反 |
+| `State.Control.Stun` | 眩晕 |
+| `State.Control.KnockUp` | 击飞 |
+| `State.Control.Frozen` | 冰冻 |
+| `State.Dead` | 死亡 |
+| `State.Defense.Invincible` | 无敌 |
+| `State.Defense.SuperArmor` | 霸体 |
+| `State.Defense.PerfectDodge` | 完美闪避判定中 |
+| `Window.Combo` | 连招窗口 |
+| `Window.Cancel.Dodge` | 允许闪避取消 |
+| `Window.Cancel.Skill` | 允许技能取消 |
+| `Ability.Attack.Normal` | 普通攻击技能 |
+| `Ability.Attack.Heavy` | 重击技能 |
+| `Ability.Dodge` | 闪避技能 |
+| `Cooldown.Dodge` | 闪避冷却 |
+| `Event.Combat.Hit` | 命中事件 |
+| `Event.Combat.Parry` | 弹反事件 |
+| `Data.Damage.Rate` | 伤害倍率参数 |
+
+建议将标签按照不同用途分开管理。
+
+- `State` 表示角色状态。
+- `Ability` 表示技能分类。
+- `Window` 表示时机条件。
+- `Event` 表示一次性事件。
+- `Cooldown` 表示技能冷却。
+- `Data` 表示传递的数值参数。
+
+---
+
+## 8.2 GameplayTag 底层为什么需要计数？
+
+假设角色同时获得了两个霸体效果。
+
+- 技能 A 提供霸体。
+- Buff B 提供霸体。
+
+角色状态变化如下。
+
+| 时间 | 操作 | 霸体标签计数 | 是否霸体 |
+|---|---|---:|---|
+| 0 秒 | 初始状态 | 0 | 否 |
+| 1 秒 | 技能 A 开启霸体 | 1 | 是 |
+| 2 秒 | Buff B 开启霸体 | 2 | 是 |
+| 3 秒 | 技能 A 结束 | 1 | 是 |
+| 5 秒 | Buff B 结束 | 0 | 否 |
+
+如果只使用一个 bool，那么技能 A 结束时，很可能直接执行：
+
+```cpp
+bIsSuperArmor = false;
+```
+
+导致 Buff B 的霸体也失效。
+
+GAS 使用 `FGameplayTagCountContainer` 管理标签计数，核心数据中包含标签到计数的映射，以及标签计数变化时的委托。[Epic Developer Community](https://dev.epicgames.com/documentation/en-us/unreal-engine/API/Plugins/GameplayAbilities/FGameplayTagCountContainer?utm_source=chatgpt.com)
+
+简化实现：
+
+```cpp
+TMap<FGameplayTag, int32> GameplayTagCountMap;
+```
+
+```cpp
+void AddTag(FGameplayTag Tag)
+{
+    int32& Count = GameplayTagCountMap.FindOrAdd(Tag);
+
+    Count++;
+
+    // 从没有该状态变为拥有该状态
+    if (Count == 1)
+    {
+        NotifyTagAdded(Tag);
+    }
+}
+```
+
+```cpp
+void RemoveTag(FGameplayTag Tag)
+{
+    int32* Count = GameplayTagCountMap.Find(Tag);
+
+    if (!Count || *Count <= 0)
+    {
+        return;
+    }
+
+    --(*Count);
+
+    // 所有来源都已经移除
+    if (*Count == 0)
+    {
+        NotifyTagRemoved(Tag);
+    }
+}
+```
+
+实际 GAS 还会管理父标签的匹配和计数。
+
+例如：
+
+```text
+State.Control.Stun
+```
+
+一般也能满足对父标签 `State.Control` 的层级查询。如果业务需要严格匹配，应使用 Exact 类型的查询。
+
+---
+
+## 8.3 技能之间如何互斥？
+
+GAS 中主要有以下几组标签规则。
+
+| 配置 | 中文解释 |
+|---|---|
+| Ability Tags / Asset Tags | 技能自身的分类标签 |
+| Activation Owned Tags | 技能激活期间角色拥有的标签 |
+| Activation Required Tags | 激活技能必须拥有的标签 |
+| Activation Blocked Tags | 拥有这些状态时不能激活技能 |
+| Block Abilities With Tag | 技能执行期间阻止某类技能激活 |
+| Cancel Abilities With Tag | 技能激活时取消某类已执行技能 |
+
+### 普通攻击配置
+
+```text
+技能分类
+    Ability.Attack.Normal
+
+激活期间获得
+    State.Action.Attacking
+
+禁止激活条件
+    State.Dead
+    State.Control.Stun
+    State.Control.Frozen
+```
+
+### 闪避技能配置
+
+```text
+技能分类
+    Ability.Dodge
+
+激活期间获得
+    State.Action.Dodging
+
+禁止激活条件
+    State.Dead
+    State.Control.Stun
+
+激活时取消
+    Ability.Attack.Normal
+    Ability.Attack.Heavy
+```
+
+但这里存在一个问题。
+
+如果这样配置，闪避可能在攻击的任何阶段取消攻击。
+
+商业动作游戏通常只允许在指定窗口进行取消。
+
+因此需要增加自研取消规则。
+
+```cpp
+bool UCombatComponent::CanDodge() const
+{
+    // 当前没有执行攻击
+    if (!ASC->HasMatchingGameplayTag(
+        TAG_State_Action_Attacking))
+    {
+        return true;
+    }
+
+    // 正在攻击时，必须满足闪避取消窗口
+    return ASC->HasMatchingGameplayTag(
+        TAG_Window_Cancel_Dodge);
+}
+```
+
+这个检查也需要进入闪避技能最终的激活条件，并在服务器执行，避免仅通过客户端输入层限制。
+
+---
+
+# 九、输入系统与输入缓存
+
+动作游戏的手感很大程度上由输入系统决定。
+
+## 9.1 为什么需要输入缓存？
+
+假设普通攻击第一段持续 0.6 秒。
+
+其中：
+
+- 0～0.15 秒为前摇。
+- 0.15～0.30 秒为攻击判定。
+- 0.30～0.45 秒允许衔接下一段。
+- 0.45～0.60 秒为剩余后摇。
+
+玩家在第 0.25 秒按下第二次攻击。
+
+如果直接执行：
+
+```cpp
+ASC->TryActivateAbility(AttackHandle);
+```
+
+此时第一段攻击还在运行，第二次激活可能失败。
+
+玩家就会感觉：
+
+> 我明明按了攻击，为什么没有接上第二段？
+
+输入缓存解决的就是提前输入问题。
+
+## 9.2 输入缓存时间示意图
+
+以下采用每秒 60 个战斗逻辑步作为教学示例。
+
+| 逻辑步 | 时间 | 当前事件 |
+|---:|---:|---|
+| 0 | 0 ms | 开始第一段普攻 |
+| 9 | 150 ms | 攻击判定开始 |
+| 12 | 200 ms | 玩家提前按下第二次普攻 |
+| 14 | 233 ms | 闪避取消窗口打开 |
+| 18 | 300 ms | 连招窗口打开 |
+| 18 | 300 ms | 消费之前缓存的攻击输入 |
+| 21 | 350 ms | 原输入的过期时刻 |
+| 26 | 433 ms | 第一段接招窗口关闭 |
+
+```mermaid
+sequenceDiagram
+    participant P as 玩家
+    participant I as 输入缓存
+    participant C as 连招系统
+    participant G as 攻击技能
+
+    P->>G: 第一次普通攻击
+    G->>G: 执行攻击第一段
+
+    P->>I: 第12步再次攻击
+    I->>C: 尝试执行连招
+    C-->>I: 当前尚未开窗
+
+    I->>I: 保留本次输入
+
+    G->>C: 第18步连招窗口打开
+    C->>I: 查询未过期输入
+    I-->>C: 返回普通攻击输入
+
+    C->>G: 切换至第二段
+    C->>I: 消费该输入
+```
+
+---
+
+## 9.3 输入缓存数据结构设计
+
+```cpp
+USTRUCT()
+struct FBufferedCombatInput
+{
+    GENERATED_BODY()
+
+    // 输入类型，例如普攻、重击、闪避
+    FGameplayTag InputTag;
+
+    // 输入产生的时间
+    double PressTime = 0.0;
+
+    // 输入失效的时间
+    double ExpireTime = 0.0;
+
+    // 输入序列号
+    uint32 InputSequence = 0;
+
+    // 输入时的移动方向
+    FVector2D Direction = FVector2D::ZeroVector;
+
+    // 输入是否已经消费
+    bool bConsumed = false;
+
+    // 输入产生时所属的动作版本
+    uint32 ActionGeneration = 0;
+};
+```
+
+缓存组件：
+
+```cpp
+UCLASS()
+class UCombatInputBufferComponent
+    : public UActorComponent
+{
+    GENERATED_BODY()
+
+private:
+
+    // 动作游戏通常只有少量待处理输入
+    TArray<FBufferedCombatInput> BufferedInputs;
+
+    // 例子中最多缓存 8 条
+    int32 MaxBufferCount = 8;
+
+    uint32 NextInputSequence = 0;
+};
+```
+
+添加输入：
+
+```cpp
+void UCombatInputBufferComponent::PushInput(
+    FGameplayTag InputTag,
+    double Now,
+    double BufferDuration,
+    uint32 ActionGeneration)
+{
+    FBufferedCombatInput Input;
+
+    Input.InputTag = InputTag;
+
+    Input.PressTime = Now;
+
+    Input.ExpireTime = Now + BufferDuration;
+
+    Input.InputSequence = ++NextInputSequence;
+
+    Input.ActionGeneration = ActionGeneration;
+
+    // 防止输入无限增长
+    if (BufferedInputs.Num() >= MaxBufferCount)
+    {
+        BufferedInputs.RemoveAt(0);
+    }
+
+    BufferedInputs.Add(Input);
+}
+```
+
+移除过期输入：
+
+```cpp
+void UCombatInputBufferComponent::RemoveExpiredInputs(
+    double Now)
+{
+    BufferedInputs.RemoveAll(
+        [Now](const FBufferedCombatInput& Input)
+        {
+            return Input.bConsumed ||
+                   Now >= Input.ExpireTime;
+        });
+}
+```
+
+### 为什么不直接使用 TQueue？
+
+普通队列适合严格先进先出的场景。
+
+动作游戏可能需要：
+
+- 在缓存中查找闪避指令。
+- 优先消费大招。
+- 丢弃低优先级输入。
+- 合并重复输入。
+- 按状态过滤输入。
+- 删除指定动作产生的历史输入。
+
+当缓存只有几条数据时，小型 `TArray` 配合遍历通常更易维护，也具有较好的内存局部性。
+
+---
+
+## 9.4 输入缓存时间怎么设置？
+
+以下是项目调试起点，不是行业统一标准。
+
+| 输入类型 | 示例缓存时间 |
+|---|---:|
+| 普通攻击 | 100～200 ms |
+| 重击 | 100～200 ms |
+| 闪避 | 80～150 ms |
+| 技能 | 100～200 ms |
+| 大招 | 150～250 ms |
+| 弹反 | 50～120 ms |
+| 角色切换 | 100～200 ms |
+
+缓存时间太短，容易漏输入。
+
+缓存时间太长，容易出现玩家已经松手，角色却继续攻击的现象。
+
+还要明确：
+
+- 顿帧期间输入缓存是否继续计时。
+- 游戏暂停时是否继续缓存。
+- 攻速改变时窗口是否随动画缩放。
+- 受击后是否清空攻击缓存。
+- 切换角色是否继承输入。
+
+这些属于战斗手感规则，需要数据驱动。
+
+---
+
+## 9.5 已经激活的技能如何接收第二次输入？
+
+这也是 GAS 的一个高频难点。
+
+假设普通攻击 GA 正在运行。
+
+再次按下普通攻击时，并不一定需要重新激活 GA。
+
+常见流程为：
+
+```cpp
+// 简化逻辑
+if (Spec.IsActive())
+{
+    // 技能已经激活
+    // 将输入传递给当前活跃技能
+    AbilitySpecInputPressed(Spec);
+}
+else
+{
+    // 技能尚未激活
+    TryActivateAbility(Spec.Handle);
+}
+```
+
+如果使用 `UAbilityTask_WaitInputPress` 等任务，还需要正确分发对应的通用复制事件，包括此次技能的激活预测键。
+
+在 Lyra 风格的输入架构中，可以通过输入标签找到对应 AbilitySpec，再根据是否激活，区分首次激活与已有技能的输入事件。ASC 提供了 `InvokeReplicatedEvent` 等相关接口。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/abilities-in-lyra-in-unreal-engine?lang=en-US\&utm_source=chatgpt.com)
+
+注意，单纯在客户端调用 `AbilitySpecInputPressed` 或修改 `InputPressed`，不能保证服务器自动获得项目需要的全部连招指令和时间信息。
+
+复杂连招通常还需要独立的输入序号、节点编号和服务器校验。
+
+---
+
+# 十、连招图 Combo Graph 设计
+
+## 10.1 为什么不能只使用 ComboIndex？
+
+简单的普通攻击可以这样实现：
+
+```cpp
+CurrentComboIndex++;
+
+if (CurrentComboIndex > 5)
+{
+    CurrentComboIndex = 1;
+}
+```
+
+但商业动作游戏通常存在大量分支。
+
+例如：
+
+- 第一段接第二段。
+- 第二段接重击。
+- 第三段接空中攻击。
+- 第四段接特殊攻击。
+- 攻击命中后开放特殊派生。
+- 完美闪避后进入闪避反击。
+- 攻击过程中可以切换角色。
+
+这种情况下，单个整数很难准确表示所有状态及跳转条件。
+
+---
+
+## 10.2 连招图示意
+
+```mermaid
+flowchart TD
+    A["待机 Idle"] --> B["普攻 A1"]
+
+    B -->|"普攻"| C["普攻 A2"]
+    C -->|"普攻"| D["普攻 A3"]
+    D -->|"普攻"| E["普攻 A4"]
+
+    B -->|"长按"| F["重击 H1"]
+    C -->|"长按"| F
+
+    D -->|"跳跃"| G["空中攻击"]
+
+    C -->|"闪避取消"| H["闪避"]
+    D -->|"闪避取消"| H
+
+    H -->|"完美闪避成功"| I["闪避反击"]
+
+    F --> A
+    G --> A
+    E --> A
+    I --> A
+```
+
+从数据结构来看，连招图就是一个**带条件的有向图**。
+
+- 节点表示动作。
+- 边表示动作之间的转换。
+- 边上的数据表示输入要求、窗口、优先级和附加条件。
+
+---
+
+## 10.3 连招节点数据结构
+
+```cpp
+USTRUCT(BlueprintType)
+struct FComboNode
+{
+    GENERATED_BODY()
+
+    // 当前动作唯一 ID
+    UPROPERTY(EditAnywhere)
+    FName NodeID;
+
+    // 使用的技能类型
+    UPROPERTY(EditAnywhere)
+    TSoftClassPtr<UGameplayAbility> AbilityClass;
+
+    // 当前动作动画
+    UPROPERTY(EditAnywhere)
+    TSoftObjectPtr<UAnimMontage> Montage;
+
+    // Montage 中对应的 Section
+    UPROPERTY(EditAnywhere)
+    FName SectionName;
+
+    // 动画播放倍率
+    UPROPERTY(EditAnywhere)
+    float PlayRate = 1.0f;
+
+    // 当前动作持续逻辑步数
+    UPROPERTY(EditAnywhere)
+    int32 DurationTicks = 0;
+
+    // 当前动作拥有的状态
+    UPROPERTY(EditAnywhere)
+    FGameplayTagContainer ActionTags;
+};
+```
+
+转换边：
+
+```cpp
+USTRUCT(BlueprintType)
+struct FComboTransition
+{
+    GENERATED_BODY()
+
+    // 当前节点
+    UPROPERTY(EditAnywhere)
+    FName FromNode;
+
+    // 目标节点
+    UPROPERTY(EditAnywhere)
+    FName ToNode;
+
+    // 要求的输入
+    UPROPERTY(EditAnywhere)
+    FGameplayTag RequiredInput;
+
+    // 窗口开始
+    UPROPERTY(EditAnywhere)
+    int32 StartTick = 0;
+
+    // 窗口结束，不包含结束时刻
+    UPROPERTY(EditAnywhere)
+    int32 EndTick = 0;
+
+    // 转换优先级
+    UPROPERTY(EditAnywhere)
+    int32 Priority = 0;
+
+    // 必须拥有的标签
+    UPROPERTY(EditAnywhere)
+    FGameplayTagContainer RequiredTags;
+
+    // 禁止存在的标签
+    UPROPERTY(EditAnywhere)
+    FGameplayTagContainer BlockedTags;
+
+    // 是否仅命中后允许转换
+    UPROPERTY(EditAnywhere)
+    bool bRequireHit = false;
+};
+```
+
+配置示例：
+
+| 当前动作 | 输入 | 目标动作 | 开放窗口 | 优先级 |
+|---|---|---|---|---:|
+| A1 | 普攻 | A2 | [18,26) | 50 |
+| A1 | 闪避 | Dodge | [14,30) | 100 |
+| A1 | 弹反 | Parry | [16,24) | 90 |
+| A2 | 普攻 | A3 | [16,25) | 50 |
+| A2 | 重击 | H1 | [18,28) | 70 |
+| A3 | 跳跃 | AirAttack | [15,24) | 60 |
+
+---
+
+## 10.4 连招图如何选择下一条边？
+
+核心逻辑：
+
+```cpp
+const FComboTransition* FindBestTransition(
+    const TArray<FComboTransition>& Edges,
+    const FGameplayTagContainer& OwnedTags,
+    FGameplayTag Input,
+    int32 CurrentTick,
+    bool bHasHit)
+{
+    const FComboTransition* Best = nullptr;
+
+    for (const FComboTransition& Edge : Edges)
+    {
+        // 1. 输入必须匹配
+        if (Edge.RequiredInput != Input)
+        {
+            continue;
+        }
+
+        // 2. 检查窗口
+        if (CurrentTick < Edge.StartTick ||
+            CurrentTick >= Edge.EndTick)
+        {
+            continue;
+        }
+
+        // 3. 检查必须拥有的标签
+        if (!OwnedTags.HasAll(Edge.RequiredTags))
+        {
+            continue;
+        }
+
+        // 4. 检查禁止状态
+        if (OwnedTags.HasAny(Edge.BlockedTags))
+        {
+            continue;
+        }
+
+        // 5. 检查是否要求命中
+        if (Edge.bRequireHit && !bHasHit)
+        {
+            continue;
+        }
+
+        // 6. 选择优先级最高的转换
+        if (!Best || Edge.Priority > Best->Priority)
+        {
+            Best = &Edge;
+        }
+    }
+
+    return Best;
+}
+```
+
+完整的项目实现还需要同时比较多条缓存输入。
+
+建议遵循以下规则：
+
+1. 过滤过期输入。
+2. 过滤已经失效的动作版本。
+3. 找出满足输入条件的所有边。
+4. 检查窗口、标签、体力和冷却。
+5. 选择优先级最高的合法转换。
+6. 同优先级时按输入序列号和固定边 ID 决定。
+7. 成功执行转换后再消费输入。
+
+**一定要保证同一组条件下，客户端和服务器的转换结果具有确定性。**
+
+不要依赖 `TMap` 或 `TSet` 的无序遍历结果决定同优先级分支。
+
+---
+
+## 10.5 连招应该使用一个 GA 还是多个 GA？
+
+### 方案一：一个 GA 管理整套连招
+
+```mermaid
+flowchart TD
+    A["GA_NormalAttack"] --> B["Section A1"]
+    B --> C["Section A2"]
+    C --> D["Section A3"]
+    D --> E["Section A4"]
+    E --> F["EndAbility"]
+```
+
+通过以下接口切换 Montage Section。
+
+```cpp
+ASC->CurrentMontageSetNextSectionName(
+    CurrentSection,
+    NextSection);
+```
+
+优点：
+
+- 减少频繁激活 GA。
+- 方便共享连招运行数据。
+- 动画衔接自然。
+- 普攻逻辑集中。
+
+缺点：
+
+- 分支复杂时，GA 容易膨胀。
+- 每段独立消耗、冷却和网络预测需要额外处理。
+- 必须自行管理节点切换与窗口清理。
+
+### 方案二：每一段一个 GA
+
+```mermaid
+flowchart TD
+    A["GA_Attack01"] --> B["GA_Attack02"]
+    B --> C["GA_Attack03"]
+    C --> D["GA_Attack04"]
+```
+
+优点：
+
+- 每段技能独立。
+- 独立的激活条件和消耗。
+- 便于模块化和复用。
+
+缺点：
+
+- 技能切换频繁。
+- 生命周期函数和取消关系更复杂。
+- 需要处理 GA 切换时的标签间隙、动画衔接和预测关联。
+
+### 推荐方案
+
+对于鸣潮类动作游戏，我更推荐混合设计。
+
+| 动作 | 设计 |
+|---|---|
+| 同一套地面普通攻击 | 一个 GA 配合多个连招节点 |
+| 重击 | 独立 GA |
+| 空中攻击 | 独立 GA |
+| 闪避 | 独立 GA |
+| 闪避反击 | 独立 GA |
+| 技能 | 独立 GA |
+| 大招 | 独立 GA |
+| 受击 | 根据复杂度使用独立 GA 或受击组件 |
+
+连招图位于 GA 外部，负责决定动作如何转换。GA 负责执行当前技能。
+
+---
+
+# 十一、前摇、后摇、取消窗口与战斗时间轴
+
+## 11.1 一次攻击包含哪些时间窗口？
+
+以一个持续 36 个逻辑步的普通攻击为例。
+
+| 阶段或窗口 | 起始步 | 结束步 | 功能 |
+|---|---:|---:|---|
+| 前摇 | 0 | 9 | 抬手、蓄力 |
+| 攻击判定 | 9 | 18 | 武器可以造成命中 |
+| 霸体窗口 | 5 | 16 | 抵抗普通受击 |
+| 闪避取消窗口 | 14 | 30 | 允许闪避取消 |
+| 连招窗口 | 18 | 26 | 允许衔接下一段 |
+| 后摇 | 18 | 36 | 收招 |
+| 动作结束 | 36 | — | 返回待机 |
+
+这些窗口可以相互重叠。
+
+例如，第 15 步：
+
+- 攻击判定有效。
+- 霸体有效。
+- 闪避取消有效。
+- 普攻接段尚未开放。
+
+因此只用一个枚举：
+
+```cpp
+enum class EAttackState
+{
+    Startup,
+    Active,
+    Recovery
+};
+```
+
+无法完整表示所有窗口。
+
+更适合使用独立窗口数据，配合 GameplayTag 或运行时标志管理。
+
+---
+
+## 11.2 如何防止低帧率导致窗口漏判？
+
+错误实现：
+
+```cpp
+if (CurrentTime >= StartTime &&
+    CurrentTime < EndTime)
+{
+    OpenWindow();
+}
+```
+
+假设窗口为：
+
+```text
+0.30 ～ 0.35 秒
+```
+
+游戏发生卡顿：
+
+| 采样 | 当前时间 |
+|---|---:|
+| 上一帧 | 0.28 秒 |
+| 当前帧 | 0.38 秒 |
+
+两帧都不在窗口内。
+
+如果只检查当前时间点，整个窗口就被跳过了。
+
+### 方案一：检查时间区间是否相交
+
+```cpp
+bool IntersectsWindow(
+    double PreviousTime,
+    double CurrentTime,
+    double WindowStart,
+    double WindowEnd)
+{
+    return PreviousTime < WindowEnd &&
+           CurrentTime >= WindowStart;
+}
+```
+
+该方法适合判断某一时间段中是否经过窗口。
+
+但执行命中检测时，还需要知道实际覆盖的时间范围、事件顺序、动作是否已经提前取消等信息。
+
+### 方案二：按逻辑步推进
+
+```cpp
+while (LastProcessedTick < TargetTick)
+{
+    ++LastProcessedTick;
+
+    // 更新当前时刻的战斗窗口
+    UpdateCombatWindows(LastProcessedTick);
+
+    // 消费缓存输入
+    ProcessBufferedInputs(LastProcessedTick);
+
+    // 执行这个时刻的攻击检测
+    ProcessAttackDetection(LastProcessedTick);
+}
+```
+
+如果上一帧为第 17 步，下一帧为第 28 步，也会依次处理第 18～28 步。
+
+配套 C++ 示例中已经验证了这一情况。
+
+商业项目还可以根据需求采用按事件时间点推进的方式，只遍历跨越的窗口边界、命中采样和输入事件，减少空逻辑步的开销。
+
+### 为什么不推荐完全依赖动画帧数？
+
+因为实际游戏中还存在：
+
+- 动画播放倍率改变。
+- 攻速 Buff。
+- 动画混合。
+- Montage Section 跳转。
+- 顿帧。
+- 时间膨胀。
+- 动画更新降频。
+- 服务器动画优化。
+
+需要明确战斗时间轴与动画时间之间的映射关系。
+
+---
+
+# 十二、动画系统与战斗系统结合
+
+## 12.1 推荐的动画执行流程
+
+```mermaid
+flowchart TD
+    A["GameplayAbility"] --> B["AbilityTask"]
+    B --> C["ASC PlayMontage"]
+    C --> D["AnimInstance"]
+    D --> E["Montage 实例"]
+
+    E --> F["更新播放位置"]
+    E --> G["动画通知 Notify"]
+    E --> H["Root Motion 提取"]
+
+    F --> I["Slot 与动画混合"]
+    I --> J["最终骨骼姿势"]
+
+    G --> K["战斗事件"]
+    H --> L["CharacterMovementComponent"]
+
+    K --> M["攻击窗口与特效"]
+    L --> N["角色实际位移"]
+```
+
+典型调用路径：
+
+```cpp
+UGameplayAbility::ActivateAbility()
+
+    -> UAbilityTask_PlayMontageAndWait::Activate()
+
+    -> UAbilitySystemComponent::PlayMontage()
+
+    -> UAnimInstance::Montage_Play()
+
+    -> FAnimMontageInstance
+```
+
+之后动画系统持续推进 Montage，触发通知、提取根运动并计算最终姿势。
+
+---
+
+## 12.2 AnimNotify 与 AnimNotifyState
+
+| 类型 | 生命周期 | 常见用途 |
+|---|---|---|
+| AnimNotify | 单次事件 | 音效、生成特效、发射子弹 |
+| AnimNotifyState | 一段时间 | 攻击窗口、霸体窗口、武器拖尾 |
+| Montage Branching Point | 更强调同步触发时机 | 动画分支、关键动作切换 |
+
+示例：
+
+```cpp
+void UANS_AttackWindow::NotifyBegin(
+    USkeletalMeshComponent* MeshComp,
+    UAnimSequenceBase* Animation,
+    float TotalDuration,
+    const FAnimNotifyEventReference& EventReference)
+{
+    AActor* Owner = MeshComp->GetOwner();
+
+    if (!Owner)
+    {
+        return;
+    }
+
+    UCombatComponent* Combat =
+        Owner->FindComponentByClass<UCombatComponent>();
+
+    if (Combat)
+    {
+        // 通知战斗系统攻击窗口开始
+        Combat->BeginAttackWindow(WindowID);
+    }
+}
+```
+
+窗口结束：
+
+```cpp
+void UANS_AttackWindow::NotifyEnd(
+    USkeletalMeshComponent* MeshComp,
+    UAnimSequenceBase* Animation,
+    const FAnimNotifyEventReference& EventReference)
+{
+    if (AActor* Owner = MeshComp->GetOwner())
+    {
+        if (UCombatComponent* Combat =
+            Owner->FindComponentByClass<UCombatComponent>())
+        {
+            Combat->EndAttackWindow(WindowID);
+        }
+    }
+}
+```
+
+### 一个非常常见的错误
+
+在 AnimNotifyState 对象内部保存当前角色的运行状态。
+
+```cpp
+// 不推荐直接在通知对象中保存
+TArray<AActor*> HitActors;
+
+FVector LastWeaponLocation;
+```
+
+动画通知对象通常随动画资源存在，多个角色可能共同使用它。
+
+因此攻击运行数据更适合保存到：
+
+- CombatComponent。
+- 当前 GA 实例。
+- 专门的攻击检测任务。
+- 本次攻击运行数据结构。
+
+---
+
+## 12.3 Root Motion、Root Motion Source、Motion Warping
+
+三者在动作游戏中经常同时使用。
+
+| 技术 | 中文解释 | 主要作用 |
+|---|---|---|
+| Root Motion | 根运动 | 从动画根骨骼提取位移 |
+| Root Motion Source | 根运动源 | 由程序生成受移动组件管理的位移 |
+| Motion Warping | 运动扭曲 | 在指定窗口内调整动画位移和旋转 |
+
+### 示例一：普通攻击
+
+角色执行一段向前突进 150 cm 的攻击动画。
+
+采用 Root Motion，让角色位移与动作本身保持一致。
+
+### 示例二：闪避
+
+玩家向任意方向输入，角色需要在 0.25 秒内移动 400 cm。
+
+可以使用 Root Motion Source，根据输入方向动态生成移动，同时播放原地闪避动画。
+
+### 示例三：锁定目标攻击
+
+动画原始位移为 300 cm。
+
+敌人实际距离为 420 cm，希望角色攻击结束时距离敌人 100 cm。
+
+预期移动距离：
+
+\[
+420-100=320\text{ cm}
+\]
+
+此时可以使用 Motion Warping，在攻击窗口内适当修正动画根运动。
+
+项目中还需要限制最大扭曲距离、最大转向角度，并处理墙体阻挡。
+
+Root Motion Source 与动画播放可以同时进行。动画中也可以存在根运动，最终如何处理要看移动组件对于动画根运动、覆盖型根运动源和附加型根运动源的具体组合策略。
+
+---
+
+# 十三、攻击检测与武器轨迹扫掠
+
+## 13.1 为什么不能只使用武器碰撞盒？
+
+假设一把剑在某一帧位于敌人左侧，下一帧已经移动到右侧。
+
+由于武器运动过快，两帧的碰撞盒可能都没有与敌人相交。
+
+这就是离散碰撞检测可能产生的漏判问题。
+
+| 时间 | 武器位置 | 是否与目标重叠 |
+|---|---|---|
+| 第 N 帧 | 目标左侧 | 否 |
+| 帧间运动过程 | 穿过目标 | 是 |
+| 第 N+1 帧 | 目标右侧 | 否 |
+
+因此动作游戏通常需要连续扫掠检查。
+
+---
+
+## 13.2 武器多点 Sweep
+
+在武器上设置多个 Socket（插槽）。
+
+| Socket | 位置 |
+|---|---|
+| `Weapon_Base` | 刀根 |
+| `Weapon_Mid` | 刀身中部 |
+| `Weapon_Tip` | 刀尖 |
+
+每一帧保存这些采样点的位置。
+
+```cpp
+struct FWeaponTracePoint
+{
+    // 武器采样插槽
+    FName SocketName;
+
+    // 上一次采样位置
+    FVector PreviousPosition;
+
+    // 扫掠球半径
+    float Radius = 8.0f;
+};
+```
+
+检测：
+
+```cpp
+void UWeaponTraceComponent::UpdateTrace()
+{
+    for (FWeaponTracePoint& Point : TracePoints)
+    {
+        // 获取当前武器采样点位置
+        const FVector CurrentPosition =
+            WeaponMesh->GetSocketLocation(
+                Point.SocketName);
+
+        TArray<FHitResult> Hits;
+
+        FCollisionQueryParams Params;
+
+        // 忽略攻击者自身
+        Params.AddIgnoredActor(GetOwner());
+
+        // 从上一帧位置扫掠到当前位置
+        GetWorld()->SweepMultiByChannel(
+            Hits,
+            Point.PreviousPosition,
+            CurrentPosition,
+            FQuat::Identity,
+            ECC_GameTraceChannel1,
+            FCollisionShape::MakeSphere(Point.Radius),
+            Params);
+
+        for (const FHitResult& Hit : Hits)
+        {
+            ProcessHitCandidate(Hit);
+        }
+
+        // 更新采样位置
+        Point.PreviousPosition = CurrentPosition;
+    }
+}
+```
+
+这里的 `ECC_GameTraceChannel1` 需要在项目中配置为对应的战斗查询通道。
+
+攻击窗口开启时要初始化所有采样点，避免使用上一次攻击遗留的位置进行跨距离扫掠。
+
+---
+
+## 13.3 为什么只扫掠刀尖仍然可能漏判？
+
+因为旋转中的武器运动轨迹通常是圆弧。
+
+假设刀长为 \(R\)，上一帧到当前帧旋转角度为 \(\theta\)。
+
+刀尖的真实轨迹为圆弧，而直接 Sweep 得到的是连接两个端点的弦。
+
+两者的最大偏差为：
+
+\[
+d=R\left(1-\cos\frac{\theta}{2}\right)
+\]
+
+假设：
+
+- 武器长度为 100 cm。
+- 两帧之间旋转 90°。
+
+则：
+
+\[
+d=100(1-\cos45^\circ)
+\]
+
+\[
+d\approx29.29\text{ cm}
+\]
+
+误差接近 30 cm。
+
+对于高速动作游戏，这个误差已经非常明显。
+
+### 解决方法
+
+- 增加刀身采样点。
+- 根据旋转角度动态增加子步。
+- 对武器骨骼 Transform 进行插值。
+- 离线烘焙动画中的武器轨迹。
+- 根据技能需求使用扇形、胶囊体、盒体等简化判定。
+
+例如：
+
+```cpp
+// 根据连续两次旋转之间的夹角计算子步
+const float AngleRadians =
+    PreviousRotation.AngularDistance(CurrentRotation);
+
+const float AngleDegrees =
+    FMath::RadiansToDegrees(AngleRadians);
+
+// 每 10 度至少采样一次
+int32 SubSteps =
+    FMath::CeilToInt(AngleDegrees / 10.0f);
+
+SubSteps = FMath::Clamp(SubSteps, 1, 12);
+```
+
+然后使用：
+
+```cpp
+FQuat Rotation =
+    FQuat::Slerp(
+        PreviousRotation,
+        CurrentRotation,
+        Alpha);
+```
+
+结合刀根位置和武器局部采样点重建中间轨迹。
+
+要注意，单纯对刀尖世界坐标执行线性插值，仍然只能得到原来的直线，无法恢复真实圆弧。
+
+---
+
+## 13.4 如何避免一次攻击造成多次伤害？
+
+错误实现：
+
+```cpp
+for (const FHitResult& Hit : Hits)
+{
+    ApplyDamage(Hit.GetActor());
+}
+```
+
+假设攻击窗口持续 10 帧，每帧都命中同一个敌人，就可能造成 10 次伤害。
+
+简单方案：
+
+```cpp
+TSet<TWeakObjectPtr<AActor>> HitActors;
+```
+
+```cpp
+void UWeaponTraceComponent::ProcessHitCandidate(
+    const FHitResult& Hit)
+{
+    AActor* Target = Hit.GetActor();
+
+    if (!Target)
+    {
+        return;
+    }
+
+    // 本次攻击已经命中过
+    if (HitActors.Contains(Target))
+    {
+        return;
+    }
+
+    // 确认目标资格，例如阵营、存活状态
+    if (!CanHitTarget(Target))
+    {
+        return;
+    }
+
+    HitActors.Add(Target);
+
+    ResolveCombatHit(Hit);
+}
+```
+
+复杂技能则应使用更完整的命中标识。
+
+```cpp
+struct FCombatHitKey
+{
+    // 攻击者
+    uint32 AttackerID;
+
+    // 本次攻击执行 ID
+    uint32 AttackInstanceID;
+
+    // 本次攻击中的具体伤害段
+    uint16 HitGroupID;
+
+    // 被攻击者
+    uint32 TargetID;
+};
+```
+
+例如旋风斩允许攻击三次。
+
+| 攻击实例 | 伤害段 | 目标 | 是否允许伤害 |
+|---|---:|---|---|
+| 1001 | 0 | 怪物 A | 是 |
+| 1001 | 0 | 怪物 A | 否 |
+| 1001 | 1 | 怪物 A | 是 |
+| 1001 | 2 | 怪物 A | 是 |
+
+同时还需要明确，无敌、格挡和弹反是否消耗本段命中机会。
+
+配套示例采用了即使被闪避，该段攻击也不再重复命中同一目标的规则。
+
+---
+
+# 十四、GameplayEffect 底层实现
+
+GameplayEffect 是 GAS 数值和持续效果的核心。
+
+## 14.1 GE 的三种生命周期
+
+| 类型 | 中文解释 | 示例 |
+|---|---|---|
+| Instant | 瞬时 | 伤害、治疗、消耗体力 |
+| Has Duration | 有限持续时间 | 5 秒攻击力提升、技能冷却 |
+| Infinite | 无限持续 | 装备属性、被动光环 |
+
+有持续时间的效果通常进入 ASC 的 ActiveGameplayEffects 容器管理。GE 还可以配置周期，通过 Modifier 或 Execution 实现数值修改。[Epic Developer Community](https://dev.epicgames.com/documentation/en-us/unreal-engine/gameplay-effects-for-the-gameplay-ability-system-in-unreal-engine?utm_source=chatgpt.com)
+
+---
+
+## 14.2 GE、GESpec、ActiveGE 的区别
+
+假设存在一个中毒效果。
+
+```text
+GE_Poison
+
+持续时间 5 秒
+每秒触发一次
+每次造成攻击力 20% 的伤害
+```
+
+角色 A 和角色 B 都拥有这个中毒技能，但两者的攻击力不同。
+
+| 对象 | 保存内容 |
+|---|---|
+| `UGameplayEffect` | 中毒效果的静态定义 |
+| `FGameplayEffectSpec` | 本次中毒的等级、来源、参数、捕获数据 |
+| `FActiveGameplayEffect` | 本次中毒的开始时间、剩余生命周期、层数、运行状态 |
+
+```mermaid
+flowchart TD
+    A["GE_Poison 默认定义"] --> B["GESpec A"]
+    A --> C["GESpec B"]
+
+    B --> D["来源角色 A 攻击力 1000"]
+    C --> E["来源角色 B 攻击力 2000"]
+
+    D --> F["目标 ASC 的 ActiveGE"]
+    E --> G["另一目标 ASC 的 ActiveGE"]
+```
+
+和 GA 类似，GameplayEffect 通常也以共享定义的形式存在。
+
+每次实际应用时，创建对应的 Spec 来保存运行数据。
+
+---
+
+## 14.3 GE 应用源码调用链
+
+```cpp
+ASC->MakeEffectContext()
+
+    -> ASC->MakeOutgoingSpec()
+
+        -> FGameplayEffectSpec::Initialize()
+
+        -> 捕获来源属性和标签
+
+    -> ApplyGameplayEffectSpecToTarget()
+
+        -> TargetASC->ApplyGameplayEffectSpecToSelf()
+
+            -> 应用条件检查
+
+            -> 免疫检查
+
+            -> 捕获目标属性
+
+            -> 处理持续效果或瞬时效果
+```
+
+分支如下。
+
+```mermaid
+flowchart TD
+    A["ApplyGameplayEffectSpecToSelf"] --> B{"效果是否允许应用"}
+
+    B -->|否| C["拒绝效果"]
+    B -->|是| D{"效果生命周期"}
+
+    D -->|"Instant"| E["ExecuteGameplayEffect"]
+    D -->|"Duration / Infinite"| F["加入 ActiveGameplayEffects"]
+
+    F --> G{"是否存在周期"}
+
+    G -->|是| H["周期性执行效果"]
+    G -->|否| I["持续 Modifier 加入聚合器"]
+
+    E --> J["ExecuteActiveEffectsFrom"]
+    H --> J
+
+    J --> K["Modifier / ExecutionCalculation"]
+    K --> L["修改属性基础值"]
+
+    I --> M["重新计算属性当前值"]
+    L --> M
+```
+
+这里描述的是常规权威端路径。客户端预测瞬时 GE 时存在特殊处理，后面会详细讲解。
+
+---
+
+# 十五、属性系统与 Aggregator 底层原理
+
+## 15.1 BaseValue 和 CurrentValue
+
+GAS 中常见属性定义为：
+
+```cpp
+UPROPERTY(BlueprintReadOnly, ReplicatedUsing = OnRep_Attack)
+FGameplayAttributeData Attack;
+```
+
+内部核心数据：
+
+```cpp
+struct FGameplayAttributeData
+{
+    // 基础值
+    float BaseValue;
+
+    // 当前最终值
+    float CurrentValue;
+};
+```
+
+假设角色基础攻击力为 100。
+
+获得一个持续 5 秒的攻击力增加 50 的 Buff。
+
+| 状态 | BaseValue | CurrentValue |
+|---|---:|---:|
+| 初始 | 100 | 100 |
+| 获得 Buff | 100 | 150 |
+| Buff 期间永久增加 20 攻击 | 120 | 170 |
+| Buff 结束 | 120 | 120 |
+
+如果只维护一个攻击力数值，多个 Buff 叠加、移除以及基础值变化时，就很容易出现还原错误。
+
+---
+
+## 15.2 Aggregator 属性聚合器
+
+Aggregator 保存影响某一个属性的修改项，根据当前有效的 Modifier 计算最终结果。
+
+```mermaid
+flowchart TD
+    A["基础攻击力 100"] --> E["FAggregator"]
+
+    B["装备加成 +20"] --> E
+    C["Buff 加成 +30"] --> E
+    D["百分比加成 1.2"] --> E
+
+    E --> F["最终攻击力 180"]
+```
+
+常见默认聚合计算可以简化为：
+
+\[
+FinalValue=
+\frac{(BaseValue+Additive)\times Multiplicative}
+{Division}
+\]
+
+如果存在生效的 Override（覆盖型修改），则相应聚合通道可能直接采用覆盖结果。
+
+注意，GAS 默认传统乘法聚合中的多个乘数通常按照偏移量相加，而非简单连续相乘。
+
+例如两个 Buff：
+
+- 提高攻击力 20%。
+- 提高攻击力 30%。
+
+对应乘数：
+
+\[
+1.2,\quad1.3
+\]
+
+默认传统聚合方式：
+
+\[
+1+(1.2-1)+(1.3-1)=1.5
+\]
+
+基础攻击力 100：
+
+\[
+100\times1.5=150
+\]
+
+如果游戏规则要求独立乘区：
+
+\[
+100\times1.2\times1.3=156
+\]
+
+则需要通过适当的聚合通道、修改操作或自定义计算来实现。
+
+这也是商业游戏数值系统中非常容易出现策划公式与引擎结果不一致的地方。
+
+---
+
+## 15.3 属性修改的源码调用链
+
+瞬时 GE 的典型执行路径如下。
+
+```cpp
+UAbilitySystemComponent::
+    ApplyGameplayEffectSpecToSelf()
+
+    -> ExecuteGameplayEffect()
+
+    -> FActiveGameplayEffectsContainer::
+        ExecuteActiveEffectsFrom()
+
+        -> 处理普通 Modifier
+
+        -> 执行 ExecutionCalculation
+
+        -> InternalExecuteMod()
+
+            -> UAttributeSet::
+                PreGameplayEffectExecute()
+
+            -> ApplyModToAttribute()
+
+            -> 修改属性 BaseValue
+
+            -> 属性聚合与更新
+
+            -> UAttributeSet::
+                PostGameplayEffectExecute()
+```
+
+ActiveEffects 容器持有属性聚合器映射，也提供 GE 执行和属性捕获相关功能。`PostGameplayEffectExecute` 则在 GE 执行修改属性基础值后调用。[Epic Developer Community](https://dev.epicgames.com/documentation/en-us/unreal-engine/API/Plugins/GameplayAbilities/FActiveGameplayEffectsContainer?utm_source=chatgpt.com)
+
+### 常用属性回调区别
+
+| 回调 | 作用 |
+|---|---|
+| `PreAttributeBaseChange` | 修改基础值之前进行限制 |
+| `PreAttributeChange` | 当前属性值变化前进行限制 |
+| `PostAttributeChange` | 属性当前值变化后的响应 |
+| `PreGameplayEffectExecute` | GE 执行某项修改前检查或拒绝 |
+| `PostGameplayEffectExecute` | GE 执行修改基础值后的结算 |
+| `OnRep_Health` | 客户端接收生命值复制 |
+
+尤其注意，持续性非周期 Buff 的添加与移除引起的 CurrentValue 变化，并不意味着一定触发 `PostGameplayEffectExecute`。
+
+---
+
+# 十六、商业动作游戏伤害计算设计
+
+## 16.1 一次攻击如何完成伤害计算？
+
+建议使用如下结构。
+
+```mermaid
+flowchart TD
+    A["攻击检测获得候选目标"] --> B["校验攻击实例与距离"]
+    B --> C["命中去重"]
+    C --> D["弹反、闪避、无敌裁决"]
+
+    D -->|"允许伤害"| E["创建 Damage GE Spec"]
+    D -->|"免伤或弹反"| F["防御成功事件"]
+
+    E --> G["ExecutionCalculation"]
+    G --> H["捕获攻击与防御属性"]
+    H --> I["计算最终伤害"]
+
+    I --> J["写入 IncomingDamage"]
+    J --> K["PostGameplayEffectExecute"]
+
+    K --> L["扣除护盾"]
+    L --> M["扣除生命"]
+    M --> N["死亡与受击事件"]
+```
+
+---
+
+## 16.2 为什么需要 IncomingDamage？
+
+很多初学者会直接将伤害 GE 配置为：
+
+```cpp
+Health -= Damage;
+```
+
+简单游戏这样处理完全可行。
+
+但商业项目通常还包含：
+
+- 护盾。
+- 锁血。
+- 免死。
+- 伤害分摊。
+- 伤害吸收。
+- 反伤。
+- 吸血。
+- 伤害统计。
+- 过量伤害。
+- 死亡归属。
+
+因此可以设计一个 Meta Attribute（中间结算属性）。
+
+```cpp
+FGameplayAttributeData IncomingDamage;
+```
+
+它只代表本次传递进来的待结算伤害。
+
+```mermaid
+flowchart LR
+    A["原始伤害 1000"] --> B["IncomingDamage"]
+    B --> C["护盾吸收 200"]
+    C --> D["生命损失 800"]
+```
+
+Lyra 的生命系统同样使用 Damage、Healing 等中间属性，并结合自定义 Execution 完成伤害与治疗。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/abilities-in-lyra-in-unreal-engine?lang=en-US\&utm_source=chatgpt.com)
+
+---
+
+## 16.3 战斗属性集合设计
+
+```cpp
+UCLASS()
+class UCombatAttributeSet : public UAttributeSet
+{
+    GENERATED_BODY()
+
+public:
+
+    // 当前生命值
+    UPROPERTY(ReplicatedUsing = OnRep_Health)
+    FGameplayAttributeData Health;
+
+    // 最大生命值
+    UPROPERTY(ReplicatedUsing = OnRep_MaxHealth)
+    FGameplayAttributeData MaxHealth;
+
+    // 攻击力
+    UPROPERTY(ReplicatedUsing = OnRep_Attack)
+    FGameplayAttributeData Attack;
+
+    // 防御力
+    UPROPERTY(ReplicatedUsing = OnRep_Defense)
+    FGameplayAttributeData Defense;
+
+    // 护盾值
+    UPROPERTY(ReplicatedUsing = OnRep_Shield)
+    FGameplayAttributeData Shield;
+
+    // 韧性
+    UPROPERTY(ReplicatedUsing = OnRep_Poise)
+    FGameplayAttributeData Poise;
+
+    // 体力
+    UPROPERTY(ReplicatedUsing = OnRep_Stamina)
+    FGameplayAttributeData Stamina;
+
+    // 中间伤害属性，通常无需复制
+    UPROPERTY()
+    FGameplayAttributeData IncomingDamage;
+
+    // 中间削韧属性
+    UPROPERTY()
+    FGameplayAttributeData IncomingPoiseDamage;
+};
+```
+
+为了方便访问，一般会定义属性访问宏。
+
+```cpp
+#define ATTRIBUTE_ACCESSORS(ClassName, PropertyName) \
+    GAMEPLAYATTRIBUTE_PROPERTY_GETTER(ClassName, PropertyName) \
+    GAMEPLAYATTRIBUTE_VALUE_GETTER(PropertyName) \
+    GAMEPLAYATTRIBUTE_VALUE_SETTER(PropertyName) \
+    GAMEPLAYATTRIBUTE_VALUE_INITTER(PropertyName)
+```
+
+使用：
+
+```cpp
+ATTRIBUTE_ACCESSORS(UCombatAttributeSet, Health)
+ATTRIBUTE_ACCESSORS(UCombatAttributeSet, Attack)
+ATTRIBUTE_ACCESSORS(UCombatAttributeSet, Defense)
+```
+
+这样可以生成：
+
+```cpp
+GetHealthAttribute();
+
+GetHealth();
+
+SetHealth(100.0f);
+
+InitHealth(100.0f);
+```
+
+---
+
+## 16.4 伤害公式设计
+
+这里给出一套教学用公式。
+
+\[
+Damage =
+ATK
+\times SkillRate
+\times DamageBonus
+\times CritMultiplier
+\times DefenseRate
+\times ResistanceRate
+\]
+
+其中：
+
+| 参数 | 中文含义 |
+|---|---|
+| ATK | 攻击力 |
+| SkillRate | 技能倍率 |
+| DamageBonus | 增伤乘区 |
+| CritMultiplier | 暴击乘区 |
+| DefenseRate | 防御减伤乘区 |
+| ResistanceRate | 属性抗性乘区 |
+
+防御力减伤可以采用：
+
+\[
+DefenseRate=\frac{K}{K+DEF}
+\]
+
+其中 \(K\) 是基础平衡系数。
+
+假设：
+
+- 攻击力为 1000。
+- 技能倍率为 150%。
+- 增伤为 20%。
+- 暴击伤害倍率为 1.5。
+- 防御力为 500。
+- \(K=1000\)。
+- 属性抗性为 10%。
+
+那么：
+
+\[
+Damage=
+1000\times1.5\times1.2\times1.5
+\times\frac{1000}{1500}\times0.9
+\]
+
+最终：
+
+\[
+\boxed{Damage=1620}
+\]
+
+这种防御公式具有边际收益递减的特点。
+
+| 防御力 | 实际承受伤害比例 | 减伤比例 |
+|---:|---:|---:|
+| 0 | 100% | 0% |
+| 250 | 80% | 20% |
+| 500 | 66.67% | 33.33% |
+| 1000 | 50% | 50% |
+| 2000 | 33.33% | 66.67% |
+| 4000 | 20% | 80% |
+
+---
+
+## 16.5 使用 SetByCaller 传递伤害参数
+
+项目中可以让大量技能复用同一个伤害 GE。
+
+```cpp
+// 服务器完成命中校验后调用
+void UCombatComponent::ApplyDamageEffect(
+    UAbilitySystemComponent* TargetASC,
+    const FHitResult& Hit,
+    float SkillRate)
+{
+    if (!GetOwner()->HasAuthority() ||
+        !ASC || !TargetASC)
+    {
+        return;
+    }
+
+    // 创建伤害上下文
+    FGameplayEffectContextHandle Context =
+        ASC->MakeEffectContext();
+
+    // 保存当前命中的详细信息
+    Context.AddHitResult(Hit);
+
+    // 创建本次攻击效果
+    FGameplayEffectSpecHandle SpecHandle =
+        ASC->MakeOutgoingSpec(
+            DamageEffectClass,
+            1.0f,
+            Context);
+
+    if (!SpecHandle.IsValid())
+    {
+        return;
+    }
+
+    // 动态写入技能倍率
+    SpecHandle.Data->SetSetByCallerMagnitude(
+        TAG_Data_Damage_Rate,
+        SkillRate);
+
+    // 由攻击者 ASC 应用到目标 ASC
+    ASC->ApplyGameplayEffectSpecToTarget(
+        *SpecHandle.Data.Get(),
+        TargetASC);
+}
+```
+
+这里的 SkillRate 应来源于服务器认可的技能配置。
+
+不应直接信任客户端传来的倍率、暴击结果或者最终伤害。
+
+---
+
+## 16.6 ExecutionCalculation 伤害计算源码示例
+
+复杂伤害公式可以使用：
+
+```cpp
+UGameplayEffectExecutionCalculation
+```
+
+首先定义需要捕获的属性。
+
+```cpp
+struct FDamageCaptureDefinitions
+{
+    // 声明需要捕获的攻击属性
+    DECLARE_ATTRIBUTE_CAPTUREDEF(Attack);
+
+    // 声明需要捕获的防御属性
+    DECLARE_ATTRIBUTE_CAPTUREDEF(Defense);
+
+    FDamageCaptureDefinitions()
+    {
+        // 从攻击者捕获攻击力
+        // true 表示快照
+        DEFINE_ATTRIBUTE_CAPTUREDEF(
+            UCombatAttributeSet,
+            Attack,
+            Source,
+            true);
+
+        // 从目标捕获防御力
+        // false 表示非快照
+        DEFINE_ATTRIBUTE_CAPTUREDEF(
+            UCombatAttributeSet,
+            Defense,
+            Target,
+            false);
+    }
+};
+
+static const FDamageCaptureDefinitions& DamageStatics()
+{
+    static FDamageCaptureDefinitions Definitions;
+
+    return Definitions;
+}
+```
+
+注册捕获属性：
+
+```cpp
+UDamageExecutionCalculation::
+UDamageExecutionCalculation()
+{
+    RelevantAttributesToCapture.Add(
+        DamageStatics().AttackDef);
+
+    RelevantAttributesToCapture.Add(
+        DamageStatics().DefenseDef);
+}
+```
+
+执行伤害计算：
+
+```cpp
+void UDamageExecutionCalculation::Execute_Implementation(
+    const FGameplayEffectCustomExecutionParameters& Params,
+    FGameplayEffectCustomExecutionOutput& Output) const
+{
+    const FGameplayEffectSpec& Spec =
+        Params.GetOwningSpec();
+
+    // 聚合属性时需要考虑来源与目标标签
+    FAggregatorEvaluateParameters EvalParams;
+
+    EvalParams.SourceTags =
+        Spec.CapturedSourceTags.GetAggregatedTags();
+
+    EvalParams.TargetTags =
+        Spec.CapturedTargetTags.GetAggregatedTags();
+
+    float Attack = 0.0f;
+    float Defense = 0.0f;
+
+    // 读取攻击者攻击力
+    const bool bGotAttack =
+        Params.AttemptCalculateCapturedAttributeMagnitude(
+            DamageStatics().AttackDef,
+            EvalParams,
+            Attack);
+
+    // 读取目标防御力
+    const bool bGotDefense =
+        Params.AttemptCalculateCapturedAttributeMagnitude(
+            DamageStatics().DefenseDef,
+            EvalParams,
+            Defense);
+
+    if (!bGotAttack || !bGotDefense)
+    {
+        return;
+    }
+
+    // 读取技能倍率
+    const float Rate =
+        Spec.GetSetByCallerMagnitude(
+            TAG_Data_Damage_Rate,
+            true,
+            0.0f);
+
+    // 教学用防御公式
+    const float DefenseRate =
+        1000.0f /
+        (1000.0f + FMath::Max(Defense, 0.0f));
+
+    const float FinalDamage =
+        FMath::Max(0.0f, Attack * Rate * DefenseRate);
+
+    if (FinalDamage <= 0.0f)
+    {
+        return;
+    }
+
+    // 将计算结果写入中间伤害属性
+    Output.AddOutputModifier(
+        FGameplayModifierEvaluatedData(
+            UCombatAttributeSet::
+                GetIncomingDamageAttribute(),
+            EGameplayModOp::Additive,
+            FinalDamage));
+}
+```
+
+本例为了突出 GAS 捕获流程，仅保留了攻击、倍率和防御三个参数。暴击、抗性、增伤乘区可以通过同样的方式扩展。
+
+---
+
+## 16.7 Snapshot 属性快照是什么？
+
+这是 GAS 伤害计算里非常重要的高频问题。
+
+假设角色释放一枚飞行时间为 3 秒的火球。
+
+| 时间 | 事件 | 攻击力 |
+|---|---|---:|
+| 0 秒 | 创建攻击效果 Spec | 1000 |
+| 1 秒 | 获得攻击力 Buff | 2000 |
+| 3 秒 | 火球命中敌人 | 2000 |
+
+如果攻击属性采用 Snapshot：
+
+```cpp
+DEFINE_ATTRIBUTE_CAPTUREDEF(
+    UCombatAttributeSet,
+    Attack,
+    Source,
+    true);
+```
+
+则本次伤害使用创建 Spec 时捕获的攻击力 1000。
+
+如果使用非快照捕获，执行计算时通常可以读取当前聚合后的攻击力 2000。
+
+### 属性捕获时机
+
+| 捕获来源 | Snapshot | 常见捕获语义 |
+|---|---|---|
+| Source | true | 创建 Spec 时保存来源属性快照 |
+| Source | false | 保存来源属性聚合引用，求值时读取 |
+| Target | true | 应用到目标时保存目标属性快照 |
+| Target | false | 根据目标属性聚合器在求值时计算 |
+
+`FGameplayEffectSpec` 包含来源、目标属性捕获数据，以及来源和目标标签等信息。[Epic Developer Community](https://dev.epicgames.com/documentation/en-us/unreal-engine/API/Plugins/GameplayAbilities/FGameplayEffectSpec?utm_source=chatgpt.com)
+
+需要特别注意，快照捕获时机取决于 Spec 实际创建的时间。
+
+如果直到火球命中才调用 `MakeOutgoingSpec`，即使设置了 Source Snapshot，也无法自动得到三秒前发射时的攻击力。
+
+---
+
+## 16.8 在 PostGameplayEffectExecute 中完成最终扣血
+
+```cpp
+void UCombatAttributeSet::PostGameplayEffectExecute(
+    const FGameplayEffectModCallbackData& Data)
+{
+    Super::PostGameplayEffectExecute(Data);
+
+    if (Data.EvaluatedData.Attribute
+        != GetIncomingDamageAttribute())
+    {
+        return;
+    }
+
+    // 取出当前待结算伤害
+    const float Damage =
+        FMath::Max(GetIncomingDamage(), 0.0f);
+
+    // 中间属性立即清零，避免累加到下一次结算
+    SetIncomingDamage(0.0f);
+
+    if (Damage <= 0.0f || GetHealth() <= 0.0f)
+    {
+        return;
+    }
+
+    // 1. 护盾优先吸收伤害
+    const float ShieldDamage =
+        FMath::Min(GetShield(), Damage);
+
+    SetShield(GetShield() - ShieldDamage);
+
+    // 2. 剩余伤害进入生命值
+    const float RemainingDamage =
+        Damage - ShieldDamage;
+
+    const float OldHealth = GetHealth();
+
+    const float NewHealth =
+        FMath::Clamp(
+            OldHealth - RemainingDamage,
+            0.0f,
+            GetMaxHealth());
+
+    SetHealth(NewHealth);
+
+    // 3. 实际生命损失
+    const float ActualHealthDamage =
+        OldHealth - NewHealth;
+
+    // 4. 通知战斗组件
+    // 项目自定义事件
+    NotifyDamageResolved(
+        Data.EffectSpec.GetContext(),
+        ActualHealthDamage,
+        ShieldDamage);
+
+    // 5. 判断是否首次进入死亡
+    if (OldHealth > 0.0f && NewHealth <= 0.0f)
+    {
+        NotifyDeath(Data.EffectSpec.GetContext());
+    }
+}
+```
+
+实际商业项目中，最好由战斗结算层统一组织一次命中的最终结果。
+
+因为一次 GE 可能有多个 Modifier 输出，`PostGameplayEffectExecute` 可能被调用多次。不能假设第一次进入回调时，伤害、削韧、破盾等所有计算都已经完成。
+
+---
+
+# 十七、受击、霸体与削韧系统
+
+## 17.1 受击系统为什么复杂？
+
+一个角色受到攻击之后可能出现以下结果。
+
+| 结果 | 表现 |
+|---|---|
+| 普通受击 | 轻微后仰 |
+| 重受击 | 明显硬直 |
+| 击退 | 向后移动 |
+| 击飞 | 进入空中状态 |
+| 倒地 | 落地并无法行动 |
+| 霸体承伤 | 扣血但维持当前动作 |
+| 破韧 | 打断当前行为 |
+| 格挡 | 减免伤害 |
+| 弹反 | 攻击方受到反制 |
+| 完美闪避 | 防御方获得反击机会 |
+| 死亡 | 结束战斗行为 |
+
+如果在伤害计算里直接写：
+
+```cpp
+PlayHitMontage();
+```
+
+就很难实现这些复杂分支。
+
+建议将伤害结果与受击结果独立表达。
+
+```cpp
+UENUM(BlueprintType)
+enum class EHitReactionType : uint8
+{
+    None,
+
+    Light,          // 轻受击
+    Heavy,          // 重受击
+    Knockback,      // 击退
+    KnockUp,        // 击飞
+    KnockDown,      // 击倒
+    PoiseBreak,     // 破韧
+    Block,          // 格挡
+    Parry,          // 弹反
+    PerfectDodge,   // 完美闪避
+    Death           // 死亡
+};
+```
+
+---
+
+## 17.2 战斗结算结果结构
+
+```cpp
+USTRUCT(BlueprintType)
+struct FCombatHitResult
+{
+    GENERATED_BODY()
+
+    // 攻击实例标识
+    uint32 AttackInstanceID = 0;
+
+    // 实际扣除生命值
+    float HealthDamage = 0.0f;
+
+    // 护盾吸收的伤害
+    float ShieldDamage = 0.0f;
+
+    // 实际削韧
+    float PoiseDamage = 0.0f;
+
+    // 受击类型
+    EHitReactionType Reaction =
+        EHitReactionType::None;
+
+    // 是否暴击
+    bool bCritical = false;
+
+    // 是否打断技能
+    bool bInterruptAbility = false;
+
+    // 是否死亡
+    bool bKilled = false;
+
+    // 击退方向
+    FVector KnockbackDirection =
+        FVector::ZeroVector;
+};
+```
+
+这份数据可以供下列模块共同使用。
+
+- 受击组件。
+- 动画系统。
+- 伤害飘字。
+- 音效模块。
+- AI 仇恨系统。
+- 网络同步。
+- 战斗统计。
+- 镜头震动。
+
+---
+
+## 17.3 霸体是什么？
+
+霸体通常表示角色在承受攻击时，能够抵抗一定程度的硬直或动作打断。
+
+霸体和无敌是两个不同的设计维度。
+
+| 状态 | 是否扣血 | 是否产生普通硬直 | 是否可能被打断 |
+|---|---|---|---|
+| 普通状态 | 是 | 是 | 是 |
+| 霸体 | 是 | 否 | 取决于攻击和韧性规则 |
+| 无敌 | 通常否 | 通常否 | 特殊规则决定 |
+| 格挡 | 通常部分 | 格挡反应 | 可能被破防 |
+| 完美闪避 | 否 | 否 | 通常触发反击机会 |
+
+### 纯标签霸体
+
+```cpp
+if (ASC->HasMatchingGameplayTag(
+    TAG_State_Defense_SuperArmor))
+{
+    // 可以扣血，但不播放普通受击
+    return EHitReactionType::None;
+}
+```
+
+这种实现适用于简单霸体。
+
+复杂动作游戏一般还需要韧性系统。
+
+---
+
+## 17.4 削韧与韧性系统
+
+角色拥有：
+
+```cpp
+float MaxPoise = 100.0f;
+
+float CurrentPoise = 100.0f;
+```
+
+不同攻击拥有不同的削韧值。
+
+| 攻击类型 | 伤害 | 削韧 |
+|---|---:|---:|
+| 普通攻击第一段 | 100 | 10 |
+| 普通攻击第二段 | 150 | 15 |
+| 重击 | 300 | 40 |
+| 技能 | 500 | 60 |
+| 大招 | 1000 | 100 |
+
+角色受到连续攻击：
+
+| 攻击 | 削韧 | 剩余韧性 | 受击结果 |
+|---|---:|---:|---|
+| 初始 | 0 | 100 | 正常 |
+| 普攻 | 10 | 90 | 维持霸体 |
+| 重击 | 40 | 50 | 维持霸体 |
+| 技能 | 60 | 0 | 破韧 |
+
+核心逻辑：
+
+```cpp
+EHitReactionType ResolveHitReaction(
+    float OldPoise,
+    float NewPoise,
+    bool bHasSuperArmor,
+    bool bIsDead,
+    bool bForceKnockUp)
+{
+    // 1. 死亡具有最高优先级
+    if (bIsDead)
+    {
+        return EHitReactionType::Death;
+    }
+
+    // 2. 特殊攻击强制击飞
+    if (bForceKnockUp)
+    {
+        return EHitReactionType::KnockUp;
+    }
+
+    // 3. 韧性首次降至零
+    if (OldPoise > 0.0f &&
+        NewPoise <= 0.0f)
+    {
+        return EHitReactionType::PoiseBreak;
+    }
+
+    // 4. 霸体抵抗普通硬直
+    if (bHasSuperArmor && NewPoise > 0.0f)
+    {
+        return EHitReactionType::None;
+    }
+
+    // 5. 普通受击
+    return EHitReactionType::Light;
+}
+```
+
+这里非常重要的是：
+
+```cpp
+OldPoise > 0.0f && NewPoise <= 0.0f
+```
+
+如果只判断：
+
+```cpp
+NewPoise <= 0.0f
+```
+
+那么韧性处于零的角色每次受击都可能重新触发破韧。
+
+正式项目中通常还需要：
+
+- 韧性恢复延迟。
+- 每秒韧性恢复值。
+- 破韧持续时间。
+- 破韧期间的易伤。
+- 破韧结束后的保护时间。
+- Boss 特殊阶段的韧性锁定。
+
+---
+
+## 17.5 受击方向如何计算？
+
+假设需要播放前、后、左、右四种受击动画。
+
+通过点积可以判断攻击来源位于角色哪个方向。
+
+```cpp
+FVector DirectionToAttacker =
+    (AttackerLocation - VictimLocation)
+        .GetSafeNormal2D();
+
+FVector Forward =
+    Victim->GetActorForwardVector()
+        .GetSafeNormal2D();
+
+FVector Right =
+    Victim->GetActorRightVector()
+        .GetSafeNormal2D();
+
+float ForwardDot =
+    FVector::DotProduct(
+        Forward,
+        DirectionToAttacker);
+
+float RightDot =
+    FVector::DotProduct(
+        Right,
+        DirectionToAttacker);
+```
+
+选择方向：
+
+```cpp
+if (FMath::Abs(ForwardDot) >=
+    FMath::Abs(RightDot))
+{
+    return ForwardDot >= 0.0f
+        ? EHitDirection::Front
+        : EHitDirection::Back;
+}
+
+return RightDot >= 0.0f
+    ? EHitDirection::Right
+    : EHitDirection::Left;
+```
+
+对于旋转攻击、远程攻击、爆炸等技能，还需要根据实际冲击方向决定受击动作。
+
+例如攻击者位于角色正面，但投射物从背后折返命中，此时使用投射物的入射方向通常更加合理。
+
+---
+
+# 十八、弹反系统设计
+
+## 18.1 弹反的核心判定
+
+一个完整弹反一般需要满足：
+
+- 当前处于有效弹反窗口。
+- 攻击具有可弹反属性。
+- 攻击来源处于允许的方向。
+- 双方攻击或防御判定满足接触规则。
+- 当前攻击尚未被成功结算。
+- 目标没有处于禁止弹反的状态。
+
+```mermaid
+flowchart TD
+    A["攻击接触防御者"] --> B{"攻击是否允许弹反"}
+
+    B -->|否| C["进入其他防御判定"]
+    B -->|是| D{"是否处于弹反窗口"}
+
+    D -->|否| C
+    D -->|是| E{"方向是否符合要求"}
+
+    E -->|否| C
+    E -->|是| F["弹反成功"]
+
+    F --> G["阻止本次伤害"]
+    F --> H["攻击者进入反制状态"]
+    F --> I["触发弹反表现"]
+    F --> J["开放反击技能"]
+```
+
+---
+
+## 18.2 弹反方向判断数学原理
+
+角色朝向：
+
+\[
+\vec F
+\]
+
+角色指向攻击来源的方向：
+
+\[
+\vec D
+\]
+
+两个向量归一化后：
+
+\[
+\vec F\cdot\vec D=\cos\theta
+\]
+
+假设弹反允许正前方 120° 的扇形区域。
+
+则左右各 60°。
+
+\[
+\cos60^\circ=0.5
+\]
+
+所以：
+
+\[
+\vec F\cdot\vec D\geq0.5
+\]
+
+即可通过角度检查。
+
+```cpp
+bool CanParry(
+    const AActor* Defender,
+    const FVector& AttackOrigin,
+    float FullAngleDegrees)
+{
+    const FVector Forward =
+        Defender->GetActorForwardVector()
+            .GetSafeNormal2D();
+
+    const FVector ToAttack =
+        (AttackOrigin - Defender->GetActorLocation())
+            .GetSafeNormal2D();
+
+    if (ToAttack.IsNearlyZero())
+    {
+        return false;
+    }
+
+    const float Dot =
+        FVector::DotProduct(
+            Forward,
+            ToAttack);
+
+    const float HalfAngle =
+        FullAngleDegrees * 0.5f;
+
+    const float Threshold =
+        FMath::Cos(
+            FMath::DegreesToRadians(HalfAngle));
+
+    return Dot >= Threshold;
+}
+```
+
+### 为什么使用点积，不使用 Acos 获取角度？
+
+因为通常只需要判断是否超过某个角度范围。
+
+直接比较点积和预先计算的余弦阈值，就可以避免每次都执行反三角函数计算。
+
+---
+
+## 18.3 弹反有哪几种实现方式？
+
+| 方式 | 原理 | 特点 |
+|---|---|---|
+| 时间窗口弹反 | 攻击命中时检查防御状态 | 简单稳定 |
+| 攻击碰撞弹反 | 双方攻击判定体发生接触 | 适合拼刀 |
+| 特定攻击弹反 | Boss 指定攻击开放反制机会 | 适合特殊机制 |
+| 混合弹反 | 时间、方向、碰撞和技能属性共同判断 | 可控性强 |
+
+对于类似鸣潮的特定 Boss 攻击拼刀机制，可以设计：
+
+```text
+Attack.Parryable
+Attack.Unparryable
+Attack.Parry.Type.Melee
+Attack.Parry.Type.Projectile
+```
+
+同时在攻击数据中设置：
+
+- 可弹反开始时间。
+- 可弹反结束时间。
+- 被弹反后的削韧值。
+- 被弹反后的动作。
+- 是否允许多人同时弹反。
+- 成功弹反是否中止整个攻击。
+
+如果同一 Boss 攻击同时被多个玩家弹反，还要由服务器对 Boss 攻击实例执行一次性裁决，防止重复打断和重复奖励。
+
+---
+
+# 十九、完美闪避系统设计
+
+## 19.1 普通闪避与完美闪避的区别
+
+假设一次闪避动作有以下窗口。
+
+| 窗口 | 相对逻辑步 |
+|---|---|
+| 闪避开始 | 0 |
+| 无敌窗口 | [1,11) |
+| 完美闪避窗口 | [2,6) |
+| 闪避反击开放 | 成功后额外开放 |
+| 闪避结束 | 20 |
+
+假设玩家在世界战斗时间第 20 步开始闪避。
+
+| 世界逻辑步 | 闪避局部步 | 敌人此时命中 |
+|---:|---:|---|
+| 20 | 0 | 正常受击 |
+| 21 | 1 | 普通无敌 |
+| 22 | 2 | 完美闪避 |
+| 24 | 4 | 完美闪避 |
+| 26 | 6 | 普通无敌 |
+| 30 | 10 | 普通无敌 |
+| 31 | 11 | 正常受击 |
+
+---
+
+## 19.2 完美闪避如何触发？
+
+推荐在攻击与角色发生有效接触时进行裁决。
+
+```cpp
+if (bAttackCanBeDodged &&
+    bInsideInvincibleWindow)
+{
+    if (bInsidePerfectDodgeWindow &&
+        !bPerfectDodgeTriggered)
+    {
+        bPerfectDodgeTriggered = true;
+
+        TriggerPerfectDodge();
+
+        return EHitReactionType::PerfectDodge;
+    }
+
+    // 普通无敌
+    return EHitReactionType::None;
+}
+```
+
+### 为什么不能闪避时直接关闭所有碰撞？
+
+因为如果完全关闭攻击查询，就可能无法知道敌人的攻击是否真正经过角色。
+
+这样容易出现：
+
+- 闪避成功但无法触发完美闪避。
+- 武器扫掠直接过滤角色。
+- 服务器无法获得有效攻击接触记录。
+- 闪避反击技能没有触发依据。
+
+商业项目中可以将碰撞分为：
+
+| 碰撞用途 | 闪避期间处理 |
+|---|---|
+| 角色移动碰撞 | 根据设计保留 |
+| 攻击候选查询 | 保留或使用独立检测体 |
+| 实际伤害结算 | 根据无敌状态拒绝 |
+| 完美闪避检测 | 保持有效 |
+| 场景阻挡 | 通常保留 |
+
+另一种做法是额外创建用于完美闪避的查询体，专门检测攻击威胁。
+
+---
+
+## 19.3 完美闪避成功后做什么？
+
+```cpp
+void UCombatComponent::TriggerPerfectDodge()
+{
+    // 1. 标记当前闪避已经获得奖励
+    bPerfectDodgeTriggered = true;
+
+    // 2. 服务器授予闪避反击窗口
+    ApplyCounterAttackWindowEffect();
+
+    // 3. 触发对应 GameplayEvent
+    SendPerfectDodgeEvent();
+
+    // 4. 通知表现系统
+    PlayPerfectDodgeCue();
+
+    // 5. 根据项目规则恢复体力或能量
+    RestoreDodgeResource();
+}
+```
+
+常见效果包括：
+
+- 短暂慢动作。
+- 残影特效。
+- 恢复体力。
+- 恢复能量。
+- 闪避反击。
+- 暂时提升攻击力。
+- 延长无敌时间。
+
+### 如何避免一个闪避触发多次奖励？
+
+推荐使用本次闪避的执行 ID。
+
+```cpp
+struct FDodgeRuntimeData
+{
+    uint32 DodgeInstanceID = 0;
+
+    bool bPerfectDodgeTriggered = false;
+
+    double StartTime = 0.0;
+};
+```
+
+同时搭配攻击命中去重机制。
+
+这样敌人的多段攻击同时经过角色时，可以按照规则限制同一次闪避的奖励次数。
+
+---
+
+# 二十、统一战斗裁决系统 CombatResolver
+
+当伤害、弹反、无敌、格挡、削韧等功能越来越多时，需要统一管理判断顺序。
+
+否则很容易出现：
+
+- 已经扣血后才判断无敌。
+- 弹反成功后仍然产生伤害。
+- 已经死亡却继续播放普通受击。
+- 霸体挡住了死亡。
+- 完美闪避被普通无敌提前拦截。
+
+## 20.1 推荐的裁决流程
+
+```mermaid
+flowchart TD
+    A["攻击候选命中"] --> B{"攻击是否有效"}
+    B -->|否| Z["忽略"]
+    B -->|是| C{"是否重复命中"}
+    C -->|是| Z
+    C -->|否| D{"目标是否存活"}
+
+    D -->|否| Z
+    D -->|是| E{"弹反成功"}
+
+    E -->|是| F["弹反结算"]
+    E -->|否| G{"完美闪避成功"}
+
+    G -->|是| H["完美闪避结算"]
+    G -->|否| I{"普通无敌"}
+
+    I -->|是| J["免伤"]
+    I -->|否| K["格挡与伤害计算"]
+
+    K --> L["护盾、生命及削韧"]
+    L --> M{"是否死亡"}
+
+    M -->|是| N["死亡"]
+    M -->|否| O{"是否破韧"}
+
+    O -->|是| P["破韧受击"]
+    O -->|否| Q{"是否具有霸体"}
+
+    Q -->|是| R["承伤但维持动作"]
+    Q -->|否| S["普通受击"]
+```
+
+具体优先级由项目决定。例如不可弹反的抓取攻击、无视无敌攻击和特殊处决都可以拥有独立规则。
+
+## 20.2 简化的统一裁决代码
+
+```cpp
+FCombatHitResult UCombatResolver::ResolveHit(
+    const FAttackContext& Attack,
+    FDefenderContext& Defender)
+{
+    FCombatHitResult Result;
+
+    // 1. 校验攻击是否合法
+    if (!ValidateAttack(Attack, Defender))
+    {
+        return Result;
+    }
+
+    // 2. 检查重复命中
+    if (IsDuplicateHit(Attack, Defender))
+    {
+        return Result;
+    }
+
+    // 本例规定防御成功也消耗本段命中机会
+    RegisterHit(Attack, Defender);
+
+    // 3. 判断弹反
+    if (CheckParry(Attack, Defender))
+    {
+        return ResolveParry(Attack, Defender);
+    }
+
+    // 4. 判断完美闪避
+    if (CheckPerfectDodge(Attack, Defender))
+    {
+        return ResolvePerfectDodge(
+            Attack,
+            Defender);
+    }
+
+    // 5. 判断无敌
+    if (CheckInvincibility(Attack, Defender))
+    {
+        return Result;
+    }
+
+    // 6. 计算格挡结果
+    ResolveBlock(Attack, Defender, Result);
+
+    // 7. 应用伤害和削韧 GE
+    ApplyDamageAndPoiseEffects(
+        Attack,
+        Defender,
+        Result);
+
+    // 8. 根据最终属性判断受击类型
+    ResolveHitReaction(
+        Attack,
+        Defender,
+        Result);
+
+    // 9. 分发最终战斗事件
+    DispatchCombatResult(Result);
+
+    return Result;
+}
+```
+
+这种设计的好处是受击规则有统一入口，网络验证、战斗日志和自动化测试都更容易实现。
+
+---
+
+# 二十一、战斗系统数据驱动
+
+## 21.1 为什么商业游戏一定要考虑数据驱动？
+
+假设游戏存在：
+
+- 50 个角色。
+- 每个角色 10 个技能。
+- 每个技能 5 段攻击。
+- 每段攻击包含若干动画窗口和效果。
+
+如果每段伤害、每个窗口都写死在 C++ 中，策划每次修改都可能需要程序重新编译。
+
+因此应该将战斗规则参数配置化。
+
+---
+
+## 21.2 推荐的资源结构
+
+```mermaid
+flowchart TD
+    A["角色 PrimaryDataAsset"] --> B["属性配置"]
+    A --> C["技能集合 AbilitySet"]
+    A --> D["连招图"]
+
+    C --> E["技能定义 SkillDefinition"]
+
+    E --> F["动画资源"]
+    E --> G["攻击段配置"]
+    E --> H["冷却与消耗"]
+    E --> I["特效与音效"]
+
+    G --> J["攻击窗口"]
+    G --> K["伤害倍率"]
+    G --> L["削韧与受击"]
+    G --> M["碰撞形状"]
+```
+
+## 21.3 技能配置结构
+
+```cpp
+USTRUCT(BlueprintType)
+struct FAttackSegmentConfig
+{
+    GENERATED_BODY()
+
+    // 攻击段 ID
+    UPROPERTY(EditAnywhere)
+    int32 SegmentID = 0;
+
+    // 攻击判定开始时间
+    UPROPERTY(EditAnywhere)
+    int32 StartTick = 0;
+
+    // 攻击判定结束时间
+    UPROPERTY(EditAnywhere)
+    int32 EndTick = 0;
+
+    // 伤害倍率
+    UPROPERTY(EditAnywhere)
+    float DamageRate = 1.0f;
+
+    // 削韧值
+    UPROPERTY(EditAnywhere)
+    float PoiseDamage = 0.0f;
+
+    // 是否可弹反
+    UPROPERTY(EditAnywhere)
+    bool bCanBeParried = true;
+
+    // 是否可闪避
+    UPROPERTY(EditAnywhere)
+    bool bCanBeDodged = true;
+
+    // 命中硬直类型
+    UPROPERTY(EditAnywhere)
+    EHitReactionType HitReaction;
+
+    // 击退距离
+    UPROPERTY(EditAnywhere)
+    float KnockbackDistance = 0.0f;
+};
+```
+
+技能定义：
+
+```cpp
+UCLASS(BlueprintType)
+class USkillDefinition
+    : public UPrimaryDataAsset
+{
+    GENERATED_BODY()
+
+public:
+
+    // 技能逻辑 ID
+    UPROPERTY(EditAnywhere)
+    FGameplayTag SkillID;
+
+    // 技能 GA
+    UPROPERTY(EditAnywhere)
+    TSoftClassPtr<UGameplayAbility> AbilityClass;
+
+    // 技能动画
+    UPROPERTY(
+        EditAnywhere,
+        meta = (AssetBundles = "Combat"))
+    TSoftObjectPtr<UAnimMontage> Montage;
+
+    // 特效资源
+    UPROPERTY(
+        EditAnywhere,
+        meta = (AssetBundles = "VFX"))
+    TSoftObjectPtr<UNiagaraSystem> HitEffect;
+
+    // 攻击段数据
+    UPROPERTY(EditAnywhere)
+    TArray<FAttackSegmentConfig> AttackSegments;
+
+    // 技能消耗
+    UPROPERTY(EditAnywhere)
+    float StaminaCost = 0.0f;
+
+    // 技能冷却
+    UPROPERTY(EditAnywhere)
+    float Cooldown = 0.0f;
+};
+```
+
+---
+
+## 21.4 如何避免所有技能资源随配置一起加载？
+
+这是非常常见的项目面试问题。
+
+错误设计：
+
+```cpp
+UPROPERTY(EditAnywhere)
+TObjectPtr<UAnimMontage> AttackMontage;
+
+UPROPERTY(EditAnywhere)
+TObjectPtr<UNiagaraSystem> HitEffect;
+```
+
+这些是硬引用。
+
+如果大量技能配置被同时加载，可能沿着引用关系把大量动画、特效以及其他依赖资产加载到内存。
+
+推荐采用软引用：
+
+```cpp
+TSoftObjectPtr<UAnimMontage> AttackMontage;
+
+TSoftObjectPtr<UNiagaraSystem> HitEffect;
+
+TSoftClassPtr<UGameplayAbility> AbilityClass;
+```
+
+搭配 AssetManager 和 Asset Bundle 管理。
+
+Epic 的资产管理系统支持通过软引用和 `AssetBundles` 元数据，将次级资源按用途分组。[Epic Developer Community](https://dev.epicgames.com/documentation/en-us/unreal-engine/asset-management-in-unreal-engine?utm_source=chatgpt.com)
+
+资源加载时机可以设计为：
+
+| 时机 | 加载内容 |
+|---|---|
+| 游戏启动 | 基础标签、公共规则、配置索引 |
+| 进入角色选择 | 角色基础信息、头像 |
+| 编队完成 | 队伍角色技能、动画、主要特效 |
+| 进入关卡 | 怪物及 Boss 战斗资源 |
+| 接近 Boss 区域 | Boss 特殊技能、大型特效 |
+| 退出关卡 | 释放不再使用的资源引用 |
+
+另外，软引用只解决当前引用边的问题。如果 GA 蓝图、CDO、动画资源或其他依赖中仍然存在硬引用，依然可能间接提前加载资源。
+
+---
+
+## 21.5 热更新后的配置如何校验？
+
+推荐从四个方面进行校验。
+
+### 数据完整性
+
+- 技能 ID 是否重复。
+- 引用资源是否存在。
+- GameplayTag 是否已经注册。
+- 技能等级数据是否完整。
+- 数据版本是否匹配。
+
+### 战斗逻辑合法性
+
+- 攻击结束时间是否大于开始时间。
+- 攻击窗口是否超出动作长度。
+- 连招图是否存在无效目标节点。
+- 是否存在无法退出的动作状态。
+- 伤害倍率是否符合输入范围。
+- 是否存在零时间无限循环跳转。
+
+### 客户端与服务器一致性
+
+对参与战斗逻辑的配置建立版本号和内容摘要。
+
+```cpp
+struct FCombatConfigVersion
+{
+    uint32 SchemaVersion;
+
+    uint32 GameplayVersion;
+
+    FString ContentHash;
+};
+```
+
+客户端进入战斗前验证版本，服务器保留最终战斗裁决权。
+
+### 正在执行的技能如何处理热更新？
+
+推荐已开始的攻击继续使用其创建时绑定的配置版本，在安全边界切换新版本。
+
+否则可能出现攻击前摇使用旧动画长度，伤害判定却使用新窗口数据的问题。
+
+---
+
+# 二十二、GAS 网络预测底层源码
+
+这一部分是中高级 UE 战斗岗位非常重要的内容。
+
+## 22.1 为什么需要客户端预测？
+
+假设玩家网络 RTT 为 100 ms。
+
+如果所有操作都等待服务器确认：
+
+```mermaid
+sequenceDiagram
+    participant C as 客户端
+    participant S as 服务器
+
+    C->>S: 请求释放闪避
+    Note over C: 等待服务器
+    S->>S: 检查体力与状态
+    S-->>C: 允许闪避
+    C->>C: 开始播放闪避动画
+```
+
+玩家可能感受到大约一个 RTT 加上服务器调度、复制等额外延迟。
+
+对于动作游戏，这会严重影响操作体验。
+
+采用本地预测：
+
+```mermaid
+sequenceDiagram
+    participant C as 客户端
+    participant S as 服务器
+
+    C->>C: 立即预测闪避
+    C->>C: 播放动画与预测消耗
+    C->>S: 发送技能请求和 PredictionKey
+
+    S->>S: 校验体力、冷却、状态
+
+    alt 预测成功
+        S-->>C: 确认技能激活
+        S-->>C: 复制权威属性与预测确认
+        C->>C: 结束临时预测效果
+    else 预测失败
+        S-->>C: 拒绝技能激活
+        C->>C: 清理预测效果并校正
+    end
+```
+
+---
+
+## 22.2 GAS 四种网络执行策略
+
+| 策略 | 中文含义 | 使用场景 |
+|---|---|---|
+| `LocalOnly` | 仅本地执行 | 本地 UI 或特殊表现逻辑 |
+| `LocalPredicted` | 客户端预测，服务器验证 | 普攻、冲刺、闪避 |
+| `ServerOnly` | 仅服务器执行 | 权威伤害、服务器 AI 技能 |
+| `ServerInitiated` | 服务器发起，并在适用的拥有客户端执行 | 服务器驱动的角色技能 |
+
+例如：
+
+```cpp
+NetExecutionPolicy =
+    EGameplayAbilityNetExecutionPolicy::LocalPredicted;
+```
+
+还需要区分：
+
+- `NetExecutionPolicy` 决定技能在哪些端执行。
+- `ReplicationPolicy` 决定技能 UObject 实例相关复制行为。
+- ASC 的 `ReplicationMode` 决定 GameplayEffect 信息复制范围。
+
+三个概念不能混淆。
+
+---
+
+## 22.3 PredictionKey 是什么？
+
+PredictionKey（预测键）用于关联客户端发起的预测行为、服务器的处理以及后续可协调的预测副作用。
+
+可以简单理解为一次预测操作的关联编号。
+
+假设客户端执行闪避。
+
+```text
+PredictionKey = 101
+```
+
+这个预测操作产生：
+
+- 播放闪避动画。
+- 临时扣除体力。
+- 添加闪避状态。
+- 添加预测冷却。
+- 播放闪避特效。
+
+这些支持预测的副作用可以关联到同一个 PredictionKey。
+
+服务器处理请求后：
+
+- 接受该预测。
+- 或拒绝该预测。
+
+GAS 根据预测键进行确认、去重和清理。
+
+Epic 在 `FPredictionKey` 文档中详细描述了预测激活、属性增量预测、预测 GE、拒绝回调以及复制追赶机制。[Epic Developer Community](https://dev.epicgames.com/documentation/en-us/unreal-engine/API/Plugins/GameplayAbilities/FPredictionKey?utm_source=chatgpt.com)
+
+---
+
+## 22.4 LocalPredicted 技能完整调用链
+
+### 客户端
+
+```cpp
+TryActivateAbility()
+
+    -> InternalTryActivateAbility()
+
+        -> CanActivateAbility()
+
+        -> FScopedPredictionWindow
+
+        -> 生成 PredictionKey
+
+        -> CallServerTryActivateAbility()
+
+        -> CallActivateAbility()
+
+            -> PreActivate()
+
+            -> ActivateAbility()
+
+                -> CommitAbility()
+
+                -> 预测 Cost GE
+
+                -> 预测 Cooldown GE
+
+                -> 播放 Montage
+```
+
+### 服务器
+
+```cpp
+ServerTryActivateAbility_Implementation()
+
+    -> InternalServerTryActivateAbility()
+
+    -> 建立对应 PredictionKey 作用域
+
+    -> InternalTryActivateAbility()
+
+        -> CanActivateAbility()
+
+        -> 执行服务器技能逻辑
+
+    -> ClientActivateAbilitySucceed()
+
+    或
+
+    -> ClientActivateAbilityFailed()
+```
+
+### 客户端接收结果
+
+```cpp
+ClientActivateAbilitySucceed_Implementation()
+
+    -> 更新激活确认状态
+
+    -> 等待对应属性及预测键复制追赶
+```
+
+失败：
+
+```cpp
+ClientActivateAbilityFailed_Implementation()
+
+    -> 触发 PredictionKey 拒绝逻辑
+
+    -> 清理关联预测副作用
+
+    -> 结束相关预测技能
+```
+
+引擎中还存在 RPC 批处理、携带 GameplayEvent 的激活、不同网络角色等分支。上述是本地预测技能的主要理解路径。
+
+---
+
+## 22.5 GAS 如何回滚预测扣除的体力？
+
+这是 PredictionKey 原理中最值得理解的部分。
+
+假设初始体力为 100。
+
+闪避消耗 20。
+
+客户端立即显示 80。
+
+### 错误做法
+
+```cpp
+// 直接修改
+Stamina = 80;
+```
+
+如果服务器此时由于其他原因扣除了 10 点体力，客户端预测失败时应该回到多少？
+
+简单地恢复到 100 显然可能出错。
+
+### GAS 的处理思路
+
+预测的是一个属性变化量。
+
+\[
+CurrentValue=ServerBaseValue+PredictedModifier
+\]
+
+例如：
+
+\[
+100+(-20)=80
+\]
+
+GAS 对受支持的预测瞬时 GE，会在客户端将其作为可移除的临时持续修改来处理。
+
+这样可以保留独立的预测修改记录。
+
+| 阶段 | 服务器权威基础值 | 客户端预测修改 | 客户端显示 |
+|---|---:|---:|---:|
+| 初始 | 100 | 0 | 100 |
+| 本地闪避预测 | 100 | -20 | 80 |
+| 服务器拒绝闪避，另有消耗 | 90 | -20 | 暂时可能为 70 |
+| 清除被拒绝的预测 | 90 | 0 | 90 |
+
+如果服务器接受闪避，最终体力基础值变为 80，客户端对应的临时预测修改也会在确认追赶后被移除，最终显示 80。
+
+实际复制到达时序可能产生短暂中间状态，因此需要正确接入属性复制与预测协调机制。
+
+---
+
+## 22.6 为什么需要 GAMEPLAYATTRIBUTE_REPNOTIFY？
+
+```cpp
+void UCombatAttributeSet::OnRep_Stamina(
+    const FGameplayAttributeData& OldValue)
+{
+    GAMEPLAYATTRIBUTE_REPNOTIFY(
+        UCombatAttributeSet,
+        Stamina,
+        OldValue);
+}
+```
+
+复制注册：
+
+```cpp
+void UCombatAttributeSet::GetLifetimeReplicatedProps(
+    TArray<FLifetimeProperty>& OutLifetimeProps) const
+{
+    Super::GetLifetimeReplicatedProps(
+        OutLifetimeProps);
+
+    DOREPLIFETIME_CONDITION_NOTIFY(
+        UCombatAttributeSet,
+        Stamina,
+        COND_None,
+        REPNOTIFY_Always);
+}
+```
+
+作用包括：
+
+- 通知 ASC 属性基础数据已更新。
+- 协助维护属性聚合器的最终求值。
+- 处理存在预测 Modifier 的情况。
+- 使属性变化相关委托得到正确处理。
+
+为什么需要 `REPNOTIFY_Always`？
+
+假设客户端已经预测体力为 80，服务器复制来的体力也是 80。
+
+虽然显示数值相同，GAS 仍然需要处理权威属性更新以及预测效果的协调。
+
+这正是 Epic 的属性预测说明中强调的情况。[Epic Developer Community](https://dev.epicgames.com/documentation/en-us/unreal-engine/API/Plugins/GameplayAbilities/FPredictionKey?utm_source=chatgpt.com)
+
+---
+
+## 22.7 预测成功与 CaughtUp 有什么区别？
+
+这是非常高级的面试考点。
+
+### Succeed
+
+表示服务器接受了此次技能激活。
+
+### CaughtUp
+
+表示与该预测键关联的权威复制进度已经追赶到对应位置，客户端可以处理相关临时预测副作用的清理。
+
+例如：
+
+```mermaid
+sequenceDiagram
+    participant C as 客户端
+    participant S as 服务器
+
+    C->>S: 激活技能 Key 101
+    C->>C: 添加预测消耗
+
+    S->>S: 接受技能
+    S-->>C: ActivateAbilitySucceed
+
+    Note over C: 技能激活已确认
+    Note over C: 相关属性复制仍可能未到达
+
+    S-->>C: 权威属性与 GE 复制
+    S-->>C: PredictionKey 追赶
+
+    C->>C: 清除临时预测修改
+```
+
+激活成功 RPC 和属性复制可能在不同时间到达。
+
+如果一收到成功 RPC 就立刻移除全部预测效果，玩家可能看到体力先恢复，随后又被服务器扣除。
+
+---
+
+## 22.8 PredictionWindow 为什么不能一直使用？
+
+很多人会误以为：
+
+> 只要 GA 处于激活状态，它就能够一直预测。
+
+实际上，预测窗口具有作用域。
+
+例如：
+
+```cpp
+ActivateAbility()
+{
+    CommitAbility();
+
+    // 创建等待动画通知的任务
+    WaitForAttackNotify();
+}
+```
+
+经过 0.5 秒：
+
+```cpp
+OnAttackNotify()
+{
+    // 此处已经进入新的异步回调
+}
+```
+
+最初激活技能产生的预测作用域通常已经结束。
+
+虽然技能依然活跃，之前的激活预测键仍可用于标识该次技能执行，但不能据此假定现在所有新的副作用仍可预测。
+
+可以通过新的预测作用域处理适用的后续操作。
+
+```cpp
+FScopedPredictionWindow PredictionWindow(
+    ASC,
+    true);
+```
+
+不过仅仅在客户端创建新的预测窗口仍然不够，还需要通过合适的事件或 RPC 将新的预测键传递给服务器，并使服务器在对应作用域中执行相同逻辑。
+
+Epic 使用 `UAbilityTask_WaitInputRelease` 的输入释放回调解释了这种机制。[Epic Developer Community](https://dev.epicgames.com/documentation/en-us/unreal-engine/API/Plugins/GameplayAbilities/FPredictionKey?utm_source=chatgpt.com)
+
+---
+
+## 22.9 GAS 可以自动预测哪些内容？
+
+| 功能 | GAS 常规预测支持 |
+|---|---|
+| 技能激活 | 支持 |
+| 普通 Modifier 属性修改 | 支持 |
+| 可预测 GE 的标签变化 | 支持 |
+| GameplayCue | 支持部分预测与去重 |
+| 即时消耗 | 支持适用的 Modifier 形式 |
+| 技能冷却 | 支持，但需要考虑服务器时间差 |
+| ExecutionCalculation | 通常不支持默认预测 |
+| 周期性 GE 执行 | 不支持通用自动预测 |
+| 任意 GE 移除 | 不支持通用自动预测 |
+| 自定义 C++ 成员变化 | 不会自动回滚 |
+| 自定义连招图状态 | 不会自动回滚 |
+| 任意角色位置修改 | 不由 GAS 自动回滚 |
+| 敌人真实伤害和死亡 | 应由服务器决定 |
+
+这些预测能力边界在 GAS 的 `FPredictionKey` 文档中有明确说明。[Epic Developer Community](https://dev.epicgames.com/documentation/en-us/unreal-engine/API/Plugins/GameplayAbilities/FPredictionKey?utm_source=chatgpt.com)
+
+**PredictionKey 不能替代完整的游戏逻辑快照、回滚和重模拟系统。**
+
+---
+
+# 二十三、客户端攻击命中如何同步到服务器？
+
+## 23.1 常见的三种方案
+
+| 方案 | 原理 | 优点 | 缺点 |
+|---|---|---|---|
+| 服务器直接检测 | 服务器执行攻击轨迹查询 | 权威性强 | 服务器开销大，存在延迟 |
+| 客户端检测并上报 | 客户端上传候选命中 | 本地反馈快 | 需要服务器验证 |
+| 客户端预测与服务器回溯 | 上报命中时间和候选目标，服务器重建历史判定 | 兼顾手感与权威性 | 开发复杂度高 |
+
+动作游戏可以根据 PvE、PvP、合作玩法的重要性选择不同方案。
+
+---
+
+## 23.2 GAS TargetData 机制
+
+GAS 提供：
+
+```cpp
+FGameplayAbilityTargetDataHandle
+```
+
+可以用于传递技能目标信息。
+
+常见类型：
+
+```cpp
+FGameplayAbilityTargetData_SingleTargetHit
+```
+
+示例：
+
+```cpp
+FGameplayAbilityTargetDataHandle TargetData;
+
+// 创建单次命中数据
+auto* HitData =
+    new FGameplayAbilityTargetData_SingleTargetHit(Hit);
+
+TargetData.Add(HitData);
+```
+
+客户端向服务器发送：
+
+```cpp
+FScopedPredictionWindow ScopedPrediction(
+    ASC,
+    true);
+
+ASC->CallServerSetReplicatedTargetData(
+    CurrentSpecHandle,
+
+    // 当前 GA 激活时产生的预测键
+    CurrentActivationInfo.GetActivationPredictionKey(),
+
+    // 目标数据
+    TargetData,
+
+    // 额外应用标签
+    FGameplayTag(),
+
+    // 当前预测作用域的键
+    ASC->ScopedPredictionKey);
+```
+
+这里有两个容易混淆的预测键。
+
+| 参数 | 用途 |
+|---|---|
+| `AbilityOriginalPredictionKey` | 标识原始技能激活 |
+| `CurrentPredictionKey` | 标识当前发送目标数据的预测操作 |
+
+ASC 还提供 `AbilityTargetDataSetDelegate`、`CallReplicatedTargetDataDelegatesIfSet` 和 `ConsumeClientReplicatedTargetData` 等接口，支持接收、处理和清理目标数据。[Epic Developer Community](https://dev.epicgames.com/documentation/en-us/unreal-engine/API/Plugins/GameplayAbilities/UAbilitySystemComponent?utm_source=chatgpt.com)
+
+服务器接收路径可理解为：
+
+```cpp
+ServerSetReplicatedTargetData_Implementation()
+
+    -> 建立预测作用域
+
+    -> 查找对应的技能复制数据缓存
+
+    -> 保存 TargetData
+
+    -> 触发 TargetDataSetDelegate
+
+    -> 服务器验证
+
+    -> 执行战斗结算
+
+    -> ConsumeClientReplicatedTargetData()
+```
+
+正式项目还要处理：
+
+- TargetData 比服务器任务注册更早到达。
+- 技能已经取消。
+- 重复提交。
+- 同一技能包含多次攻击段。
+- 目标已经销毁。
+- 客户端提交的攻击时刻不合法。
+
+TargetData 提供数据传输机制，服务器仍然需要完成实际战斗校验。
+
+---
+
+# 二十四、服务器延迟补偿与历史碰撞回溯
+
+## 24.1 为什么需要历史回溯？
+
+假设玩家网络 RTT 为 100 ms，简化为单程 50 ms。
+
+| 时间 | 事件 |
+|---|---|
+| 1.000 秒 | 客户端看到攻击命中敌人 |
+| 1.050 秒 | 服务器收到攻击请求 |
+| 1.050 秒 | 敌人已经向旁边移动 |
+
+服务器直接使用收到消息时的敌人位置进行检测，可能认为攻击未命中。
+
+玩家就会感觉：
+
+> 我的刀明明砍到了敌人，为什么没有伤害？
+
+因此服务器可以保存最近一小段时间的战斗历史。
+
+---
+
+## 24.2 历史数据结构
+
+```cpp
+struct FCombatHistoryFrame
+{
+    // 服务器战斗时间
+    double ServerTime;
+
+    // 角色逻辑位置
+    FVector Location;
+
+    // 角色逻辑旋转
+    FQuat Rotation;
+
+    // 胶囊体数据
+    float CapsuleRadius;
+
+    float CapsuleHalfHeight;
+
+    // 重要受击碰撞体
+    TArray<FTransform> HitboxTransforms;
+
+    // 当前战斗动作
+    uint32 ActionInstanceID;
+
+    // 当前动作局部时间
+    float ActionTime;
+
+    // 历史防御状态
+    bool bInvincible;
+
+    bool bParryWindow;
+
+    bool bPerfectDodgeWindow;
+
+    bool bSuperArmor;
+};
+```
+
+历史记录通常使用环形缓冲区保存。
+
+例如：
+
+- 历史长度 300 ms。
+- 采样频率 30 Hz。
+- 大约需要 9 个采样间隔，再保留边界采样。
+
+这里的采样频率和历史长度应根据目标玩法、网络延迟以及服务器预算决定。
+
+---
+
+## 24.3 回溯位置插值
+
+假设服务器保存了两个时刻的数据。
+
+| 时刻 | 位置 |
+|---|---:|
+| 1.000 s | 100 cm |
+| 1.033 s | 133 cm |
+
+现在要查询 1.020 秒的位置。
+
+插值系数：
+
+\[
+\alpha=
+\frac{1.020-1.000}{1.033-1.000}
+\]
+
+\[
+\alpha\approx0.606
+\]
+
+插值：
+
+\[
+P=P_0+(P_1-P_0)\alpha
+\]
+
+位置约为：
+
+\[
+P=120\text{ cm}
+\]
+
+C++ 实现：
+
+```cpp
+const double Duration =
+    FrameB.ServerTime - FrameA.ServerTime;
+
+const float Alpha =
+    Duration > SMALL_NUMBER
+    ? FMath::Clamp(
+        static_cast<float>(
+            (QueryTime - FrameA.ServerTime) / Duration),
+        0.0f,
+        1.0f)
+    : 0.0f;
+
+FVector Location =
+    FMath::Lerp(
+        FrameA.Location,
+        FrameB.Location,
+        Alpha);
+
+FQuat Rotation =
+    FQuat::Slerp(
+        FrameA.Rotation,
+        FrameB.Rotation,
+        Alpha);
+```
+
+状态类数据不能直接做数值插值。
+
+例如无敌状态从 false 变化为 true，需要查询实际生效时刻和事件顺序。
+
+角色瞬移、重生、切换 Avatar 等离散变化也需要阻止跨边界插值。
+
+---
+
+## 24.4 为什么动作游戏不能只回溯位置？
+
+假设：
+
+- 客户端攻击命中时，敌人处于无敌状态。
+- 服务器收到攻击请求时，敌人的无敌已经结束。
+
+如果服务器只回溯位置，然后读取当前无敌状态，就可能错误地判定攻击有效。
+
+因此动作游戏通常还需要回溯参与裁决的状态。
+
+| 数据 | 是否可能需要回溯 |
+|---|---|
+| 角色位置 | 是 |
+| 角色朝向 | 是 |
+| 受击碰撞体 | 是 |
+| 攻击实例 | 是 |
+| 攻击窗口 | 是 |
+| 完美闪避窗口 | 是 |
+| 弹反状态 | 是 |
+| 无敌状态 | 是 |
+| 霸体状态 | 根据规则 |
+| 防御力与 Buff | 根据结算时机 |
+| 血量 | 根据回滚架构决定 |
+
+服务器需要限制客户端提交时间的有效范围，并结合服务器维护的时间同步、输入序号、攻击实例和网络延迟进行校验。
+
+对于迟到的闪避指令与已结算伤害，还需要明确采用何种冲突处理方式。例如短暂延迟提交伤害、允许有限回滚，或者规定以服务器事件顺序为准。
+
+单纯恢复历史碰撞体，并不能自动撤销之前已经触发的死亡、掉落或连锁技能。
+
+---
+
+# 二十五、GAS 预测与角色移动预测如何结合？
+
+这部分与 UE 的 CharacterMovementComponent 底层网络预测密切相关。
+
+## 25.1 两套预测系统
+
+| 系统 | 主要负责 |
+|---|---|
+| GAS PredictionKey | 技能激活、效果、属性和表现协调 |
+| CharacterMovementComponent | 角色移动、碰撞、服务器位置纠正与重放 |
+
+CMC 使用 `FSavedMove_Character` 记录未确认的移动，当服务器进行位置纠正时，可以重新模拟尚未确认的移动。[Epic Developer Community](https://dev.epicgames.com/documentation/en-us/unreal-engine/understanding-networked-movement-in-the-character-movement-component-for-unreal-engine?utm_source=chatgpt.com)
+
+两套系统具有不同的运行数据和确认机制。
+
+---
+
+## 25.2 一次闪避的完整预测流程
+
+```mermaid
+sequenceDiagram
+    participant P as 玩家输入
+    participant G as 客户端 GAS
+    participant M as 客户端移动组件
+    participant S as 服务器
+
+    P->>G: 输入闪避
+    G->>G: 预测激活闪避 GA
+    G->>G: 预测扣除体力
+    G->>M: 启动闪避位移
+    M->>M: 记录 SavedMove
+
+    G->>S: 闪避技能请求
+    M->>S: 移动数据
+
+    S->>S: 校验技能及移动
+
+    alt 合法
+        S-->>G: 确认闪避
+        S-->>M: 确认移动
+    else 失败
+        S-->>G: 拒绝技能
+        S-->>M: 位置纠正
+        M->>M: 重放后续移动
+    end
+```
+
+假设 GAS 拒绝了闪避：
+
+- 预测体力消耗需要清理。
+- 闪避状态需要结束。
+- 对应的 Root Motion Source 需要正确停止。
+- 闪避动画需要中断或混出。
+- 角色位置需要通过权威移动状态进行纠正。
+- 自定义无敌窗口也需要清理。
+
+只处理其中的部分步骤，仍然可能出现角色瞬移、体力恢复但闪避继续、无敌残留等问题。
+
+---
+
+## 25.3 逻辑位置与视觉位置不一致时，攻击检测用哪个？
+
+这是动作游戏网络同步中非常实际的问题。
+
+假设：
+
+| 数据 | 位置 |
+|---|---:|
+| 客户端预测位置 | 10 m |
+| 服务器权威位置 | 9.5 m |
+| 客户端纠正后的逻辑位置 | 9.5 m |
+| 当前正在平滑的视觉位置 | 9.9 m |
+
+推荐按照用途区分。
+
+| 功能 | 使用的位置 |
+|---|---|
+| 权威移动碰撞 | 逻辑位置 |
+| 服务器攻击裁决 | 权威逻辑位置或历史判定位置 |
+| 客户端本地攻击预表现 | 可参考视觉位置 |
+| 武器拖尾 | 视觉骨骼位置 |
+| 特效与音效 | 视觉位置 |
+| 延迟补偿 | 历史逻辑与判定体数据 |
+| 权威伤害 | 服务器最终裁决结果 |
+
+如果客户端使用视觉骨骼进行武器检测，而服务器使用纠正后的逻辑骨骼，则两者有可能出现命中差异。
+
+常见处理方法有：
+
+- 客户端先播放轻量命中反馈。
+- 服务器确认后再显示最终伤害。
+- 将视觉武器轨迹转换至逻辑角色空间。
+- 使用服务器维护的历史攻击体。
+- 对客户端合理误差设置受限容差。
+
+不能为了视觉平滑直接让服务器碰撞逻辑依赖客户端当前显示的 Mesh 位置。
+
+---
+
+# 二十六、服务器是否需要计算完整骨骼动画？
+
+这是非常高频的性能优化面试题。
+
+假设服务器有 100 个怪物，每个怪物 100 根骨骼。
+
+如果全部执行：
+
+- 动画蓝图更新。
+- 动画姿势求值。
+- 多层动画混合。
+- IK。
+- 骨骼 Transform 更新。
+- 武器 Socket 查询。
+- 每次攻击的多个 Sweep。
+
+服务器 CPU 成本可能非常高。
+
+## 26.1 服务器动画更新策略
+
+UE 提供了 `EVisibilityBasedAnimTickOption`。
+
+| 配置 | 含义 |
+|---|---|
+| `AlwaysTickPoseAndRefreshBones` | 始终更新动画并刷新骨骼 |
+| `AlwaysTickPose` | 始终更新姿势逻辑，未渲染时可能不刷新骨骼 Transform |
+| `OnlyTickMontagesWhenNotRendered` | 不可见时主要更新 Montage |
+| `OnlyTickPoseWhenRendered` | 渲染时才更新相关姿势 |
+
+部分新版本还提供不可见时更新 Montage 并在播放期间刷新骨骼的选项。[Epic Developer Community](https://dev.epicgames.com/documentation/en-us/unreal-engine/API/Runtime/Engine/EVisibilityBasedAnimTickOption?utm_source=chatgpt.com)
+
+如果 Dedicated Server 需要直接读取实时 Socket，通常就必须确保相关骨骼已经正确求值和刷新。
+
+只推进 Montage 时间，并不保证当前刀尖 Socket 已经更新。
+
+---
+
+## 26.2 商业项目常用优化方案
+
+### 方案一：完整骨骼判定
+
+适用于：
+
+- 核心 Boss。
+- 少量高精度 PvP 角色。
+- 需要精准头部、四肢判定的目标。
+
+优点是动画与碰撞一致性较好。
+
+缺点是计算开销大。
+
+### 方案二：离线烘焙武器轨迹
+
+提前在编辑器中采样动画武器位置。
+
+```cpp
+struct FBakedWeaponSample
+{
+    float Time;
+
+    FVector LocalBase;
+
+    FVector LocalMiddle;
+
+    FVector LocalTip;
+};
+```
+
+运行时：
+
+```cpp
+FVector WorldTip =
+    CharacterTransform.TransformPosition(
+        Sample.LocalTip);
+```
+
+这样服务器可以根据攻击时间轴与角色逻辑 Transform 恢复近似的世界武器轨迹。
+
+需要处理 Motion Warping、动态 IK、武器长度差异、骨骼混合以及动态朝向对轨迹的影响。
+
+### 方案三：逻辑攻击体
+
+| 技能类型 | 建议判定体 |
+|---|---|
+| 普通横斩 | 扇形或多个胶囊体 |
+| 直刺 | 胶囊扫掠 |
+| 大范围旋转 | 圆形或圆柱体 |
+| 下劈 | 盒体或胶囊体 |
+| 地面爆炸 | 球形或圆形范围 |
+| 激光 | 射线或胶囊体 |
+
+### 方案四：分级判定
+
+| 对象 | 判定精度 |
+|---|---|
+| 玩家近战 | 多点武器轨迹 |
+| 核心 Boss | 关键骨骼与专用判定体 |
+| 精英怪 | 烘焙攻击轨迹 |
+| 普通怪物 | 简单扇形或胶囊体 |
+| 大量远处怪物 | 降低更新频率及简化检测 |
+
+这种方案对大量怪物同屏的场景尤其重要。
+
+---
+
+# 二十七、战斗系统性能优化
+
+## 27.1 常见 CPU 性能瓶颈
+
+| 模块 | 常见问题 | 优化方案 |
+|---|---|---|
+| GAS | 大量技能实例创建 | 合理使用 InstancedPerActor |
+| GameplayEffect | 高频创建大量持续 GE | 合并效果、合理使用周期 |
+| 属性 | 重复触发聚合与委托 | 减少无效修改 |
+| 输入 | 每帧遍历所有技能 | 建立输入标签到 Handle 的索引 |
+| 动画 | 大量完整骨骼求值 | 动画预算、LOD、烘焙轨迹 |
+| 攻击检测 | 每个角色持续执行 Sweep | 仅在判定窗口开启 |
+| AI | 所有怪物高频决策 | 距离分级、事件驱动 |
+| 网络 | 高频 RPC 与 GameplayCue | 合理分组、降低冗余 |
+| 特效 | 大量 Niagara 实例 | 池化、预算、LOD |
+| UI | 所有属性每帧查询 | 属性变化委托驱动 |
+
+---
+
+## 27.2 输入索引优化
+
+不推荐每帧遍历所有技能。
+
+```cpp
+for (auto& Spec : ASC->GetActivatableAbilities())
+{
+    // 每帧查找标签
+}
+```
+
+可以在授予或移除技能时维护索引。
+
+```cpp
+TMap<
+    FGameplayTag,
+    TArray<FGameplayAbilitySpecHandle>
+> InputAbilityMap;
+```
+
+例如：
+
+```text
+Input.Attack
+    普攻 Handle
+    空中攻击 Handle
+    闪避反击 Handle
+
+Input.Dodge
+    闪避 Handle
+```
+
+有输入时只查询候选技能，再进行激活条件和优先级判断。
+
+---
+
+## 27.3 为什么战斗系统应尽量使用事件驱动？
+
+不推荐：
+
+```cpp
+void UCombatComponent::TickComponent(...)
+{
+    CheckDeath();
+
+    CheckStun();
+
+    CheckAllBuffs();
+
+    CheckAllAbilities();
+
+    CheckAllAttributes();
+}
+```
+
+可以监听标签变化：
+
+```cpp
+ASC->RegisterGameplayTagEvent(
+    TAG_State_Control_Stun,
+    EGameplayTagEventType::NewOrRemoved)
+.AddUObject(
+    this,
+    &ThisClass::OnStunChanged);
+```
+
+监听生命值变化：
+
+```cpp
+ASC->GetGameplayAttributeValueChangeDelegate(
+    UCombatAttributeSet::GetHealthAttribute())
+.AddUObject(
+    this,
+    &ThisClass::OnHealthChanged);
+```
+
+保留真正需要时间推进的逻辑，例如：
+
+- 攻击窗口。
+- 位移。
+- 武器轨迹。
+- 持续技能。
+- 输入时效。
+- 战斗历史记录。
+
+---
+
+## 27.4 ASC 的三种 GE 复制模式
+
+| 模式 | 特点 | 推荐对象 |
+|---|---|---|
+| Full | 向相关接收端复制完整 GE 信息 | 特殊需要完整效果信息的角色 |
+| Mixed | 拥有者接收完整 GE 信息，模拟代理接收精简信息 | 玩家角色 |
+| Minimal | 复制最少的 GE 信息 | 大量 AI 怪物 |
+
+这是 GameplayEffect 复制范围的策略。[Epic Developer Community](https://dev.epicgames.com/documentation/en-us/unreal-engine/API/Plugins/GameplayAbilities/EGameplayEffectReplicationMode?utm_source=chatgpt.com)
+
+```cpp
+// 玩家
+ASC->SetReplicationMode(
+    EGameplayEffectReplicationMode::Mixed);
+
+// AI
+ASC->SetReplicationMode(
+    EGameplayEffectReplicationMode::Minimal);
+```
+
+需要注意，AttributeSet 的属性仍有各自的复制设置。
+
+设置 Minimal 并不意味着所有属性、标签、表现和 Actor 网络开销全部消失。
+
+---
+
+# 二十八、推荐的商业项目代码目录
+
+```text
+Source/
+└── Game/
+    └── Combat/
+        ├── AbilitySystem/
+        │   ├── MyAbilitySystemComponent
+        │   ├── MyGameplayAbility
+        │   ├── MyGameplayEffectContext
+        │   └── MyAbilitySet
+        │
+        ├── Abilities/
+        │   ├── GA_NormalAttack
+        │   ├── GA_HeavyAttack
+        │   ├── GA_Dodge
+        │   ├── GA_Parry
+        │   ├── GA_HitReaction
+        │   └── GA_Death
+        │
+        ├── Attributes/
+        │   ├── CombatAttributeSet
+        │   └── ResourceAttributeSet
+        │
+        ├── Effects/
+        │   ├── DamageExecutionCalculation
+        │   ├── HealExecutionCalculation
+        │   └── DamageMagnitudeCalculation
+        │
+        ├── Components/
+        │   ├── CombatComponent
+        │   ├── CombatInputBufferComponent
+        │   ├── WeaponTraceComponent
+        │   ├── HitReactionComponent
+        │   └── CombatHistoryComponent
+        │
+        ├── Combo/
+        │   ├── ComboGraph
+        │   ├── ComboNode
+        │   ├── ComboTransition
+        │   └── ComboRuntime
+        │
+        ├── Rules/
+        │   ├── CombatResolver
+        │   ├── HitValidation
+        │   ├── ParryResolver
+        │   └── DodgeResolver
+        │
+        ├── Animation/
+        │   ├── ANS_AttackWindow
+        │   ├── ANS_CancelWindow
+        │   └── ANS_ComboWindow
+        │
+        ├── Data/
+        │   ├── SkillDefinition
+        │   ├── CharacterDefinition
+        │   └── AttackSegmentConfig
+        │
+        └── Network/
+            ├── CombatPrediction
+            ├── CombatTargetData
+            └── CombatRewind
+```
+
+推荐将通用战斗规则尽可能设计成独立、可测试的 C++ 逻辑。
+
+例如：
+
+```cpp
+ResolveHit(...);
+
+FindBestTransition(...);
+
+CalculateDamage(...);
+
+CheckParry(...);
+
+IsWindowActive(...);
+```
+
+这些函数在明确输入数据后，可以尽量减少对 World、Actor、动画系统和具体关卡对象的依赖。
+
+这样有利于：
+
+- 独立自动化测试。
+- 客户端与服务器共用规则。
+- 战斗回放。
+- 数值批量验证。
+- 战斗问题复现。
+- 预测失败原因分析。
+
+---
+
+# 二十九、完整实战案例
+
+现在将前面所有机制串联起来。
+
+假设玩家正在攻击 Boss，玩家提前按下普攻第二段，同时 Boss 开始反击。
+
+## 29.1 普攻阶段
+
+玩家按下普通攻击。
+
+```cpp
+EnhancedInput
+    -> CombatInputComponent
+    -> CombatComponent
+    -> ASC::TryActivateAbility
+    -> GA_NormalAttack
+    -> CommitAbility
+    -> PlayMontageAndWait
+```
+
+客户端创建：
+
+```text
+PredictionKey = 101
+AttackInstanceID = 5001
+ComboNode = A1
+```
+
+服务器校验：
+
+- 当前角色是否存活。
+- 技能是否已授予。
+- 当前是否允许攻击。
+- 是否存在冷却。
+- 当前武器和角色是否合法。
+
+---
+
+## 29.2 连招输入阶段
+
+第 12 步，玩家再次按下普通攻击。
+
+```text
+InputSequence = 2002
+InputTag = Input.Attack
+PressTick = 12
+ExpireTick = 21
+```
+
+第 18 步，连招窗口开放。
+
+```text
+A1 -> A2
+```
+
+成功切换到普通攻击第二段。
+
+---
+
+## 29.3 Boss 反击阶段
+
+假设另一条分支中，玩家从第一段攻击取消进入闪避。
+
+第 20 步闪避开始。
+
+```text
+PredictionKey = 102
+DodgeInstanceID = 6001
+```
+
+无敌窗口：
+
+```text
+[21,31)
+```
+
+完美闪避窗口：
+
+```text
+[22,26)
+```
+
+Boss 在第 24 步命中。
+
+服务器读取对应时刻的攻击实例和玩家防御状态。
+
+```cpp
+24 >= 22 && 24 < 26
+```
+
+因此判定完美闪避成功。
+
+服务器：
+
+- 阻止 Boss 本段伤害。
+- 标记该段攻击已经结算。
+- 给玩家添加反击窗口。
+- 应用对应的资源奖励。
+- 通知其他客户端播放表现。
+
+---
+
+## 29.4 如果玩家没有闪避成功
+
+假设玩家拥有：
+
+```text
+生命值 1200
+护盾 200
+韧性 50
+霸体有效
+```
+
+Boss 造成：
+
+```text
+最终伤害 1000
+削韧 30
+```
+
+结算结果：
+
+\[
+Shield=200-200=0
+\]
+
+\[
+Health=1200-(1000-200)=400
+\]
+
+\[
+Poise=50-30=20
+\]
+
+最终：
+
+| 属性 | 结果 |
+|---|---:|
+| 剩余生命 | 400 |
+| 剩余护盾 | 0 |
+| 剩余韧性 | 20 |
+| 是否死亡 | 否 |
+| 是否破韧 | 否 |
+| 是否打断当前技能 | 否 |
+
+如果又受到一次 30 点削韧的攻击：
+
+\[
+Poise=\max(0,20-30)=0
+\]
+
+此时触发破韧，取消允许被打断的技能，执行破韧受击。
+
+这也是配套 C++ 代码中的实际测试场景之一。
+
+---
+
+# 三十、UE5 战斗系统高频面试题及详细答案
+
+下面精选 25 道更适合中高级 UE 动作游戏客户端岗位的面试问题。
+
+---
+
+## 面试题 1：请介绍一下你会如何设计一个动作游戏战斗系统？
+
+**参考回答**
+
+我会将战斗系统分为输入、决策、执行、结算和表现几个模块。
+
+输入层使用 Enhanced Input 和输入缓存。决策层通过连招图、取消窗口和 GameplayTag 判断动作是否允许执行。
+
+执行层使用 GAS 的 GameplayAbility、AbilityTask、Montage 和 CharacterMovementComponent，处理技能生命周期和角色移动。
+
+攻击检测使用多点 Sweep 或预烘焙攻击轨迹。
+
+战斗结算层统一处理命中去重、弹反、完美闪避、伤害、削韧和死亡。
+
+属性与持续效果由 GameplayEffect 和 AttributeSet 管理，表现层通过 GameplayCue、动画、音效和镜头模块完成。
+
+多人游戏采用客户端预测加服务器权威裁决，移动使用 CMC 的预测与重放机制，技能使用 GAS PredictionKey，必要时增加历史攻击判定回溯。
+
+---
+
+## 面试题 2：为什么选择 GAS？
+
+**参考回答**
+
+GAS 提供了比较成熟的技能生命周期、技能授予、属性修改、标签管理、持续效果和网络预测机制。
+
+能够减少重复开发底层框架的工作量，尤其适合技能数量多、Buff 复杂、存在多人同步需求的游戏。
+
+对于动作游戏特有的输入缓存、连招、取消、拼刀、削韧和历史判定，我会在 GAS 基础上进行扩展。
+
+---
+
+## 面试题 3：AbilitySpec 和 GameplayAbility 有什么区别？
+
+**参考回答**
+
+GameplayAbility 定义技能的执行逻辑。
+
+AbilitySpec 表示某个 ASC 获得了该技能，包含技能等级、句柄、来源对象、输入状态、活跃计数和实例引用等。
+
+Spec 的 Ability 字段指向技能 CDO。
+
+实际执行时根据实例化策略使用对应的技能实例。
+
+---
+
+## 面试题 4：为什么不能直接修改 Spec.Ability 中的运行数据？
+
+**参考回答**
+
+因为它通常指向共享 CDO。
+
+如果将连招段数、当前目标、已命中列表保存在 CDO 中，多个角色可能相互污染数据。
+
+运行状态应该保存在技能实例或独立的战斗运行时数据结构中。
+
+---
+
+## 面试题 5：为什么使用 InstancedPerActor？
+
+**参考回答**
+
+高频技能频繁执行，如果每次都创建技能 UObject，会增加对象分配、初始化和 GC 成本。
+
+InstancedPerActor 可以复用实例，同时保存当前技能的执行数据。
+
+其代价是必须正确清理旧状态，处理重复激活、异步回调和任务生命周期。
+
+---
+
+## 面试题 6：CanActivateAbility 和 CommitAbility 有什么区别？
+
+**参考回答**
+
+CanActivateAbility 是激活前的条件检查。
+
+CommitAbility 是实际提交技能消耗和冷却的阶段，内部会重新检查资源和冷却。
+
+这两个阶段分离，是为了支持蓄力、选择目标、施法前摇等需要延迟提交的技能。
+
+---
+
+## 面试题 7：技能执行完成后为什么必须调用 EndAbility？
+
+**参考回答**
+
+因为 GAS 需要通过结束流程清理活跃状态、技能任务、激活期间获得的标签、技能阻止关系以及相应的执行记录。
+
+如果没有正确结束，可能出现：
+
+- 技能一直处于激活状态。
+- 后续技能无法释放。
+- 角色一直处于攻击状态。
+- AbilityTask 持续存在。
+- 输入、取消关系或预测状态异常。
+
+---
+
+## 面试题 8：如何设计技能互斥机制？
+
+**参考回答**
+
+基础互斥通过 GameplayTag 实现。
+
+使用 ActivationBlockedTags 检查角色禁止状态，使用 BlockAbilitiesWithTag 阻止其他技能，使用 CancelAbilitiesWithTag 取消正在执行的技能。
+
+对于动作取消，再额外增加随时间变化的取消窗口、动作优先级和连招转换条件。
+
+---
+
+## 面试题 9：GameplayTag 为什么使用计数？
+
+**参考回答**
+
+同一个状态可能由多个技能或 Buff 同时提供。
+
+通过引用计数管理状态，可以保证只有所有来源都移除后，该状态才真正失效。
+
+例如两个霸体效果同时生效，其中一个结束时角色仍然具有霸体。
+
+---
+
+## 面试题 10：动作游戏为什么需要输入缓存？
+
+**参考回答**
+
+玩家的输入时机不一定恰好落在允许执行动作的窗口内。
+
+输入缓存可以在一定时间内保留提前输入，等窗口开启后再执行，提高连招和闪避的操作容错率。
+
+缓存指令需要包含输入时间、过期时间、输入序号、所属动作版本等信息，并且只能成功消费一次。
+
+---
+
+## 面试题 11：如何解决低帧率导致连招窗口漏判？
+
+**参考回答**
+
+不能只判断当前帧时间点是否处于窗口内。
+
+应该判断上一帧到当前帧的时间区间是否经过窗口，或者使用固定战斗逻辑步、事件时间轴的方式依次处理跨越的关键事件。
+
+这样即使画面卡顿跳过整个窗口，也能正确处理之前缓存的输入。
+
+---
+
+## 面试题 12：连招系统为什么使用图结构？
+
+**参考回答**
+
+因为连招存在多个分支，包括普通攻击、重击、空中派生、命中派生、闪避取消和特殊反击。
+
+使用图结构后，节点负责描述动作，边负责描述输入、时间、优先级和标签条件。
+
+新增连招可以通过配置新的节点与转换关系实现，减少硬编码分支。
+
+---
+
+## 面试题 13：如何实现攻击过程中闪避取消？
+
+**参考回答**
+
+攻击技能在指定时间开放 `Window.Cancel.Dodge`。
+
+闪避技能在激活检查中判断，如果当前正在攻击，就必须拥有这个窗口或满足对应的取消条件。
+
+激活成功后，通过 GAS 的取消关系中止攻击技能，并在攻击的 EndAbility 中关闭攻击检测和相关窗口。
+
+客户端可以预测闪避，服务器使用相同规则校验。
+
+---
+
+## 面试题 14：为什么武器使用 Sweep 而不用普通 Overlap？
+
+**参考回答**
+
+高速武器在两帧之间可能直接穿过目标，而两个离散采样时刻都没有发生重叠。
+
+Sweep 检测上一帧到当前帧的运动路径，可以显著减少漏判。
+
+旋转武器还需要多点采样或旋转子步来逼近真实圆弧。
+
+---
+
+## 面试题 15：如何实现多段攻击但防止重复伤害？
+
+**参考回答**
+
+使用攻击实例 ID、伤害段 ID 和目标 ID 组成命中去重键。
+
+同一个攻击实例的同一个伤害段，对同一个目标只能结算一次。
+
+新的伤害段可以再次命中。
+
+如果技能允许固定时间间隔的持续攻击，则额外记录每个目标的下一次允许命中时间。
+
+---
+
+## 面试题 16：BaseValue 和 CurrentValue 有什么区别？
+
+**参考回答**
+
+BaseValue 是属性基础值，CurrentValue 是基础值经过当前生效的属性修改项聚合后的结果。
+
+瞬时伤害、永久成长一般影响基础值，持续 Buff 通常以 Modifier 形式影响当前值。
+
+Buff 移除时由聚合器重新计算最终属性。
+
+---
+
+## 面试题 17：MMC 和 ExecutionCalculation 有什么区别？
+
+MMC 即 `UGameplayModMagnitudeCalculation`。
+
+| 对比项 | MMC | ExecutionCalculation |
+|---|---|---|
+| 核心用途 | 计算单个 Modifier 的幅度 | 执行复杂效果计算 |
+| 输出 | 一个数值 | 可以输出多个属性修改 |
+| 典型场景 | 攻击力加成、消耗量 | 伤害、护盾、削韧 |
+| 客户端预测 | 符合条件时可以参与预测 | 默认不支持通用预测 |
+| 复杂程度 | 较低 | 较高 |
+
+**参考回答**
+
+简单的属性倍率计算可以使用 MMC。
+
+复杂伤害涉及攻击、防御、暴击、多个属性输出和特殊条件时，适合使用 ExecutionCalculation，并在服务器完成权威结算。
+
+---
+
+## 面试题 18：伤害计算为什么使用 Meta Attribute？
+
+**参考回答**
+
+IncomingDamage 可以作为伤害公式和生命值修改之间的中间数据。
+
+计算模块只负责输出伤害，属性结算层统一处理护盾、免死、锁血、实际生命损失、死亡和伤害统计。
+
+这样可以避免不同技能各自重复实现扣血逻辑。
+
+---
+
+## 面试题 19：霸体和韧性如何设计？
+
+**参考回答**
+
+霸体可以通过 GameplayTag 表达抵抗普通硬直的状态。
+
+韧性通过 AttributeSet 保存连续数值，每个技能拥有对应削韧值。
+
+攻击命中后先结算伤害和削韧，再根据韧性是否首次降到零、攻击类型和霸体等级决定是否打断当前动作。
+
+死亡和特殊强制控制需要有明确的更高优先级。
+
+---
+
+## 面试题 20：完美闪避如何实现？
+
+**参考回答**
+
+闪避动作中分别定义普通无敌窗口和较短的完美闪避窗口。
+
+当敌人的有效攻击接触角色时，检查接触时刻是否处于完美闪避窗口，以及该攻击是否允许闪避。
+
+成功后阻止伤害，触发闪避反击、慢动作和资源奖励，同时使用闪避实例 ID 限制重复触发。
+
+多人模式下需要服务器验证对应时刻的防御状态。
+
+---
+
+## 面试题 21：PredictionKey 的底层作用是什么？
+
+**参考回答**
+
+PredictionKey 用于将客户端的一次预测操作与服务器执行结果，以及支持预测的 GE、属性和表现副作用关联起来。
+
+服务器拒绝激活时，通过预测拒绝委托清理对应的临时效果。
+
+服务器接受激活后，客户端等待权威属性及预测复制追赶，再清理临时预测数据，避免效果重复应用。
+
+---
+
+## 面试题 22：为什么 GAS 预测瞬时属性变化时要使用临时持续效果？
+
+**参考回答**
+
+如果直接修改基础值，预测失败时很难区分哪些数值来自服务器，哪些来自客户端预测。
+
+GAS 会把受支持的瞬时预测修改作为可撤销的临时 Modifier 处理。
+
+当服务器状态到达时，移除相应预测 Modifier，就能够重新得到正确的属性结果。
+
+---
+
+## 面试题 23：GAS 预测和 CharacterMovement 预测有什么区别？
+
+**参考回答**
+
+GAS 主要处理技能激活和效果预测，通过 PredictionKey 协调预测副作用。
+
+CharacterMovement 主要处理角色移动，通过 SavedMove 保存历史输入和移动状态，在服务器纠正后重新执行未确认移动。
+
+闪避、突进等技能需要两套机制协同工作。
+
+---
+
+## 面试题 24：多人动作游戏如何解决客户端命中但服务器未命中的问题？
+
+**参考回答**
+
+客户端可以先执行本地攻击检测并播放预测表现，然后上传技能实例、攻击段、目标和时间信息。
+
+服务器校验攻击是否合法，并根据历史记录恢复相应时刻的角色位置、攻击窗口、受击碰撞体以及闪避、无敌、弹反等状态。
+
+最终由服务器决定伤害与受击。
+
+对于误差较大的情况，需要正确撤销或调整客户端预测表现。
+
+---
+
+## 面试题 25：服务器如何降低大量怪物的战斗开销？
+
+**参考回答**
+
+首先通过 Unreal Insights 确认性能瓶颈。
+
+动画侧采用更新降频、LOD、关键骨骼和烘焙轨迹，避免无必要的完整骨骼求值。
+
+攻击检测仅在有效窗口开启，通过空间筛选和简单碰撞体减少查询数量。
+
+GAS 侧减少高频技能实例创建和冗余 GE，AI 使用合适的 Minimal 复制模式。
+
+输入、属性和状态变化尽量采用事件驱动，大量低重要性的怪物可以使用更轻量的战斗逻辑和分级更新策略。
+
+---
+
+# 三十一、建议重点阅读的 GAS 源码
+
+如果你的目标是应聘中高级 UE 游戏客户端开发，建议按照以下顺序阅读源码。
+
+| 顺序 | 核心函数或结构 | 重点理解 |
+|---:|---|---|
+| 1 | `FGameplayAbilitySpec` | CDO、实例和授予记录 |
+| 2 | `GiveAbility` | 技能授予、列表锁和增量复制 |
+| 3 | `TryActivateAbility` | 网络角色与激活分流 |
+| 4 | `InternalTryActivateAbility` | 实例化、预测、技能激活 |
+| 5 | `CanActivateAbility` | 冷却、消耗、标签 |
+| 6 | `PreActivate` | 激活状态与技能互斥 |
+| 7 | `CommitAbility` | 消耗及冷却提交 |
+| 8 | `EndAbility` | 生命周期与清理 |
+| 9 | `ApplyGameplayEffectSpecToSelf` | GE 应用路径 |
+| 10 | `ExecuteActiveEffectsFrom` | 效果执行与属性修改 |
+| 11 | `InternalExecuteMod` | AttributeSet 修改流程 |
+| 12 | `FAggregator::Evaluate` | 属性最终求值 |
+| 13 | `FPredictionKey` | 预测关联与确认 |
+| 14 | `FScopedPredictionWindow` | 预测作用域 |
+| 15 | `ServerSetReplicatedTargetData` | 技能目标数据同步 |
+
+推荐结合以下 Epic 官方资料阅读。
+
+- [Gameplay Ability System 官方总览](https://dev.epicgames.com/documentation/en-us/unreal-engine/gameplay-ability-system-for-unreal-engine)
+- [Lyra 战斗技能系统架构](https://dev.epicgames.com/documentation/en-us/unreal-engine/abilities-in-lyra-in-unreal-engine)
+- [UAbilitySystemComponent 源码接口](https://dev.epicgames.com/documentation/en-us/unreal-engine/API/Plugins/GameplayAbilities/UAbilitySystemComponent)
+- [FGameplayAbilitySpec 数据结构](https://dev.epicgames.com/documentation/en-us/unreal-engine/API/Plugins/GameplayAbilities/FGameplayAbilitySpec)
+- [FPredictionKey 预测机制详解](https://dev.epicgames.com/documentation/en-us/unreal-engine/API/Plugins/GameplayAbilities/FPredictionKey)
+- [CharacterMovement 网络移动机制](https://dev.epicgames.com/documentation/en-us/unreal-engine/understanding-networked-movement-in-the-character-movement-component-for-unreal-engine)
+
+---
+
+# 三十二、最后总结
+
+对于鸣潮类商业动作游戏，我认为最值得深入掌握的是下面八个核心技术方向。
+
+| 核心方向 | 真正需要掌握的内容 |
+|---|---|
+| GAS 底层 | 技能授予、实例化、激活、提交、取消、结束 |
+| 动作决策 | 输入缓存、连招图、取消窗口、动作优先级 |
+| 动画系统 | Montage、Notify、Slot、Root Motion、Motion Warping |
+| 攻击检测 | 连续扫掠、旋转采样、命中去重、攻击时间轴 |
+| 数值系统 | GE、Aggregator、属性捕获、伤害计算 |
+| 战斗裁决 | 霸体、削韧、受击、弹反、完美闪避 |
+| 网络同步 | PredictionKey、SavedMove、历史回溯、服务器校验 |
+| 工程架构 | 数据驱动、资源管理、性能优化、自动化测试 |
+
+**一个优秀动作游戏战斗系统最重要的能力，是保证同一次输入、同一次攻击、同一次命中，在技能、动画、移动、数值和网络系统中具有一致且可追踪的含义。**
+
+这也是中高级战斗客户端开发岗位与只会使用 GAS 基础 API 的开发者之间最值得关注的能力差距。
