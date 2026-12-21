@@ -1,1668 +1,1382 @@
-可以把 **Early-Z（提前深度测试）** 和你说的 **Normal Z** 理解成：
+# 一、什么是 Early-Z 和 Normal Z？
 
-- **Normal Z / 普通深度测试**：先执行像素着色器（Pixel Shader / Fragment Shader），再进行深度测试。
-- **Early-Z / 提前深度测试**：尽量把深度测试提前，在执行像素着色器之前，就把被挡住的像素剔除掉。
+Early-Z（提前深度测试）和 Normal Z（常规深度测试，也称 Late-Z，延迟深度测试）是 GPU 在渲染过程中进行深度测试的两种执行方式。
 
-它们最核心的区别就是：
+它们的核心区别在于**深度测试发生在片元着色器执行之前，还是执行之后**。
 
-> **深度测试发生在像素着色器之前，还是之后。**
+- **Normal Z**：先执行片元着色器，再进行深度测试，如果测试失败，之前计算的颜色结果就浪费了。
+- **Early-Z**：先进行深度测试，如果测试失败，就可以直接跳过对应的片元着色计算。
 
-这会直接影响 **Overdraw（重复绘制）**、像素着色器开销、透明物体处理，以及某些 Shader 功能能不能正常工作。
+Early-Z 的主要目的就是减少 **Overdraw（过度绘制）** 带来的性能消耗。[Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/sm5-attributes-earlydepthstencil?utm_source=chatgpt.com)
+
+> 注意，在讨论深度值的映射方式时，Normal Z 也可能指与 Reversed-Z（反向深度）相对应的传统深度。本篇按照渲染管线执行顺序来讲解，Normal Z 指 Late-Z。
 
 ---
 
-# 一、先理解普通的 Z-Test 是什么
+# 二、理解深度测试之前的基础知识
 
-现代 3D 渲染中，每个像素除了颜色以外，一般还会保存一个：
+## 2.1 什么是深度缓冲区（Depth Buffer）
 
-**Depth Buffer（深度缓冲 / Z-Buffer）**
+深度缓冲区又称 Z-Buffer，用于记录屏幕各个采样位置当前通过深度测试并写入的深度值。
 
-里面记录：
+假设游戏场景中有以下三个物体。
 
-> 当前这个屏幕像素位置，离摄像机最近的物体深度。
+| 物体 | 距离摄像机 | 假设深度值 |
+|---|---:|---:|
+| 墙壁 | 2 米 | 0.2 |
+| 角色 | 5 米 | 0.5 |
+| 地形 | 8 米 | 0.8 |
 
-假设摄像机看到两个物体：
+为了方便理解，暂时采用传统深度映射。
 
-```
-摄像机
+- 深度值越小，距离摄像机越近。
+- 深度值越大，距离摄像机越远。
+- 深度缓冲区初始值为 1.0。
+- 深度比较方式为 Less（小于）。
 
-   A           B
-   ↓           ↓
-距离 5        距离 10
+实际透视投影产生的深度值通常是非线性的，这里的数值仅用于演示。
 
-────────── 屏幕
-```
+当墙壁、角色、地形同时覆盖屏幕上的同一个像素位置时，最终应该显示墙壁。
 
-A 挡住了 B。
+GPU 就是通过深度测试来解决这种遮挡关系。
 
-如果某个像素：
+## 2.2 深度测试的基本原理
 
-```
-DepthBuffer = 5
-```
+假设当前深度缓冲区中已经保存了墙壁的深度值 0.2。
 
-后来 B 想画进来：
+现在准备渲染角色，其深度值为 0.5。
 
-```
-B.depth = 10
-```
+```cpp
+// 当前准备绘制的角色片元深度
+float CurrentDepth = 0.5f;
 
-进行深度测试：
+// 深度缓冲区中已经保存的墙壁深度
+float BufferDepth = 0.2f;
 
-```
-if (B.depth < DepthBuffer)
+// 执行深度测试
+if (CurrentDepth < BufferDepth)
 {
-    // 更靠近摄像机
-    DrawPixel();
+    // 当前片元更加靠近摄像机
+    // 深度测试通过，允许写入颜色
+
+    ColorBuffer[x][y] = CurrentColor;
+
+    // 开启深度写入时，更新深度缓冲区
+    DepthBuffer[x][y] = CurrentDepth;
 }
 else
 {
-    // 被挡住
-    DiscardPixel();
+    // 当前片元被遮挡
+    // 深度测试失败，放弃颜色输出
 }
 ```
 
-于是 B 被丢弃。
+由于：
 
-这就是：
+\[
+0.5 > 0.2
+\]
 
-**Depth Test / Z-Test（深度测试）**
+所以角色片元被墙壁遮挡，深度测试失败。
 
----
+这里就产生了一个值得思考的问题。
 
-# 二、Normal Z：传统/普通深度测试流程
+**既然角色已经被墙壁挡住了，还有必要计算角色的纹理、法线、光照、阴影等信息吗？**
 
-这里的 Normal Z 可以理解成：
-
-**Late-Z / 普通 Z-Test**
-
-流程大致是：
-
-```
-顶点阶段
-    ↓
-光栅化 Rasterization
-    ↓
-Pixel Shader
-    ↓
-Depth Test
-    ↓
-写入颜色
-```
-
-即：
-
-```
-Pixel Shader
-先计算颜色
-
-然后
-
-Z-Test
-判断这个像素到底能不能看见
-```
-
-问题就来了。
-
-例如场景中：
-
-```
-墙
-│
-│    敌人
-│    模型
-│
-摄像机
-```
-
-敌人完全被墙挡住。
-
-GPU 如果使用普通流程：
-
-```
-敌人的 Pixel Shader
-↓
-计算光照
-↓
-采样纹理
-↓
-计算法线
-↓
-计算阴影
-↓
-计算 PBR
-↓
-计算完毕
-↓
-Depth Test
-↓
-发现：
-
-“哦，原来被墙挡住了。”
-
-↓
-全部结果丢弃
-```
-
-前面的 Shader 计算就全部浪费了。
+这就是 Early-Z 要解决的问题。
 
 ---
 
-# 三、Early-Z 是什么
+## 2.3 深度测试和深度写入的区别
 
-Early-Z：
+这是理解 Early-Z 非常重要的一个知识点。
 
-**Early Depth Test（提前深度测试）**
-
-就是把：
-
-```
-Depth Test
-```
-
-尽量提前到：
-
-```
-Pixel Shader
-```
-
-之前。
-
-流程变成：
-
-```
-顶点阶段
-    ↓
-光栅化 Rasterization
-    ↓
-Early Depth Test
-    ↓
-Pixel Shader
-    ↓
-写颜色
-```
-
-即：
-
-```
-先判断你能不能被看见
-```
-
-如果已经被挡住：
-
-```
-直接杀掉 Fragment
-```
-
-根本不执行 Pixel Shader。
-
----
-
-# 四、Normal Z 和 Early-Z 最直观对比
-
-假设屏幕某一块区域：
-
-```
-摄像机
-   ↓
-
-████████████  墙
-
-▒▒▒▒▒▒▒▒▒▒▒▒  墙后面一个复杂角色
-```
-
-角色完全看不见。
-
-## Normal Z
-
-GPU：
-
-```
-角色像素
-↓
-纹理采样
-↓
-法线贴图
-↓
-PBR
-↓
-阴影
-↓
-GI
-↓
-反射
-↓
-算完
-↓
-Depth Test
-↓
-被墙挡住
-↓
-丢弃
-```
-
-相当于：
-
-> 先干活，再发现这活白干了。
-
----
-
-## Early-Z
-
-GPU：
-
-```
-角色像素
-↓
-Depth Test
-↓
-发现墙已经在前面
-↓
-直接丢弃
-```
-
-Pixel Shader：
-
-```
-根本不执行
-```
-
-相当于：
-
-> 先检查需不需要干活，再决定要不要干。
-
----
-
-# 五、Early-Z 为什么性能会明显更好
-
-最重要的原因就是减少：
-
-# Overdraw（重复绘制）
-
-Overdraw 指：
-
-> 同一个屏幕像素被多个物体重复计算。
-
-例如一个像素位置：
-
-```
-摄像机
-   ↓
-
-角色A
-角色B
-草
-墙
-地面
-```
-
-可能同一个屏幕像素被算了：
-
-```
-地面
-↓
-墙
-↓
-草
-↓
-角色B
-↓
-角色A
-```
-
-总共：
-
-```
-5 次 Pixel Shader
-```
-
-最终只有最前面的角色 A 被看见。
-
-那么：
-
-```
-Overdraw = 5
-```
-
-如果 Pixel Shader 很贵，这个性能损耗会非常严重。
-
----
-
-# 六、举一个真实一点的 Shader
-
-比如 UE 中某个角色材质：
-
-```
-BaseColor Texture
-Normal Map
-Roughness
-Metallic
-AO
-
-+
-
-Dynamic Lighting
-Shadow
-Reflection
-SSAO
-IBL
-```
-
-一个像素可能需要：
-
-```
-10~几十次纹理采样
-+
-大量数学运算
-```
-
-如果角色被墙挡住：
-
-普通 Z：
-
-```
-几十次 Texture Sample
-+
-大量光照运算
-
-全部做完
-
-↓
-Depth Test Fail
-↓
-丢弃
-```
-
-Early-Z：
-
-```
-Depth Test Fail
-↓
-直接丢弃
-```
-
-所以 Early-Z 对于：
-
-```
-复杂 PBR Shader
-复杂场景
-高 Overdraw
-```
-
-收益特别明显。
-
----
-
-# 七、Normal Z 和 Early-Z 核心流程区别
-
-可以记这一张。
-
-```
-Normal Z
-
-Rasterizer
-    ↓
-Pixel Shader
-    ↓
-Depth Test
-    ↓
-Color Buffer
-```
-
-而 Early-Z：
-
-```
-Early-Z
-
-Rasterizer
-    ↓
-Depth Test
-    ↓
-Pixel Shader
-    ↓
-Color Buffer
-```
-
-中文：
-
-```
-普通 Z：
-
-先算像素
-再判断能不能看见
-
-Early-Z：
-
-先判断能不能看见
-再决定算不算像素
-```
-
----
-
-# 八、Early-Z 最大优点：减少 Pixel Shader 执行
-
-这是面试最重要的一点。
-
-Early-Z 本质上：
-
-> 利用已有的深度信息提前剔除不可见像素，从而减少 Pixel Shader 的执行数量。
-
-例如：
-
-```
-100 万个 Fragment
-```
-
-其中：
-
-```
-60 万
-```
-
-被其他物体遮挡。
-
-普通：
-
-```
-执行 100 万次 Pixel Shader
-```
-
-Early-Z：
-
-```
-执行约 40 万次 Pixel Shader
-```
-
-可能直接少：
-
-```
-60%
-```
-
-的像素计算。
-
-当然实际 GPU 还有：
-
-```
-Hi-Z
-Tile
-Quad
-Wave
-Early/Late Test
-```
-
-等优化，所以不会这么简单，但原理就是这样。
-
----
-
-# 九、Early-Z 第二个优点：降低纹理采样压力
-
-Pixel Shader 常见瓶颈：
-
-```
-Texture Sampling
-```
-
-例如：
-
-```
-float4 baseColor = Texture.Sample(...);
-float3 normal = NormalMap.Sample(...);
-float roughness = RoughnessMap.Sample(...);
-float ao = AOMap.Sample(...);
-```
-
-如果 Fragment 被 Early-Z 剔除：
-
-这些：
-
-```
-Texture Sample
-```
-
-全部不用执行。
-
-因此可以减少：
-
-```
-Texture Bandwidth
-纹理带宽
-```
-
-以及：
-
-```
-Texture Cache
-纹理缓存压力
-```
-
----
-
-# 十、Early-Z 第三个优点：特别适合不透明物体
-
-对于：
-
-```
-Opaque（不透明）
-```
-
-Early-Z 特别有效。
-
-比如：
-
-```
-建筑
-墙壁
-地面
-角色
-岩石
-车辆
-```
-
-因为这些物体通常：
-
-```
-ZWrite = On
-ZTest = Less / LessEqual
-```
-
-所以深度关系非常明确。
-
----
-
-# 十一、Early-Z 的问题：不是所有 Shader 都能提前测试
-
-这里是面试很容易继续问的地方。
-
-Early-Z 有一个非常重要的限制：
-
-> Pixel Shader 不能随意改变最终深度或者决定像素是否存在。
-
-例如 Shader 使用：
-
-```
-discard;
-clip();
-```
-
-就可能影响 Early-Z。
-
----
-
-# 十二、为什么 discard / clip 会影响 Early-Z
-
-假设草：
-
-```
-一个 Quad
-```
-
-上面是一张草纹理。
-
-真实几何：
-
-```
-┌─────────┐
-│    /\   │
-│   /  \  │
-│  /草  \ │
-│        │
-└─────────┘
-```
-
-实际上 Quad 很大，但纹理透明区域很多。
-
-Shader：
-
-```
-if (alpha < 0.5)
-{
-    discard;
-}
-```
-
-或者：
-
-```
-clip(alpha - 0.5);
-```
-
-意思：
-
-```
-透明区域不要画
-```
-
-问题来了。
-
-如果 GPU 提前写入深度：
-
-```
-整个 Quad
-```
-
-都写进 Z Buffer。
-
-但是 Pixel Shader 后面：
-
-```
-discard
-```
-
-掉了一部分。
-
-那么原本透明区域：
-
-```
-颜色没画
-```
-
-但是：
-
-```
-深度却已经写进去了
-```
-
-后面的物体就会被错误遮挡。
-
-所以某些情况下：
-
-```
-discard
-clip
-Alpha Test
-```
-
-会让 GPU：
-
-```
-关闭 Early-Z
-```
-
-或者变成：
-
-```
-Early-Z Test
-+
-Late-Z Write
-```
-
-具体由 GPU 决定。
-
----
-
-# 十三、修改深度也可能导致 Early-Z 失效
-
-Pixel Shader 可以写：
-
-```
-SV_Depth
-```
-
-例如：
-
-```
-float PS(...) : SV_Depth
-{
-    return customDepth;
-}
-```
-
-这意味着：
-
-```
-Pixel Shader
-```
-
-决定最终深度。
-
-那 GPU 在 Pixel Shader 之前根本不知道：
-
-```
-最终 Z 是多少
-```
-
-于是无法安全完成 Early-Z。
-
-一般：
-
-```
-写 SV_Depth
-```
-
-可能导致：
-
-```
-Early-Z 优化受限
-```
-
----
-
-# 十四、透明物体通常不能直接使用 Early-Z
-
-透明物体是另外一个典型问题。
-
-例如：
-
-```
-玻璃
-烟雾
-粒子
-水
-```
-
-通常：
-
-```
-ZWrite = Off
-```
-
-因为透明物体需要：
-
-```
-Alpha Blend
-```
-
-例如：
-
-```
-最终颜色 =
-前景颜色 * Alpha
-+
-背景颜色 * (1 - Alpha)
-```
-
-所以：
-
-```
-背景必须存在
-```
-
-不能简单：
-
-```
-前面透明物体一写深度
-↓
-后面全部 Early-Z Kill
-```
-
-否则背景都没了。
-
-因此透明物体通常：
-
-```
-ZTest = On
-ZWrite = Off
-```
-
-Early-Z 的收益也会受到限制。
-
-这也是为什么：
-
-> 粒子、烟雾、毛发、半透明材质很容易产生严重 Overdraw。
-
----
-
-# 十五、Normal Z 的优点是什么？
-
-很多人看到 Early-Z 会觉得：
-
-> 那为什么不永远 Early-Z？
-
-因为普通的 Late-Z 更灵活。
-
-Normal / Late Z 的优势主要是：
-
-### 1. 支持 Pixel Shader 修改深度
-
-例如：
-
-```
-SV_Depth
-```
-
-可以正常决定最终深度。
-
----
-
-### 2. 支持 discard / clip
-
-Shader 可以：
-
-```
-先判断 Alpha
-↓
-决定这个像素是否存在
-↓
-再决定写不写 Depth
-```
-
-逻辑更加自然。
-
----
-
-### 3. 对特殊材质更加兼容
-
-例如：
-
-```
-Alpha Test
-特殊透明
-Parallax
-Depth Offset
-Pixel Depth Offset
-```
-
-可能需要：
-
-```
-Pixel Shader
-```
-
-先计算最终效果。
-
----
-
-# 十六、Normal Z 最大缺点
-
-就是：
-
-> 被遮挡的 Fragment 也可能执行完整 Pixel Shader。
-
-所以性能浪费非常大。
-
-尤其：
-
-```
-复杂场景
-+
-复杂 Pixel Shader
-+
-严重 Overdraw
-```
-
-性能问题特别明显。
-
----
-
-# 十七、Early-Z 和 Normal Z 优缺点总结
-
-|对比|Early-Z|Normal / Late Z|
+| 功能 | 英文 | 作用 |
 |---|---|---|
-|深度测试|Pixel Shader 前|Pixel Shader 后|
-|Pixel Shader 数量|少|可能很多|
-|Overdraw|显著降低|较严重|
-|Shader 性能|好|相对差|
-|Texture Sampling|少|多|
-|Bandwidth|较低|较高|
-|discard / clip|可能受限制|支持好|
-|SV_Depth|可能破坏 Early-Z|正常支持|
-|不透明物体|非常适合|可以|
-|透明物体|作用有限|更常见|
-|Shader 灵活度|相对低|高|
-|GPU 优化|很重要|基础方案|
+| 深度测试 | Depth Test / ZTest | 判断当前片元能否通过深度比较 |
+| 深度写入 | Depth Write / ZWrite | 将通过测试的深度值写入深度缓冲区 |
 
-一句话总结：
-
-```
-Early-Z
-
-牺牲一部分 Shader 灵活性
-
-换取：
-
-少执行大量 Pixel Shader。
-```
-
----
-
-# 十八、实际上现代 GPU 并不是只有 Early-Z 和 Late-Z 两种
-
-真实 GPU 会复杂很多。
-
-通常可能是：
-
-```
-Early Depth Test
-      ↓
-Pixel Shader
-      ↓
-Late Depth Test
-```
-
-即：
-
-```
-Early-Z
-+
-Late-Z
-```
-
-同时存在。
+这两个操作可以独立控制。
 
 例如：
 
-```
-Early-Z
-```
-
-负责：
-
-> 尽可能早地剔除明显不可见 Fragment。
-
-而：
-
-```
-Late-Z
-```
-
-负责：
-
-> Shader 执行后，根据最终结果再次确认深度。
-
-所以现代 GPU 更像：
-
-```
-                ┌→ Early-Z Kill
-Rasterization ──┤
-                ↓
-          Pixel Shader
-                ↓
-             Late-Z
-                ↓
-           Color Write
-```
-
-GPU Driver 会根据 Shader 决定：
-
-```
-Early-Z 能不能开
-```
-
-以及：
-
-```
-能开到什么程度
-```
-
----
-
-# 十九、你还应该区分：Early-Z 和 Z-Prepass
-
-这是游戏开发面试里非常容易混淆的一对。
-
-它们不是完全一回事。
-
----
-
-## Early-Z
-
-是一种：
-
-```
-GPU 深度测试优化
-```
-
-核心：
-
-```
-Depth Test
-放在 Pixel Shader 之前
-```
-
----
-
-## Z-Prepass
-
-也叫：
-
-```
-Depth Prepass
-深度预通过
-```
-
-是一种：
-
-```
-渲染策略
-```
-
-即：
-
-第一遍：
-
-```
-只画 Depth
-```
-
-第二遍：
-
-```
-正式画颜色
-```
-
----
-
-# 二十、Z-Prepass 为什么可以强化 Early-Z
-
-假设场景：
-
-```
-建筑
-树
-角色
-石头
-地面
-```
-
-第一遍：
-
-```
-Depth Prepass
-
-只执行简单 Shader
-↓
-建立完整 Depth Buffer
-```
-
-得到：
-
-```
-完整深度
-```
-
-第二遍真正画：
-
-```
-BaseColor
-Normal
-PBR
-Shadow
-Reflection
-```
-
-这时候：
-
-```
-Depth Buffer
-```
-
-已经有完整数据。
-
-所以大量被挡住的 Fragment：
-
-```
-Early-Z
-↓
-直接 Kill
-```
-
-不会执行复杂 Pixel Shader。
-
-流程：
-
-```
-Pass 1
-
-Geometry
-↓
-Depth Only
-↓
-Z Buffer
-
-Pass 2
-
-Geometry
-↓
-Early-Z
-↓
-Pixel Shader
-↓
-Color
-```
-
-这就是：
-
-**Z-Prepass + Early-Z**
-
----
-
-# 二十一、那 Z-Prepass 不是要画两遍？为什么还会更快
-
-对。
-
-这是它最大的 trade-off（权衡）。
-
-Z-Prepass：
-
-```
-几何绘制两次
-```
-
-第一遍：
-
-```
-Depth
-```
-
-第二遍：
-
-```
-Color
-```
-
-所以增加：
-
-```
-Vertex Shader
-Draw Call
-Triangle Rasterization
-```
-
-成本。
-
-但是可能减少大量：
-
-```
-Pixel Shader
-```
-
-成本。
-
-所以是否划算取决于场景。
-
----
-
-# 二十二、什么场景适合 Z-Prepass + Early-Z
-
-例如：
-
-```
-大型建筑
-城市
-室内
-复杂角色
-复杂 PBR 材质
-大量遮挡
-```
-
-假设：
-
-```
-Vertex Shader 成本 = 1
-Pixel Shader 成本 = 20
-```
-
-即使 Vertex 做两遍：
-
-```
-1 + 1
-```
-
-也可能比：
-
-```
-Pixel Shader 重复计算 20 × N
-```
-
-划算很多。
-
----
-
-# 二十三、什么时候 Early-Z 收益很小
-
-例如：
-
-## 场景 1：几乎没有 Overdraw
-
-```
-大片天空
-简单地面
-少量物体
-```
-
-每个像素：
-
-```
-基本只画一次
-```
-
-那 Early-Z 没什么可剔除的。
-
----
-
-## 场景 2：Pixel Shader 很便宜
-
-Shader：
-
-```
-return float4(1,0,0,1);
-```
-
-Pixel Shader 成本非常低。
-
-这时：
-
-```
-Z-Prepass
-```
-
-反而可能增加额外 Draw Call 和 Geometry 成本。
-
----
-
-## 场景 3：大量透明物体
-
-例如：
-
-```
-烟雾
-火焰
-粒子
-透明玻璃
-```
-
-因为：
-
-```
-ZWrite Off
-```
-
-很多情况下：
-
-```
-无法依靠完整深度遮挡
-```
-
-所以 Early-Z 效果有限。
-
----
-
-# 二十四、Early-Z 和 Hi-Z 也不要混淆
-
-再补一个高频概念：
-
-**Hi-Z（Hierarchical Z）**
-
-中文：
-
-**层次化深度缓冲**
-
-它是对 Z Buffer 做层次结构。
-
-比如屏幕：
-
-```
-1920×1080 Depth
-```
-
-GPU 不一定一个像素一个像素检查。
-
-而是建立类似：
-
-```
-            整个屏幕
-               ↓
-        ┌──────┴──────┐
-       区域           区域
-       ↓              ↓
-    小区域          小区域
-     ↓
-    Pixel
-```
-
-如果 GPU 发现：
-
-```
-这一整个区域
-```
-
-都被前面的墙挡住了，
-
-就可以：
-
-```
-整个 Tile
-```
-
-一起剔除。
-
-不用：
-
-```
-一个 Fragment
-一个 Fragment
-```
-
-地做 Depth Test。
-
-所以：
-
-```
-Hi-Z
-```
-
-可以理解成：
-
-> Early-Z 的大范围、高效率版本之一。
-
----
-
-# 二十五、Early-Z、Hi-Z、Z-Prepass 三者关系
-
-非常重要，可以这么记：
-
-```
-Z-Prepass
-    ↓
-提前建立 Depth Buffer
-    ↓
-Early-Z
-    ↓
-利用 Depth Buffer 提前剔除 Fragment
-    ↓
-Hi-Z
-    ↓
-批量剔除大块区域
-```
-
-但它们是三个不同概念：
-
-|技术|中文|本质|
+| 材质类型 | 深度测试 | 深度写入 |
 |---|---|---|
-|Z Buffer|深度缓冲|存深度|
-|Z-Test|深度测试|比较深度|
-|Early-Z|提前深度测试|Pixel Shader 前做深度测试|
-|Late-Z|后期深度测试|Pixel Shader 后测试|
-|Z-Prepass|深度预通过|提前单独画一遍 Depth|
-|Hi-Z|层次化深度|按区域快速做深度剔除|
+| 不透明物体 Opaque | 开启 | 开启 |
+| 遮罩材质 Masked | 开启 | 通常开启 |
+| 普通半透明材质 Translucent | 通常开启 | 通常关闭 |
+| 部分特殊 UI | 关闭 | 关闭 |
+| 深度预处理 Depth Prepass | 开启 | 开启 |
+
+**开启深度测试，不代表一定开启深度写入。**
+
+同样，提前执行深度测试，也不代表一定提前执行深度写入。
+
+后面讲解 Early-Z 失效条件时，这一点非常重要。
 
 ---
 
-# 二十六、UE 里怎么理解 Early-Z
+# 三、Normal Z（常规深度测试）
 
-如果你现在主要在学 UE，那么可以重点记：
+也称为 Late-Z（延迟深度测试）。
 
-UE 中很多场景会使用：
+## 3.1 执行流程
 
+```mermaid
+flowchart TD
+    A["顶点数据 Vertex Data"] --> B["顶点着色器 Vertex Shader"]
+    B --> C["图元装配、裁剪"]
+    C --> D["光栅化 Rasterization"]
+    D --> E["生成片元 Fragment"]
+    E --> F["片元着色器 Pixel Shader"]
+    F --> G["纹理采样、法线、材质、光照计算"]
+    G --> H{"深度测试 ZTest"}
+    H -->|失败| I["丢弃当前输出<br/>着色计算已经发生"]
+    H -->|通过| J["颜色混合与写入"]
+    H -->|通过且允许写入| K["更新深度缓冲区"]
+
+    style F fill:#d97706,color:#fff
+    style G fill:#d97706,color:#fff
+    style H fill:#2563eb,color:#fff
+    style I fill:#dc2626,color:#fff
+    style J fill:#16803c,color:#fff
 ```
-PrePass
+
+Normal Z 的特点是，片元已经执行了着色器计算，之后才判断是否被遮挡。
+
+## 3.2 Normal Z 的模拟代码
+
+以下代码用于模拟 GPU 的逻辑执行顺序。
+
+```cpp
+void RenderFragment(Fragment Frag)
+{
+    // =====================================
+    // 第一步：执行片元着色器
+    // =====================================
+
+    // 采样基础颜色纹理
+    float3 BaseColor = SampleBaseColor(Frag.UV);
+
+    // 采样法线贴图
+    float3 Normal = SampleNormalMap(Frag.UV);
+
+    // 采样粗糙度
+    float Roughness = SampleRoughness(Frag.UV);
+
+    // 计算漫反射光照
+    float3 Diffuse = CalculateDiffuse(Normal);
+
+    // 计算镜面反射
+    float3 Specular = CalculateSpecular(Normal, Roughness);
+
+    // 计算阴影
+    float Shadow = CalculateShadow(Frag.WorldPosition);
+
+    // 计算最终颜色
+    float3 FinalColor =
+        (BaseColor * Diffuse + Specular) * Shadow;
+
+    // =====================================
+    // 第二步：执行深度测试
+    // =====================================
+
+    if (Frag.Depth >= DepthBuffer[Frag.X][Frag.Y])
+    {
+        // 深度测试失败
+        // 前面的计算全部浪费了
+        return;
+    }
+
+    // =====================================
+    // 第三步：写入颜色和深度
+    // =====================================
+
+    ColorBuffer[Frag.X][Frag.Y] = FinalColor;
+
+    DepthBuffer[Frag.X][Frag.Y] = Frag.Depth;
+}
 ```
 
-也就是：
+这里使用前向渲染的不透明材质举例。在延迟渲染中，Base Pass 主要计算材质属性并写入 GBuffer，完整光照通常在后续阶段执行。
 
-**Depth Prepass（深度预通过）**
+## 3.3 Normal Z 的性能问题
+
+假设屏幕同一个位置存在三个重叠物体，按照从近到远的顺序绘制。
+
+| 绘制顺序 | 物体 | 当前深度 | 缓冲区深度 | 执行片元着色器 | 深度测试 |
+|---|---|---:|---:|---|---|
+| 1 | 墙壁 | 0.2 | 1.0 | 是 | 通过 |
+| 2 | 角色 | 0.5 | 0.2 | 是 | 失败 |
+| 3 | 地形 | 0.8 | 0.2 | 是 | 失败 |
+
+最终结果：
+
+- 片元着色器执行 3 次。
+- 深度测试执行 3 次。
+- 只有墙壁的颜色被保留。
+- 角色和地形的着色计算被浪费。
+
+如果角色使用了非常复杂的材质，就可能浪费大量 GPU 计算资源。
+
+## 3.4 Normal Z 的优缺点
+
+### 优点
+
+- 可以使用片元着色器计算出的最终深度。
+- 可以正确处理片元丢弃操作。
+- 可以处理复杂的覆盖率变化。
+- 适用于需要保留着色器副作用的情况。
+
+### 缺点
+
+- 被遮挡的片元仍然可能执行完整的着色计算。
+- 增加纹理采样开销。
+- 增加 GPU 算术运算开销。
+- 场景重叠严重时容易产生大量无效计算。
+
+---
+
+# 四、Early-Z（提前深度测试）
+
+## 4.1 执行流程
+
+Early-Z 将能够安全提前执行的深度测试放在片元着色器之前。
+
+```mermaid
+flowchart TD
+    A["顶点数据 Vertex Data"] --> B["顶点着色器 Vertex Shader"]
+    B --> C["图元装配、裁剪"]
+    C --> D["光栅化 Rasterization"]
+    D --> E["生成片元 Fragment"]
+    E --> F{"提前深度测试 Early-Z"}
+    F -->|失败| G["提前剔除<br/>跳过片元着色计算"]
+    F -->|通过| H["片元着色器 Pixel Shader"]
+    H --> I["纹理采样、法线、材质、光照计算"]
+    I --> J["颜色混合与写入"]
+    I --> K["根据状态更新深度"]
+
+    style F fill:#2563eb,color:#fff
+    style G fill:#16803c,color:#fff
+    style H fill:#d97706,color:#fff
+    style I fill:#d97706,color:#fff
+```
+
+这是简化后的逻辑流程。实际 GPU 可以将深度测试、深度写入以及最终确认拆分到不同阶段执行。
+
+## 4.2 Early-Z 的模拟代码
+
+```cpp
+void RenderFragment(Fragment Frag)
+{
+    // =====================================
+    // 第一步：提前执行深度测试
+    // =====================================
+
+    if (Frag.Depth >= DepthBuffer[Frag.X][Frag.Y])
+    {
+        // 当前片元已经被遮挡
+
+        // 直接跳过后面的所有着色计算
+        return;
+    }
+
+    // =====================================
+    // 第二步：执行片元着色器
+    // =====================================
+
+    // 采样基础颜色
+    float3 BaseColor = SampleBaseColor(Frag.UV);
+
+    // 采样法线
+    float3 Normal = SampleNormalMap(Frag.UV);
+
+    // 采样粗糙度
+    float Roughness = SampleRoughness(Frag.UV);
+
+    // 计算漫反射
+    float3 Diffuse = CalculateDiffuse(Normal);
+
+    // 计算镜面反射
+    float3 Specular = CalculateSpecular(Normal, Roughness);
+
+    // 计算阴影
+    float Shadow = CalculateShadow(Frag.WorldPosition);
+
+    // 最终颜色
+    float3 FinalColor =
+        (BaseColor * Diffuse + Specular) * Shadow;
+
+    // =====================================
+    // 第三步：写入颜色和深度
+    // =====================================
+
+    ColorBuffer[Frag.X][Frag.Y] = FinalColor;
+
+    DepthBuffer[Frag.X][Frag.Y] = Frag.Depth;
+}
+```
+
+可以发现，最大的变化就是深度测试的位置提前了。
+
+当深度测试失败时，可以节省以下计算。
+
+| 计算内容 | Early-Z 剔除后能否节省 |
+|---|---|
+| 顶点着色器计算 | 不能直接节省 |
+| 顶点坐标变换 | 不能直接节省 |
+| 顶点阶段骨骼蒙皮 | 不能直接节省 |
+| 图元装配 | 不能直接节省 |
+| 逐片元纹理采样 | 可以 |
+| 逐片元法线计算 | 可以 |
+| 逐片元 PBR 材质计算 | 可以 |
+| 前向渲染逐片元光照 | 可以 |
+| 逐片元阴影采样 | 可以 |
+| 被拒绝片元的颜色写入 | 可以避免 |
+
+**Early-Z 主要优化 GPU 的片元处理阶段。**
+
+---
+
+## 4.3 Early-Z 的实际效果演示
+
+假设角色在屏幕上占据 100 个片元，其中一部分被前面的墙壁遮挡。
+
+可以调整墙壁的遮挡比例，并切换墙壁和角色的绘制顺序，观察两种深度测试的区别。
+
+
+
+这里采用理想化的单采样模型，忽略 GPU 并行执行粒度、辅助线程等因素。可以看到，Early-Z 的优化效果与绘制顺序密切相关。
+
+---
+
+# 五、Early-Z 和 Normal Z 是剔除片元还是像素？
+
+**这是非常容易被面试官追问的问题。**
+
+首先需要区分三个概念。
+
+| 名称 | 英文 | 含义 |
+|---|---|---|
+| 像素 | Pixel | 屏幕或渲染目标上的一个位置 |
+| 片元 | Fragment | 光栅化产生的候选渲染数据 |
+| 采样点 | Sample | 像素内部进行覆盖和深度判断的位置 |
+
+## 5.1 一个像素可以对应多个片元
+
+例如屏幕上的像素位置 `(100, 100)`，同时被墙壁、角色、地形覆盖。
+
+```mermaid
+flowchart TD
+    A["墙壁三角形"] --> D["墙壁片元 Z = 0.2"]
+    B["角色三角形"] --> E["角色片元 Z = 0.5"]
+    C["地形三角形"] --> F["地形片元 Z = 0.8"]
+    D --> G{"深度测试"}
+    E --> G
+    F --> G
+    G -->|可见| H["屏幕像素 100,100<br/>显示墙壁颜色"]
+    G -->|被遮挡| I["拒绝角色和地形的输出"]
+
+    style H fill:#16803c,color:#fff
+    style I fill:#dc2626,color:#fff
+```
+
+三个片元竞争同一个屏幕位置。
+
+最终这个位置只显示墙壁颜色。
+
+## 5.2 Early-Z 剔除的是什么？
+
+在普通单采样渲染中，可以理解为：
+
+**Early-Z 在片元着色之前，剔除被遮挡的片元。**
+
+此时片元的最终颜色还没有计算。
+
+## 5.3 Normal Z 剔除的是什么？
+
+在普通单采样渲染中，可以理解为：
+
+**Normal Z 在片元着色之后，拒绝深度测试失败的片元输出。**
+
+此时颜色已经计算完成，但不会写入对应的颜色缓冲区。
+
+屏幕中原本已经存在的像素颜色仍然保留。
+
+## 5.4 开启 MSAA 后的情况
+
+假设开启 4x MSAA（四倍多重采样抗锯齿），一个像素内部存在四个采样点。
+
+| 采样点 | 已有深度 | 当前片元深度 | 测试结果 |
+|---|---:|---:|---|
+| Sample 0 | 0.2 | 0.5 | 失败 |
+| Sample 1 | 0.2 | 0.5 | 失败 |
+| Sample 2 | 0.8 | 0.5 | 通过 |
+| Sample 3 | 0.9 | 0.5 | 通过 |
+
+虽然前两个采样点被遮挡，但后两个仍然可见，因此当前片元通常仍需要执行着色计算。
+
+只有所有相关采样点都被拒绝时，才有机会完全跳过该片元的着色。
+
+在 MSAA 下，深度测试通常以采样点为单位，而片元着色器可以按像素频率执行，也可以按采样点频率执行。[Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/direct3d11/d3d10-graphics-programming-guide-rasterizer-stage-rules?utm_source=chatgpt.com)
+
+### 面试标准回答
+
+> Early-Z 和 Late-Z 在概念上都是对光栅化产生的片元进行可见性判断。
+>
+> Early-Z 在片元着色前拒绝不可见片元，Late-Z 在片元着色后拒绝其输出。
+>
+> 更严格地说，深度测试作用于被覆盖的采样点，尤其是在 MSAA 开启的情况下。
+
+---
+
+# 六、为什么 Early-Z 要尽量从前往后绘制？
+
+这是 Early-Z 最重要的优化原则之一。
+
+## 6.1 从前往后绘制（Front-to-Back）
+
+假设绘制顺序为墙壁、角色、地形。
+
+| 绘制物体 | 当前深度 | 原深度 | 深度测试 | 执行着色器 | 更新后深度 |
+|---|---:|---:|---|---|---:|
+| 墙壁 | 0.2 | 1.0 | 通过 | 是 | 0.2 |
+| 角色 | 0.5 | 0.2 | 失败 | 否 | 0.2 |
+| 地形 | 0.8 | 0.2 | 失败 | 否 | 0.2 |
+
+最终只需要执行一次有效的片元着色。
+
+因为最近的物体已经提前写入深度，后面的物体可以直接被剔除。
+
+## 6.2 从后往前绘制（Back-to-Front）
+
+假设绘制顺序为地形、角色、墙壁。
+
+| 绘制物体 | 当前深度 | 原深度 | 深度测试 | 执行着色器 | 更新后深度 |
+|---|---:|---:|---|---|---:|
+| 地形 | 0.8 | 1.0 | 通过 | 是 | 0.8 |
+| 角色 | 0.5 | 0.8 | 通过 | 是 | 0.5 |
+| 墙壁 | 0.2 | 0.5 | 通过 | 是 | 0.2 |
+
+所有片元都通过了当时的深度测试。
+
+即使 GPU 支持 Early-Z，也无法通过已有深度提前判断后面会出现一个更近的物体。
+
+最终执行了三次片元着色。
+
+### 结论
+
+- 不透明物体尽量从前往后绘制。
+- 普通半透明物体通常需要从后往前绘制，以保证颜色混合正确。
+- 实际引擎还需要平衡材质排序、PSO 切换、批次合并等开销。
+
+**Early-Z 能利用已经存在的深度信息，无法凭空预测未来将要绘制的物体。**
+
+---
+
+# 七、Early-Z 在什么情况下会失效？
+
+这是图形学面试中的核心问题。
+
+准确地说，某些操作会限制 Early-Z 的提前剔除能力，或者导致深度写入必须延迟执行。具体行为还与 GPU 架构、驱动和图形 API 有关。
+
+## 7.1 使用 Discard / Clip（片元丢弃）
+
+★★★★★
+
+例如游戏中常见的：
+
+- 草地
+- 树叶
+- 铁丝网
+- 角色睫毛
+- 镂空服装
+- 溶解特效
+
+这些材质经常使用 Alpha Test（透明度测试）。
+
+### HLSL 示例
+
+```hlsl
+float4 MainPS(float2 UV : TEXCOORD0) : SV_Target
+{
+    // 采样纹理
+    float4 Color = BaseTexture.Sample(BaseSampler, UV);
+
+    // 如果透明度低于 0.5
+    // 丢弃当前片元
+    clip(Color.a - 0.5);
+
+    return Color;
+}
+```
+
+### 为什么影响 Early-Z？
+
+假设树叶使用一张矩形面片，纹理中的部分区域完全透明。
+
+- 树叶面片深度为 0.2。
+- 后面的角色深度为 0.5。
+
+如果 GPU 在执行片元着色器之前，就直接将整个矩形面片的深度 0.2 写入深度缓冲区，后面的角色就会被整个矩形遮挡。
+
+实际上，树叶的透明区域应该能够看到角色。
+
+GPU 必须等到纹理采样和 `clip()` 执行后，才能确定哪些位置真正需要写入深度。
+
+### 现代 GPU 的处理方式
+
+很多 GPU 可以将操作拆开。
+
+```mermaid
+flowchart TD
+    A["光栅化生成片元"] --> B{"提前深度测试"}
+    B -->|失败| C["直接剔除"]
+    B -->|通过| D["执行片元着色器"]
+    D --> E["采样 Alpha"]
+    E --> F{"Alpha 是否达标"}
+    F -->|否| G["Discard 丢弃<br/>不写入深度"]
+    F -->|是| H["写入颜色和深度"]
+
+    style B fill:#2563eb,color:#fff
+    style C fill:#16803c,color:#fff
+    style G fill:#dc2626,color:#fff
+```
+
+这种方式通常称为：
+
+- Early Depth Test（提前深度测试）
+- Late Depth Write（延迟深度写入）
+
+因此，**使用 Discard 不一定会完全关闭 Early-Z，但通常会限制提前深度写入，并可能降低提前剔除效率。** [therealmjp.github.io](https://therealmjp.github.io/posts/to-earlyz-or-not-to-earlyz/?utm_source=chatgpt.com)
+
+---
+
+## 7.2 在片元着色器中修改深度
+
+★★★★★
+
+例如 HLSL 中的 `SV_Depth`。
+
+```hlsl
+struct PSOutput
+{
+    // 输出颜色
+    float4 Color : SV_Target;
+
+    // 自定义输出深度
+    float Depth : SV_Depth;
+};
+
+PSOutput MainPS(float4 Position : SV_Position)
+{
+    PSOutput Output;
+
+    Output.Color = float4(1, 0, 0, 1);
+
+    // 手动修改最终深度
+    Output.Depth = Position.z - 0.3;
+
+    return Output;
+}
+```
+
+假设当前数据如下。
+
+| 数据 | 深度值 |
+|---|---:|
+| 深度缓冲区 | 0.4 |
+| 光栅化产生的深度 | 0.6 |
+| 着色器修改后的深度 | 0.3 |
+
+如果提前进行深度测试：
+
+\[
+0.6 > 0.4
+\]
+
+当前片元会被剔除。
+
+但是执行着色器之后：
+
+\[
+0.3 < 0.4
+\]
+
+当前片元实际上应该通过深度测试。
+
+这就产生了错误的渲染结果。
+
+所以当片元着色器可以任意修改深度时，GPU 通常需要在执行着色器之后才能完成正确的深度判断。
+
+### 进阶知识：Conservative Depth（保守深度）
+
+如果程序能够保证深度只向特定方向修改，GPU 就可能继续进行部分提前剔除。
+
+HLSL 提供了以下语义。
+
+| 语义 | 作用 |
+|---|---|
+| SV_Depth | 可以自定义最终深度 |
+| SV_DepthGreaterEqual | 输出深度保证大于等于原深度 |
+| SV_DepthLessEqual | 输出深度保证小于等于原深度 |
+
+例如传统 Less 深度测试中，如果能够保证深度只会变大，那么原本已经被遮挡的片元，修改后依旧会被遮挡。
+
+因此 GPU 可以安全地提前剔除这些片元。[Microsoft Learn](https://learn.microsoft.com/ja-jp/windows/win32/direct3dhlsl/dx-graphics-hlsl-semantics?utm_source=chatgpt.com)
+
+---
+
+## 7.3 UAV 写入与原子操作
+
+★★★★☆
+
+UAV（Unordered Access View，无序访问视图）允许着色器对部分 GPU 资源进行读写。
 
 例如：
 
-```
-PrePass
-↓
-BasePass
-↓
-Lighting
-```
+```hlsl
+// GPU 上的可读写缓冲区
+RWStructuredBuffer<uint> Counter : register(u0);
 
-PrePass：
+float4 MainPS() : SV_Target
+{
+    // 原子操作
+    // 每执行一次片元着色器，计数器加一
+    InterlockedAdd(Counter[0], 1);
 
-```
-主要建立 Scene Depth
-```
-
-后面的 Base Pass：
-
-```
-BaseColor
-Normal
-Roughness
-Metallic
-...
+    return float4(1, 0, 0, 1);
+}
 ```
 
-就可以利用：
+假设有 100 个片元，其中 80 个被遮挡。
 
-```
-Early-Z
-```
+如果执行全部着色器：
 
-减少无效 Pixel Shader。
-
-UE 中你有时会看到相关设置类似：
-
-```
-Early Z-pass
+```cpp
+Counter = 100;
 ```
 
-例如：
+如果 Early-Z 提前剔除 80 个片元：
 
-```
-None
-
-Opaque Meshes
-
-Opaque and Masked Meshes
-
-Automatic
+```cpp
+Counter = 20;
 ```
 
-意思本质上就是：
+两种执行方式会产生不同的程序结果。
 
-> 哪些物体参与提前的 Depth Pass。
+这种对颜色输出以外资源产生的影响，称为 **Side Effect（副作用）**。
+
+当 API 要求保留这些副作用时，GPU 就不能随意跳过被遮挡片元的着色器执行。[docs.vulkan.org](https://docs.vulkan.org/features/latest/features/proposals/VK_EXT_shader_early_and_late_fragment_tests.html?utm_source=chatgpt.com)
+
+### 强制提前深度测试
+
+HLSL 可以使用以下属性。
+
+```hlsl
+[earlydepthstencil]
+float4 MainPS() : SV_Target
+{
+    // 强制在执行着色器之前
+    // 进行深度和模板测试
+
+    InterlockedAdd(Counter[0], 1);
+
+    return float4(1, 0, 0, 1);
+}
+```
+
+`[earlydepthstencil]` 可以要求 GPU 提前进行深度和模板测试。使用时需要确保这种执行顺序符合程序预期，尤其需要注意深度写入、Discard 和着色器副作用之间的关系。[Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/sm5-attributes-earlydepthstencil?utm_source=chatgpt.com)
 
 ---
 
-# 二十七、为什么 UE 的 Masked 材质要特别注意 Early-Z
+## 7.4 Alpha To Coverage（透明度转覆盖率）
 
-UE 中：
+★★★☆☆
 
-```
-Masked Material
-```
+通常配合 MSAA 使用。
 
-比如：
+例如 4x MSAA 中，透明度可以影响最终参与写入的采样点数量。
 
-```
-树叶
-草
-铁丝网
-```
+| Alpha | 示例覆盖采样点数量 |
+|---|---:|
+| 1.0 | 4 |
+| 0.75 | 3 |
+| 0.5 | 2 |
+| 0.25 | 1 |
+| 0.0 | 0 |
 
-通常使用：
+由于最终覆盖哪些采样点需要依赖片元着色器输出的 Alpha 值，因此可能限制提前深度写入。
 
-```
-Opacity Mask
-```
-
-相当于：
-
-```
-clip(alpha - threshold);
-```
-
-例如：
-
-```
-贴图：
-
-████░░░░████
-
-█ = 实体
-░ = 透明
-```
-
-几何实际上可能是：
-
-```
-Quad
-```
-
-但只有一部分像素真正存在。
-
-因此 PrePass 必须：
-
-```
-执行 Alpha Test
-```
-
-才能得到正确 Depth。
-
-这会让：
-
-```
-Depth Prepass Shader
-```
-
-变贵。
-
-因此 UE 是否把：
-
-```
-Masked Material
-```
-
-加入 Early-Z / PrePass，
-
-是一个典型性能权衡。
+实际覆盖模式由硬件和实现决定。
 
 ---
 
-# 二十八、一个特别重要的性能规律
+## 7.5 半透明物体一定无法使用 Early-Z 吗？
 
-你可以把 GPU 渲染成本粗略理解成：
+**不一定。**
 
-```
-GPU Cost
+这是一个非常常见的误区。
 
-≈
+普通半透明物体通常采用：
 
-Geometry Cost
-+
-Pixel Cost
-```
-
-其中：
-
-```
-Geometry Cost
-≈
-三角形数量
-×
-Vertex Shader Cost
+```cpp
+ZTest  = LessEqual;  // 开启深度测试
+ZWrite = Off;        // 关闭深度写入
+Blend  = On;         // 开启颜色混合
 ```
 
-而：
+假设场景中：
 
-```
-Pixel Cost
-≈
-屏幕像素
-×
-Overdraw
-×
-Pixel Shader Cost
-```
+- 不透明墙壁深度为 0.2。
+- 半透明技能特效深度为 0.6。
 
-Early-Z 主要优化的是：
+由于墙壁已经写入深度，技能特效可以通过 Early-Z 被提前剔除。
 
-```
-Overdraw
-```
+但是多个半透明特效之间，因为通常不写入深度，无法通过彼此的深度信息有效剔除。
 
-也就是：
-
-```
-Pixel Cost
-```
-
-所以：
-
-> Early-Z 对 Pixel Bound（像素瓶颈）场景效果最明显。
+这也是动作游戏中大量粒子、烟雾、火焰、技能特效容易造成严重 Overdraw 的原因。
 
 ---
 
-# 二十九、面试怎么回答
+## 7.6 Early-Z 影响因素总结
 
-如果面试官问：
-
-> 什么是 Early-Z？
-
-可以这样回答：
-
-> Early-Z 是 GPU 的提前深度测试机制。正常情况下 Fragment 经过光栅化后需要执行 Pixel Shader，再进行深度测试；Early-Z 会尽量将深度测试提前到 Pixel Shader 之前，如果当前 Fragment 已经被 Depth Buffer 中更近的物体遮挡，就可以直接剔除，从而避免执行昂贵的 Pixel Shader。它主要用于降低 Overdraw 和像素着色开销。
-
-然后继续补：
-
-> 但如果 Pixel Shader 中存在 discard、clip、SV_Depth、Pixel Depth Offset 等可能改变像素存活状态或者最终深度的操作，Early-Z 可能受到限制或者退化为 Late-Z。
-
-这基本就是一个比较完整的面试答案。
-
----
-
-# 三十、最后用一张图彻底记住
-
-## 普通 Z / Late-Z
-
-```
-Triangle
-   ↓
-Rasterization
-   ↓
-Fragment
-   ↓
-Pixel Shader          ← 先做昂贵计算
-   ↓
-Depth Test
-   ↓
-发现被挡住
-   ↓
-Discard
-
-问题：
-
-Pixel Shader 白算了
-```
+| 操作 | 对 Early-Z 的影响 | 原因 |
+|---|---|---|
+| 普通不透明材质 | 通常效果很好 | 深度和覆盖率可以提前确定 |
+| Discard / Clip | 可能降低效率 | 最终是否写入深度尚未确定 |
+| 任意修改 SV_Depth | 通常严重限制 | 最终深度未知 |
+| Conservative Depth | 可保留部分优化 | 深度变化方向已知 |
+| UAV 写入 | 可能限制 | 着色器存在副作用 |
+| 原子操作 | 可能限制 | 跳过执行可能改变结果 |
+| Alpha To Coverage | 可能限制 | 最终覆盖率未知 |
+| 关闭深度写入 | 仍可进行提前测试 | 仍能利用已有深度 |
+| 开启颜色混合 | 不一定影响 | 混合本身不要求关闭深度测试 |
+| 关闭深度测试 | 无法进行深度剔除 | 没有执行深度比较 |
+| 从远往近绘制 | 优化效果较差 | 缺少前方遮挡物的深度信息 |
 
 ---
 
-## Early-Z
+# 八、Early-Z 和 Z-Prepass 的区别
 
+★★★★★ UE5 面试重点
+
+很多人会把 Early-Z 和 Z-Prepass 混为一谈。
+
+实际上，它们属于不同层面的技术。
+
+## 8.1 Early-Z
+
+Early-Z 是 GPU 提前执行深度测试的机制。
+
+只要已经存在有效的深度信息，并且着色器及渲染状态允许，GPU 就有机会执行提前剔除。
+
+它不要求引擎一定额外绘制一次场景。
+
+## 8.2 Z-Prepass（深度预处理）
+
+Z-Prepass 又称：
+
+- Depth Prepass（深度预处理）
+- Depth Only Pass（仅深度渲染阶段）
+- Z Pre-Pass（深度预通道）
+
+它是一种渲染策略。
+
+在正式绘制复杂材质之前，先使用尽可能简单的着色器绘制场景，提前建立深度缓冲区。
+
+然后正式渲染时，利用这个深度缓冲区进行 Early-Z 剔除。
+
+### 执行流程
+
+```mermaid
+flowchart TD
+    A["场景中的不透明物体"] --> B
+
+    subgraph P1["第一阶段：Depth Prepass"]
+        B["顶点变换"] --> C["光栅化"]
+        C --> D["深度测试"]
+        D --> E["写入深度缓冲区"]
+    end
+
+    E --> F
+
+    subgraph P2["第二阶段：Base Pass"]
+        F["再次提交几何体"] --> G["光栅化"]
+        G --> H{"Early-Z 深度测试"}
+        H -->|被遮挡| I["跳过复杂材质计算"]
+        H -->|可见| J["执行复杂材质计算"]
+        J --> K["写入 GBuffer 或颜色"]
+    end
+
+    style E fill:#2563eb,color:#fff
+    style H fill:#2563eb,color:#fff
+    style I fill:#16803c,color:#fff
+    style J fill:#d97706,color:#fff
 ```
-Triangle
-   ↓
-Rasterization
-   ↓
-Fragment
-   ↓
-Depth Test            ← 提前判断
-   ↓
-被挡住？
-   │
-   ├── Yes → Discard
-   │
-   └── No
-        ↓
-   Pixel Shader
-        ↓
-   Color Buffer
+
+## 8.3 第一阶段：Depth Prepass
+
+```cpp
+// 伪代码：深度预处理阶段
+
+SetColorWrite(false); // 关闭颜色写入
+
+SetDepthTest(true);   // 开启深度测试
+
+SetDepthWrite(true);  // 开启深度写入
+
+SetDepthFunc(Less);   // 传统深度比较
+
+for (Mesh& MeshData : OpaqueMeshes)
+{
+    // 使用简单的深度着色器
+    BindDepthOnlyShader();
+
+    // 绘制几何体，建立深度缓冲区
+    DrawMesh(MeshData);
+}
 ```
 
-因此你可以记成一句非常简单的话：
+这一阶段通常不需要计算：
 
-> **Normal/Late-Z：先算颜色，再判断这个像素有没有资格显示。**  
-> **Early-Z：先判断有没有资格显示，有资格才算颜色。**
+- 完整的 PBR 材质。
+- 漫反射光照。
+- 镜面反射。
+- 环境光照。
+- 完整的颜色输出。
 
-而在 UE / 游戏引擎实际项目里，更常见的是：
+但仍然可能需要计算：
 
+- 顶点位置变换。
+- 骨骼蒙皮。
+- World Position Offset（世界位置偏移）。
+- Masked 材质的透明度裁剪。
+
+## 8.4 第二阶段：正式渲染
+
+```cpp
+// 伪代码：正式渲染阶段
+
+SetColorWrite(true);  // 开启颜色写入
+
+SetDepthTest(true);   // 开启深度测试
+
+SetDepthWrite(false); // 已经建立完整深度时可关闭
+
+SetDepthFunc(Equal);  // 只绘制与预处理深度一致的位置
+
+for (Mesh& MeshData : OpaqueMeshes)
+{
+    // 使用完整的复杂材质
+    BindFullMaterialShader();
+
+    DrawMesh(MeshData);
+}
 ```
-Depth PrePass
-       ↓
-建立 Z Buffer
-       ↓
-Early-Z / Hi-Z
-       ↓
-减少 Overdraw
-       ↓
-BasePass Pixel Shader
+
+假设预处理阶段已经计算出以下深度。
+
+| 物体 | 物体深度 | 预处理深度 | Equal 测试 | 执行复杂材质 |
+|---|---:|---:|---|---|
+| 墙壁 | 0.2 | 0.2 | 通过 | 是 |
+| 角色 | 0.5 | 0.2 | 失败 | 否 |
+| 地形 | 0.8 | 0.2 | 失败 | 否 |
+
+即使正式渲染阶段先绘制地形，也能利用预处理阶段的深度提前剔除。
+
+这里使用 Equal 举例，实际引擎可能根据预处理覆盖范围、深度精度、材质类型以及渲染路径选择其他比较方式。
+
+---
+
+## 8.5 为什么多绘制一次反而可能更快？
+
+假设一个场景存在 1000 万个候选片元，最终只有 200 万个可见片元。
+
+为了方便计算，假设：
+
+- 简单深度处理成本为 1 个单位。
+- 复杂材质计算成本为 100 个单位。
+- 暂时忽略额外几何处理与带宽成本。
+
+### 未进行有效提前剔除
+
+\[
+1000万 \times 100 = 10亿
+\]
+
+### 使用 Depth Prepass
+
+第一阶段深度处理：
+
+\[
+1000万 \times 1 = 1000万
+\]
+
+第二阶段复杂材质计算：
+
+\[
+200万 \times 100 = 2亿
+\]
+
+合计：
+
+\[
+1000万 + 2亿 = 2.1亿
+\]
+
+在这个理想模型中，计算成本减少了约 79%。
+
+不过这只是用于说明原理的估算，实际项目本身可能已经通过普通 Early-Z 节省了大量工作，额外增加 Prepass 的收益需要单独测量。
+
+## 8.6 Z-Prepass 的缺点
+
+- 增加额外的绘制调用。
+- 增加顶点处理开销。
+- 增加光栅化开销。
+- 增加深度缓冲区读写开销。
+- 骨骼模型和顶点动画可能需要重复计算。
+- Masked 材质可能需要额外的纹理采样。
+
+因此 Z-Prepass 并非所有场景都适合。
+
+| 场景 | 开启 Z-Prepass 的潜在收益 |
+|---|---|
+| 大量建筑互相遮挡 | 高 |
+| 复杂角色材质 | 较高 |
+| 大量复杂不透明材质 | 高 |
+| 场景遮挡严重 | 高 |
+| 材质非常简单 | 较低 |
+| 几何体数量巨大且顶点处理昂贵 | 需要谨慎 |
+| 大量半透明粒子 | 对粒子之间的遮挡帮助有限 |
+| 移动端 Tile-Based GPU | 需要结合硬件实测 |
+
+---
+
+# 九、Early-Z 和 Hi-Z 的区别
+
+★★★★★
+
+Hi-Z 全称为 Hierarchical Z（层次化深度）。
+
+Early-Z 强调深度测试的执行时间。
+
+Hi-Z 强调通过层次化的深度信息，提高深度判断的效率。
+
+## 9.1 普通深度测试
+
+假设一个区域包含 16 个深度值。
+
+| | | | |
+|---:|---:|---:|---:|
+| 0.2 | 0.2 | 0.3 | 0.3 |
+| 0.2 | 0.3 | 0.2 | 0.3 |
+| 0.3 | 0.3 | 0.2 | 0.2 |
+| 0.2 | 0.2 | 0.3 | 0.3 |
+
+现在有一个新的三角形覆盖这个区域，其最近深度为 0.6。
+
+如果逐个进行比较，就需要对多个采样位置进行判断。
+
+## 9.2 Hi-Z 深度测试
+
+对于传统 Less 深度测试，可以记录该区域已有深度的最大值。
+
+\[
+Z_{max}=0.3
+\]
+
+新三角形在该区域的最近深度：
+
+\[
+Z_{min}=0.6
+\]
+
+由于：
+
+\[
+0.6 > 0.3
+\]
+
+说明整个三角形在该区域都被遮挡。
+
+GPU 可以直接拒绝整个区域的相关工作，无须逐个位置进行完整的精细测试。
+
+```mermaid
+flowchart TD
+    A["光栅化产生候选区域"] --> B{"Hi-Z 层次深度测试"}
+    B -->|整个区域被遮挡| C["批量剔除"]
+    B -->|无法确定| D["更细粒度深度测试"]
+    D --> E{"Early-Z"}
+    E -->|失败| F["剔除不可见片元"]
+    E -->|通过| G["执行片元着色器"]
+
+    style B fill:#7c3aed,color:#fff
+    style E fill:#2563eb,color:#fff
+    style C fill:#16803c,color:#fff
+    style F fill:#16803c,color:#fff
 ```
 
-这几个概念基本是连在一起考的。
+这是概念示意，实际 GPU 可能使用不同的区域划分和深度压缩方式。
+
+## 9.3 三者的区别
+
+| 对比项 | Early-Z | Hi-Z | Z-Prepass |
+|---|---|---|---|
+| 中文名 | 提前深度测试 | 层次化深度 | 深度预处理 |
+| 核心目的 | 提前跳过着色计算 | 批量加速深度判断 | 提前建立深度数据 |
+| 关注点 | 测试时间 | 测试粒度 | 渲染阶段安排 |
+| 是否需要额外绘制场景 | 通常不需要 | 硬件 Hi-Z 通常不需要 | 通常需要 |
+| 是否可以同时使用 | 可以 | 可以 | 可以 |
+
+另外，UE5 中经常提到的 HZB（Hierarchical Z-Buffer，层次深度缓冲区）通常是引擎显式构建的深度金字塔，可用于遮挡剔除等功能。它与 GPU 内部硬件 Hi-Z 的思想相似，但属于不同层面的实现。
+
+---
+
+# 十、UE5 中的 Early-Z 实现
+
+## 10.1 UE5 的 Early Z Pass 设置
+
+在 UE5 中可以通过以下路径查看。
+
+**Project Settings → Engine → Rendering → Optimizations → Early Z Pass**
+
+常见选项包括：
+
+| 选项 | 中文含义 |
+|---|---|
+| None | 不主动使用该深度预处理模式 |
+| Opaque Meshes Only | 仅处理不透明网格 |
+| Opaque and Masked Meshes | 处理不透明和遮罩网格 |
+| Decide Automatically | 根据引擎启用的功能自动决定 |
+
+UE 的 Early Z Pass 设置主要控制是否通过 Depth Only Pass 提前建立深度，从而帮助 Base Pass 进行深度剔除。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/rendering-settings-in-the-unreal-engine-project-settings?lang=en-US\&utm_source=chatgpt.com)
+
+**关闭 UE5 的 Early Z Pass，不代表关闭 GPU 硬件的 Early-Z 功能。**
+
+这也是非常值得注意的面试考点。
+
+---
+
+## 10.2 UE5 延迟渲染中的位置
+
+以下是传统不透明延迟渲染路径的简化流程。
+
+```mermaid
+flowchart TD
+    A["场景可见性判断"] --> B["视锥剔除、遮挡剔除"]
+    B --> C["Depth Prepass"]
+    C --> D["生成 Scene Depth"]
+    D --> E["Base Pass"]
+    E --> F{"利用 Early-Z 判断"}
+    F -->|不可见| G["跳过材质计算"]
+    F -->|可见| H["执行材质着色器"]
+    H --> I["写入 GBuffer"]
+    I --> J["Deferred Lighting 延迟光照"]
+    J --> K["半透明物体渲染"]
+    K --> L["Post Process 后处理"]
+
+    style C fill:#7c3aed,color:#fff
+    style D fill:#2563eb,color:#fff
+    style F fill:#2563eb,color:#fff
+    style G fill:#16803c,color:#fff
+```
+
+不同 UE5 版本、Nanite、移动渲染路径以及项目配置都会影响实际 Pass 的组织方式。
+
+在传统延迟渲染中，Early-Z 主要帮助减少 Base Pass 中的：
+
+- BaseColor（基础颜色）纹理采样。
+- Normal（法线）计算。
+- Metallic（金属度）计算。
+- Roughness（粗糙度）计算。
+- 材质节点运算。
+- GBuffer 写入。
+
+---
+
+## 10.3 UE5 使用 Reversed-Z（反向深度）
+
+前面的例子使用传统深度，方便理解。
+
+但是 UE5 常规场景投影采用反向深度映射，近裁剪面对应 1，远处趋近于 0。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/Engine/FSceneViewProjectionData?application_version=5.8\&utm_source=chatgpt.com)
+
+| 对比项 | 传统 Z | Reversed-Z |
+|---|---:|---:|
+| 近处深度 | 0 | 1 |
+| 远处深度 | 1 | 0 |
+| 深度清除值 | 1 | 0 |
+| 常见比较方式 | Less / LessEqual | Greater / GreaterEqual |
+| 距离摄像机越近 | 深度越小 | 深度越大 |
+
+因此，在 UE5 中可以将深度比较简化理解为：
+
+```cpp
+// UE5 反向深度的概念示例
+
+// 墙壁更加靠近摄像机
+float WallDepth = 0.8f;
+
+// 角色在墙壁后面
+float CharacterDepth = 0.3f;
+
+// 已经写入墙壁深度
+float BufferDepth = WallDepth;
+
+// 反向深度采用更大或相等比较
+if (CharacterDepth >= BufferDepth)
+{
+    // 通过深度测试
+    ExecutePixelShader();
+}
+else
+{
+    // 0.3 < 0.8
+    // 角色被墙壁遮挡
+    // 可以提前剔除
+}
+```
+
+Reversed-Z 配合浮点深度缓冲区，可以改善远距离深度精度，减少 Z-Fighting（深度冲突）问题。
+
+### 一定要区分这两个概念
+
+- Early-Z / Late-Z 决定什么时候进行深度测试。
+- Traditional-Z / Reversed-Z 决定深度值如何映射以及如何比较。
+
+它们可以自由组合。
+
+---
+
+# 十一、动作游戏中的实际优化案例
+
+以类似鸣潮的大型开放世界动作游戏为例，以下是通用的工程优化思路。
+
+## 11.1 城市场景中的建筑遮挡
+
+假设玩家站在一栋大型建筑前面，建筑后面存在：
+
+- 100 个 NPC。
+- 大量植被。
+- 商店内部场景。
+- 远处复杂建筑。
+
+可以结合多层剔除机制。
+
+| 优化阶段 | 解决的问题 |
+|---|---|
+| 距离剔除 Distance Culling | 不绘制超出有效距离的物体 |
+| 视锥剔除 Frustum Culling | 不绘制摄像机视野外的物体 |
+| 遮挡剔除 Occlusion Culling | 尽量排除被完全遮挡的物体 |
+| Depth Prepass | 提前建立建筑深度 |
+| Hi-Z | 批量剔除被遮挡区域 |
+| Early-Z | 跳过剩余不可见片元的着色 |
+
+能在更早阶段剔除的物体，通常可以节省更多工作。
+
+例如一个完全被建筑挡住的 NPC，如果通过对象级遮挡剔除提前排除，就有机会连绘制提交、顶点变换等开销一起节省。
+
+仅依靠 Early-Z，通常只能减少后面的片元处理开销。
+
+---
+
+## 11.2 大面积草地
+
+草地具有以下特点：
+
+- 大量重复面片。
+- 大量相互遮挡。
+- 经常使用 Masked 材质。
+- 使用透明度裁剪。
+- 可能存在风吹草动的 WPO 顶点动画。
+
+这些特点可能导致 Early-Z 效率降低。
+
+常见优化方法：
+
+- 减少草地面片中完全透明的区域。
+- 优化草叶网格形状。
+- 使用距离 LOD。
+- 减少远处草地密度。
+- 限制远距离 WPO 计算。
+- 测试将 Masked 材质纳入深度预处理。
+- 减少不必要的复杂材质计算。
+
+---
+
+## 11.3 大量技能特效
+
+假设角色释放大招，屏幕上同时存在：
+
+- 火焰粒子。
+- 闪电。
+- 烟雾。
+- 冲击波。
+- 半透明刀光。
+- 爆炸特效。
+
+这些效果大量使用半透明材质。
+
+由于它们通常关闭深度写入，即使前面的粒子已经绘制，后面的粒子也可能继续执行昂贵的片元着色。
+
+优化方向包括：
+
+- 限制粒子屏幕覆盖面积。
+- 限制同屏粒子数量。
+- 降低特效材质复杂度。
+- 根据距离进行特效 LOD。
+- 减少无意义的透明区域。
+- 对合适的特效使用低分辨率渲染。
+- 尽可能利用不透明场景的深度测试。
+
+仅仅开启 Early Z Pass，通常无法解决大量半透明粒子互相重叠造成的性能问题。
+
+---
+
+# 十二、Early-Z 和 Normal Z 优缺点总结
+
+| 对比项 | Early-Z | Normal Z / Late-Z |
+|---|---|---|
+| 中文名称 | 提前深度测试 | 延迟深度测试 |
+| 执行时间 | 片元着色器之前 | 片元着色器之后 |
+| 被遮挡片元是否执行着色器 | 可以跳过 | 已经执行 |
+| 能否减少无效纹理采样 | 可以 | 不能通过晚期测试减少 |
+| 能否减少无效材质计算 | 可以 | 不能通过晚期测试减少 |
+| 能否直接减少顶点计算 | 不能 | 不能 |
+| 能否直接减少 Draw Call | 不能 | 不能 |
+| 任意自定义深度 | 受到限制 | 可以处理 |
+| Discard / Clip | 可能受到限制 | 可以处理 |
+| 着色器副作用 | 可能受到限制 | 可以保留 |
+| 对绘制顺序的性能敏感度 | 较高 | 相对较低 |
+| 主要优势 | 减少无效着色计算 | 保证复杂着色行为的正确性 |
+
+现代 GPU 可能在一次绘制中同时使用提前测试、延迟写入以及后续的深度确认，并不一定严格二选一。
+
+---
+
+# 十三、高频面试题及答案
+
+## 1. Early-Z 和 Normal Z 有什么区别？★★★★★
+
+Normal Z 在片元着色器执行之后进行深度测试，被遮挡的片元已经完成材质计算，产生了无效开销。
+
+Early-Z 将能够安全提前执行的深度测试放在片元着色器之前，提前剔除不可见片元，减少纹理采样、材质计算和相关的 GPU 开销。
+
+---
+
+## 2. Early-Z 剔除的是像素还是片元？★★★★★
+
+通常描述为提前剔除被遮挡的片元。
+
+严格来说，深度测试作用于采样点。当一个片元覆盖的相关采样点全部测试失败时，就有机会跳过对应的片元着色计算。
+
+---
+
+## 3. Normal Z 剔除的是像素还是片元？★★★★★
+
+Normal Z 拒绝的是已经完成着色、但深度测试失败的片元输出。
+
+对于深度测试失败的采样点，其颜色不会覆盖颜色缓冲区中已经存在的结果。
+
+---
+
+## 4. 为什么使用 Discard 会影响 Early-Z？★★★★★
+
+因为 Discard 是否执行需要等到片元着色器运行后才能确定。
+
+如果提前写入深度，之后又将片元丢弃，就可能错误遮挡后面的物体。
+
+现代 GPU 可以通过提前深度测试、延迟深度写入来保留部分优化。
+
+---
+
+## 5. 为什么修改 SV_Depth 会影响 Early-Z？★★★★★
+
+因为光栅化产生的深度不一定等于片元着色器输出的最终深度。
+
+如果使用原始深度提前剔除，就可能误删本应该显示的片元。
+
+除非能够通过保守深度语义保证修改方向，否则通常需要延迟深度判断。
+
+---
+
+## 6. Early-Z 为什么需要从前往后绘制？★★★★★
+
+因为 Early-Z 依赖已经存在的深度缓冲区。
+
+先绘制近处物体，可以提前建立有效的遮挡深度，使后面的物体直接深度测试失败。
+
+如果先绘制远处物体，远处物体往往也会通过深度测试，造成不必要的着色计算。
+
+---
+
+## 7. Early-Z 和 Z-Prepass 有什么区别？★★★★★
+
+Early-Z 是 GPU 提前执行深度测试的机制。
+
+Z-Prepass 是引擎额外安排的深度渲染阶段，通过提前建立深度缓冲区，提高后续正式渲染中的 Early-Z 剔除效率。
+
+---
+
+## 8. Early-Z 可以减少 Draw Call 吗？★★★★☆
+
+不能直接减少。
+
+Early-Z 发生在绘制命令提交以及几何处理之后，主要减少片元着色计算。
+
+如果需要减少 Draw Call，可以考虑：
+
+- Instancing（实例化）。
+- Mesh Merge（网格合并）。
+- HLOD（层次化细节层次）。
+- 对象级遮挡剔除。
+- 减少材质槽位。
+
+---
+
+## 9. Early-Z 可以完全消除 Overdraw 吗？★★★★☆
+
+不能。
+
+原因包括：
+
+- 物体绘制顺序不理想。
+- 半透明物体通常不写入深度。
+- Discard 和自定义深度可能限制提前测试。
+- GPU 以并行线程组执行着色计算。
+- 部分片元需要作为辅助线程参与导数计算。
+
+例如 GPU 常使用 2×2 的 Quad（四片元组）进行导数计算，即使其中部分片元不可见，也可能仍然需要执行部分着色器指令。[Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/direct3d11/d3d10-graphics-programming-guide-rasterizer-stage-rules?utm_source=chatgpt.com)
+
+因此，理论上剔除 50% 的片元，并不代表 GPU 耗时一定降低 50%。
+
+---
+
+## 10. 为什么 UE5 开启 Early Z Pass 后反而性能下降？★★★★★
+
+因为 Depth Prepass 本身具有额外开销。
+
+当场景中的材质非常简单、遮挡率较低，或者顶点处理非常昂贵时，额外的深度预处理成本可能超过节省的片元着色成本。
+
+需要结合 GPU 性能分析，比较开启前后的：
+
+- PrePass 耗时。
+- BasePass 耗时。
+- GPU 总帧时间。
+- 顶点和片元着色器调用次数。
+- 深度剔除效率。
+
+---
+
+# 十四、面试时建议记住的核心结论
+
+**Early-Z 的本质是利用已有的深度信息，提前判断片元的可见性，尽可能避免执行昂贵且无效的片元着色计算。**
+
+需要重点掌握以下六点：
+
+1. **Normal Z**：先着色，后进行深度测试。
+2. **Early-Z**：先进行深度测试，通过后再着色。
+3. **Z-Prepass**：额外绘制深度，为后续 Early-Z 提供遮挡信息。
+4. **Hi-Z**：利用层次化深度数据实现批量剔除。
+5. **Reversed-Z**：改变深度映射方式，提高深度精度。
+6. **Discard、SV_Depth、UAV**：可能限制 Early-Z 的优化能力，其中提前深度测试和提前深度写入需要分开理解。
