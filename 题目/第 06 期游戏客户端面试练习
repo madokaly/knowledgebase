@@ -1,0 +1,2259 @@
+# UE5 游戏客户端 · 每周面试练习（第 3 期）
+
+本期继续以**鸣潮类大型商业动作游戏、中高级 UE5 游戏客户端开发岗位**为背景，重点练习战斗判定、资源管理以及引擎内存管理。
+
+每道题都包含面试题目、底层原理、项目设计、C++ 实现、深入追问以及面试参考回答。
+
+本期代码以 UE5 常见接口为基础，部分业务函数为示意实现，未在具体 UE 工程中编译验证。
+
+---
+
+# 一、本期练习题目
+
+| 题目 | 考察方向 | 面试频率 | 难度 |
+|---|---|---|---|
+| 如何实现高速武器轨迹检测，避免攻击穿透、漏判和重复命中？ | 战斗系统、碰撞检测、网络同步 | ★★★★★ | 中高级 |
+| 如何设计大型动作游戏的技能资源异步加载系统？ | 资源管理、异步加载、性能优化 | ★★★★★ | 中高级 |
+| UE 的 UObject GC 如何避免战斗对象被错误回收？ | 引擎底层、对象生命周期、内存管理 | ★★★★★ | 高级 |
+
+建议先尝试独立回答每道题，控制在 3～5 分钟，然后再看详细解析。
+
+---
+
+# 二、第一题：高速武器轨迹检测
+
+## 2.1 面试题目
+
+假设你正在开发一款类似鸣潮的动作游戏，角色使用长剑进行高速挥砍。
+
+目前使用武器碰撞盒的 `OnComponentBeginOverlap` 进行攻击检测，出现了以下问题。
+
+- 武器挥动速度过快，偶尔穿过怪物却没有造成伤害。
+- 低帧率设备上的漏判更加严重。
+- 一次攻击对同一个怪物造成了多次伤害。
+- 武器可以隔着墙攻击怪物。
+- 客户端显示命中，服务器却没有判定命中。
+
+**请设计一套完整的武器攻击检测系统，解决以上问题。**
+
+---
+
+## 2.2 为什么高速武器会出现穿透？
+
+### ① 离散碰撞检测
+
+Discrete Collision Detection（离散碰撞检测）主要检查物体在某个时间点是否发生重叠。
+
+假设武器每秒移动 30 米，即 3000 cm/s。
+
+| 游戏帧率 | 每帧时间 | 每帧移动距离 |
+|---|---:|---:|
+| 120 FPS | 8.33 ms | 25 cm |
+| 60 FPS | 16.67 ms | 50 cm |
+| 30 FPS | 33.33 ms | 100 cm |
+| 15 FPS | 66.67 ms | 200 cm |
+
+假设怪物身体厚度只有 40 cm，在 30 FPS 下，武器可能直接从怪物前方移动到怪物后方。
+
+```mermaid
+flowchart LR
+    A["上一帧武器位置<br/>X = 0"] --> B["怪物碰撞区域<br/>X = 30～70"]
+    B --> C["当前帧武器位置<br/>X = 100"]
+    A -. "上一帧未重叠" .-> D["两次离散检测均未命中"]
+    C -. "当前帧未重叠" .-> D
+```
+
+这就是 Tunneling（隧穿现象）。
+
+如果武器碰撞体仅随动画更新位置，依赖离散的重叠结果，就可能出现这种情况。
+
+### ② 连续轨迹检测
+
+解决方案是记录上一帧和当前帧的位置，对两者之间的运动轨迹进行碰撞查询。
+
+UE 常用的检测方式如下。
+
+| 检测方式 | 中文名称 | 适用场景 |
+|---|---|---|
+| Line Trace | 射线检测 | 枪械、瞄准检测 |
+| Sphere Sweep | 球体扫掠 | 刀剑、拳头、高速攻击 |
+| Capsule Sweep | 胶囊体扫掠 | 突进、角色碰撞 |
+| Box Sweep | 盒体扫掠 | 宽刃武器、矩形攻击 |
+| Overlap | 重叠检测 | 范围技能、持续伤害区域 |
+| CCD | 连续碰撞检测 | 高速物理模拟物体 |
+
+对于动作游戏中的动画驱动近战武器，推荐重点掌握 **多点 Sphere Sweep（球体扫掠）**。
+
+---
+
+## 2.3 如何使用 Socket 进行武器检测？
+
+Socket（插槽）是附加在骨骼或者网格上的空间定位点。
+
+对于一把长剑，可以配置多个 Socket。
+
+| Socket 名称 | 位置 |
+|---|---|
+| Weapon_Root | 刀根 |
+| Weapon_01 | 刀身 25% |
+| Weapon_02 | 刀身 50% |
+| Weapon_03 | 刀身 75% |
+| Weapon_Tip | 刀尖 |
+
+每个 Socket 都需要记录上一帧的位置。
+
+```mermaid
+flowchart TB
+    A["攻击窗口开启"] --> B["获取武器全部 Socket 世界坐标"]
+    B --> C["保存初始位置"]
+    C --> D["动画更新并刷新骨骼"]
+    D --> E["获取当前 Socket 世界坐标"]
+    E --> F["各采样点执行 Sphere Sweep"]
+    F --> G["收集命中结果"]
+    G --> H["阵营过滤、遮挡判断、命中去重"]
+    H --> I["服务器结算伤害"]
+    I --> J{"攻击窗口结束？"}
+    J -->|否| K["更新历史位置"]
+    K --> D
+    J -->|是| L["清理本段攻击数据"]
+```
+
+### 为什么不能只检测刀尖？
+
+刀尖只覆盖武器外侧的运动轨迹。
+
+如果敌人贴近角色身体，刀身可能穿过敌人，但刀尖完全没有接触敌人。
+
+因此需要沿刀身设置多个检测点。
+
+### Socket 数量如何确定？
+
+假设有效刀身长度为 \(L\)，球体半径为 \(r\)，采样点数量为 \(N\)。
+
+为避免静止刀身中心线上出现采样空隙，应满足：
+
+\[
+\frac{L}{N-1}\leq 2r
+\]
+
+即：
+
+\[
+N\geq \left\lceil\frac{L}{2r}\right\rceil+1
+\]
+
+例如刀身长 100 cm，检测球半径为 10 cm，至少需要 6 个均匀分布的采样点。
+
+这只是中心线覆盖的最低几何条件。实际还需要考虑刀刃宽度、旋转误差、目标碰撞体大小和允许的判定容差。
+
+---
+
+## 2.4 C++ 实现多点球体扫掠
+
+### 第一步：定义检测数据
+
+```cpp
+// 武器检测点
+UPROPERTY(EditAnywhere, Category = "Combat")
+TArray<FName> WeaponSockets;
+
+// 球体检测半径，UE 默认单位为 cm
+UPROPERTY(EditAnywhere, Category = "Combat")
+float TraceRadius = 10.0f;
+
+// 武器网格组件
+UPROPERTY()
+TObjectPtr<UMeshComponent> WeaponMesh;
+
+// 上一次采样的世界坐标
+TArray<FVector> PreviousPositions;
+
+// 当前攻击段已经命中的对象
+TSet<TObjectKey<AActor>> HitActors;
+
+// 是否处于攻击判定窗口
+bool bTracing = false;
+
+// 当前攻击实例编号
+uint32 AttackInstanceId = 0;
+```
+
+这里使用 `TObjectKey` 保存对象身份，适合用作 `TSet` 元素，不需要为了命中去重而强引用怪物。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/object-pointers-in-unreal-engine?lang=en-US\&utm_source=chatgpt.com)
+
+### 第二步：开启攻击窗口
+
+通常使用 `AnimNotifyState`（动画通知状态）控制有效攻击时间。
+
+```cpp
+void UCombatComponent::BeginWeaponTrace()
+{
+    if (!IsValid(WeaponMesh) || WeaponSockets.IsEmpty())
+    {
+        return;
+    }
+
+    // 开启新一段攻击
+    ++AttackInstanceId;
+
+    // 清理上一段攻击的命中记录
+    HitActors.Reset();
+
+    // 清理历史位置，保留已分配的内存
+    PreviousPositions.Reset();
+
+    for (const FName& SocketName : WeaponSockets)
+    {
+        if (!WeaponMesh->DoesSocketExist(SocketName))
+        {
+            bTracing = false;
+            PreviousPositions.Reset();
+            return;
+        }
+
+        // 获取当前世界空间位置
+        PreviousPositions.Add(
+            WeaponMesh->GetSocketLocation(SocketName)
+        );
+    }
+
+    bTracing = true;
+}
+```
+
+注意，开启窗口时可以额外执行一次初始重叠查询，处理武器已经位于敌人体内的情况。
+
+### 第三步：执行轨迹检测
+
+```cpp
+void UCombatComponent::UpdateWeaponTrace()
+{
+    AActor* Owner = GetOwner();
+
+    if (!bTracing ||
+        !IsValid(Owner) ||
+        !IsValid(WeaponMesh) ||
+        !GetWorld() ||
+        PreviousPositions.Num() != WeaponSockets.Num())
+    {
+        return;
+    }
+
+    FCollisionQueryParams Params(
+        SCENE_QUERY_STAT(WeaponTrace),
+        false
+    );
+
+    // 忽略攻击者自身
+    Params.AddIgnoredActor(Owner);
+
+    // 武器若是独立 Actor，也需要忽略
+    if (AActor* WeaponActor = WeaponMesh->GetOwner())
+    {
+        Params.AddIgnoredActor(WeaponActor);
+    }
+
+    // 允许检测起始位置的重叠
+    Params.bFindInitialOverlaps = true;
+
+    TArray<FHitResult> Hits;
+
+    for (int32 i = 0; i < WeaponSockets.Num(); ++i)
+    {
+        const FVector Start = PreviousPositions[i];
+
+        const FVector End =
+            WeaponMesh->GetSocketLocation(WeaponSockets[i]);
+
+        Hits.Reset();
+
+        // 项目自定义 WeaponTrace 碰撞通道
+        GetWorld()->SweepMultiByChannel(
+            Hits,
+            Start,
+            End,
+            FQuat::Identity,
+            ECC_GameTraceChannel1,
+            FCollisionShape::MakeSphere(TraceRadius),
+            Params
+        );
+
+        // 即使 Sweep 返回 false，也需要检查 Hits
+        for (const FHitResult& Hit : Hits)
+        {
+            AActor* Target = Hit.GetActor();
+
+            if (!IsValid(Target))
+            {
+                continue;
+            }
+
+            // 项目业务函数，检查阵营、死亡等状态
+            if (!CanAttackTarget(Target))
+            {
+                continue;
+            }
+
+            const TObjectKey<AActor> TargetKey(Target);
+
+            // 同一段攻击不能重复命中
+            if (HitActors.Contains(TargetKey))
+            {
+                continue;
+            }
+
+            // 记录命中，避免伤害回调产生重复结算
+            HitActors.Add(TargetKey);
+
+            // 服务器负责最终伤害
+            if (Owner->HasAuthority())
+            {
+                ApplyCombatDamage(Target, Hit);
+            }
+            else
+            {
+                // 客户端预测表现
+                PlayPredictedHitEffect(Hit);
+            }
+        }
+
+        // 更新采样位置
+        PreviousPositions[i] = End;
+    }
+}
+```
+
+### 第四步：关闭攻击窗口
+
+```cpp
+void UCombatComponent::EndWeaponTrace()
+{
+    bTracing = false;
+
+    HitActors.Reset();
+    PreviousPositions.Reset();
+}
+```
+
+实际项目中，技能取消、角色死亡、武器切换、Montage 中断时，也需要执行对应的清理逻辑。
+
+上面的代码演示基础检测流程。复杂战斗建议先收集全部候选命中，再统一处理遮挡、命中优先级和伤害，避免伤害回调改变正在遍历的攻击状态。
+
+---
+
+## 2.5 高频深入追问：使用 Sweep 就一定不会漏判吗？
+
+**仍然可能漏判，尤其是高速旋转武器。**
+
+这是这道题区分初级与中高级开发者的重要知识点。
+
+### 原因：圆弧运动与直线扫掠存在误差
+
+假设角色挥动长剑，在两次采样之间旋转了 90°。
+
+刀尖实际走过的是圆弧，而 `Sphere Sweep` 在两个采样位置之间沿直线移动。
+
+可以通过下面的交互示意图观察。尝试增加扫掠段数，再切换到直线插值模式。
+
+
+
+虚线表示实际圆弧，蓝色区域表示球体扫掠覆盖范围。
+
+### 数学原理
+
+假设：
+
+- \(R\) 为刀尖到旋转中心的距离。
+- \(\theta\) 为两次采样之间的旋转角度。
+- \(N\) 为时间子步数量。
+
+对于固定转轴、均匀角度采样的情况，最大弧线误差为：
+
+\[
+e=R\left(1-\cos\frac{\theta}{2N}\right)
+\]
+
+假设武器长度为 100 cm，单帧旋转 90°。
+
+| 时间子步数量 | 最大轨迹误差 |
+|---:|---:|
+| 1 | 29.29 cm |
+| 2 | 7.61 cm |
+| 3 | 3.41 cm |
+| 4 | 1.92 cm |
+| 8 | 0.48 cm |
+
+如果要求误差不超过 2 cm，可以将这段旋转拆分为 4 次扫掠。
+
+### 一个非常容易犯的错误
+
+```cpp
+// 错误思路
+// 在两个刀尖世界坐标之间进行线性插值
+
+FVector Position = FMath::Lerp(
+    PreviousTipPosition,
+    CurrentTipPosition,
+    Alpha
+);
+```
+
+这样即使拆分成 100 个子步，各采样点仍然位于原来的直线上，无法恢复丢失的圆弧轨迹。
+
+### 正确实现思路
+
+对于刚性武器，可以对武器整体的位置和旋转进行插值，再计算局部采样点的世界坐标。
+
+```cpp
+for (int32 Step = 1; Step <= SubStepCount; ++Step)
+{
+    const float Alpha =
+        static_cast<float>(Step) / SubStepCount;
+
+    // 平移使用线性插值
+    const FVector Position = FMath::Lerp(
+        PreviousTransform.GetLocation(),
+        CurrentTransform.GetLocation(),
+        Alpha
+    );
+
+    // 旋转使用四元数球面插值
+    const FQuat Rotation = FQuat::Slerp(
+        PreviousTransform.GetRotation(),
+        CurrentTransform.GetRotation(),
+        Alpha
+    ).GetNormalized();
+
+    // 假设武器缩放保持不变
+    const FTransform SampleTransform(
+        Rotation,
+        Position,
+        CurrentTransform.GetScale3D()
+    );
+
+    // 将武器局部采样点转换到世界空间
+    const FVector TipPosition =
+        SampleTransform.TransformPosition(LocalTipPosition);
+
+    // 使用上一个子步位置和当前位置执行扫掠
+    SweepWeaponPoint(LastTipPosition, TipPosition);
+
+    LastTipPosition = TipPosition;
+}
+```
+
+这种方法可以近似恢复刚体旋转轨迹。
+
+如果武器存在复杂的骨骼变形、超过 180° 的快速旋转、Motion Warping（运动扭曲）或者非线性运动，仅依赖首尾姿态仍然存在误差。
+
+更加精确的方案包括：
+
+- 离线烘焙动画攻击轨迹。
+- 按动画时间读取中间采样姿态。
+- 使用独立配置的攻击碰撞曲线。
+- 根据实际动作角速度自适应增加采样次数。
+
+---
+
+## 2.6 如何解决一次攻击重复命中？
+
+常见原因有四个。
+
+- 多个 Socket 同时击中了一个怪物。
+- 怪物拥有多个受击碰撞组件。
+- 连续多帧检测到同一个怪物。
+- 客户端预测和服务器确认重复播放命中逻辑。
+
+需要根据技能类型设计不同的去重策略。
+
+| 技能类型 | 去重方式 |
+|---|---|
+| 普通挥砍 | 每个攻击段使用一个命中集合 |
+| 三段连击 | 每段分别维护命中集合 |
+| 持续旋风斩 | 记录每个目标的上次命中时间 |
+| 穿透箭 | 每个投射物独立记录命中目标 |
+| 多段爆炸 | 每次爆炸拥有独立的判定编号 |
+| Boss 多部位攻击 | 根据角色或部位分别去重 |
+
+例如持续旋风斩每 0.3 秒可以对同一目标造成一次伤害。
+
+```cpp
+// 记录每个目标上次命中的时间
+TMap<TObjectKey<AActor>, double> LastHitTimes;
+
+bool UCombatComponent::CanHitAgain(AActor* Target)
+{
+    const double Now = GetWorld()->GetTimeSeconds();
+
+    constexpr double HitInterval = 0.3;
+
+    const TObjectKey<AActor> Key(Target);
+
+    if (const double* LastTime = LastHitTimes.Find(Key))
+    {
+        if (Now - *LastTime < HitInterval)
+        {
+            return false;
+        }
+    }
+
+    LastHitTimes.Add(Key, Now);
+
+    return true;
+}
+```
+
+对于复杂技能，建议明确以下三个标识。
+
+- `AttackInstanceId`，本次技能释放编号。
+- `HitWindowId`，本次伤害判定段编号。
+- `TargetId`，被攻击目标编号。
+
+三者共同决定一次命中的业务身份。网络环境下需要使用双方能够识别的稳定标识，本地 `TObjectKey` 仅用于本地身份查询。
+
+---
+
+## 2.7 如何避免隔墙攻击？
+
+建议单独定义一个 `WeaponTrace` 碰撞检测通道。
+
+| 碰撞对象 | 响应方式 |
+|---|---|
+| 自己 | Ignore，忽略 |
+| 敌人受击盒 | Overlap，重叠 |
+| 墙壁 | Block，阻挡 |
+| 地形 | Block，阻挡 |
+| 特效组件 | Ignore，忽略 |
+| 普通装饰物 | 根据玩法决定 |
+
+`SweepMultiByChannel` 会返回沿途的重叠结果和最近的阻挡结果，遇到阻挡后不会继续向后检测。
+
+尤其要注意，该函数的 `bool` 返回值表示是否存在阻挡命中。如果只碰到了配置为 `Overlap` 的怪物，返回值可能是 `false`，但 `Hits` 中仍然存在怪物。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/Engine/Engine/UWorld/SweepMultiByChannel?application_version=5.5\&utm_source=chatgpt.com)
+
+不过，多点检测时某个 Socket 仍可能绕过墙壁，甚至已经位于墙壁另一侧。
+
+对于严格禁止隔墙攻击的技能，还可以增加一次从攻击者、武器握点到目标受击位置的遮挡检测，并根据技能规则决定是否允许攻击。
+
+---
+
+## 2.8 多人游戏中应该由谁进行攻击检测？
+
+推荐采用服务器权威判定结合客户端预测表现。
+
+```mermaid
+sequenceDiagram
+    participant C as 攻击者客户端
+    participant S as 服务器
+    participant T as 被攻击者客户端
+
+    C->>C: 播放攻击动画
+    C->>S: 请求释放技能、攻击编号、时间信息
+    S->>S: 校验技能、冷却、位置和状态
+    C->>C: 本地轨迹检测
+    C->>C: 预测播放命中特效
+    S->>S: 执行权威攻击检测
+    S->>S: 计算伤害、受击和霸体
+    S-->>C: 同步权威结果
+    S-->>T: 同步生命值和受击状态
+    C->>C: 确认或修正预测表现
+```
+
+### 专用服务器上的一个重要问题
+
+Dedicated Server（专用服务器）通常不进行画面渲染。
+
+如果骨骼组件根据是否可见决定骨骼刷新策略，那么服务器获取的 Socket 坐标可能没有及时更新。
+
+```cpp
+GetMesh()->VisibilityBasedAnimTickOption =
+    EVisibilityBasedAnimTickOption::
+    AlwaysTickPoseAndRefreshBones;
+```
+
+该选项会在没有渲染时继续更新动画姿态与骨骼变换。仅设置 `AlwaysTickPose` 并不保证未渲染时刷新骨骼变换。[Epic Developer Community](https://dev.epicgames.com/documentation/en-us/unreal-engine/API/Runtime/Engine/Components/EVisibilityBasedAnimTickOption?application_version=5.5\&utm_source=chatgpt.com)
+
+但如果服务器存在几百只怪物，全部执行完整动画求值会产生很大的 CPU 开销。
+
+大型项目可以考虑：
+
+| 方案 | 精度 | CPU 开销 |
+|---|---|---|
+| 实时完整骨骼检测 | 高 | 高 |
+| 攻击期间刷新必要骨骼 | 较高 | 中 |
+| 离线烘焙攻击轨迹 | 较高，依赖运行时修正 | 较低 |
+| 配置扇形、胶囊体攻击区域 | 取决于技能设计 | 低 |
+
+对于高延迟 PvP，还需要考虑历史碰撞体回溯。攻击者轨迹和目标碰撞体应当尽量对应同一判定时间，不能只扫掠攻击者的历史位置，却始终使用目标最新的位置。
+
+---
+
+## 2.9 高频面试追问及答案
+
+### 追问一：直接开启 CCD 不就可以了吗？
+
+CCD 主要解决物理模拟过程中高速碰撞体的连续碰撞问题。
+
+动画驱动的武器通常由骨骼姿态、组件附加关系和游戏逻辑控制，还涉及攻击生效窗口、阵营过滤、多目标穿透和伤害去重。
+
+因此近战系统通常需要主动执行轨迹查询。
+
+### 追问二：为什么 Physics Substepping 不能直接解决问题？
+
+Physics Substepping（物理子步）提高的是物理模拟的时间分辨率。
+
+如果动画仍然只提供了两个骨骼姿态，物理子步不会自动生成真实的中间武器动画姿态。
+
+需要单独设计战斗轨迹采样机制。
+
+### 追问三：如何优化大量怪物的武器检测？
+
+假设：
+
+- 100 只怪物同时攻击。
+- 每只怪物 6 个 Socket。
+- 每帧执行 4 个时间子步。
+
+每帧查询数量为：
+
+\[
+100\times6\times4=2400
+\]
+
+60 FPS 下每秒达到 144000 次查询。
+
+优化方式包括：
+
+- 只在攻击有效窗口执行检测。
+- 根据角速度和武器长度动态调整采样次数。
+- 使用简单碰撞体。
+- 先进行距离与空间粗筛。
+- 普通怪物使用配置式攻击区域。
+- 重要技能使用精确武器轨迹。
+- 复用查询结果数组，减少内存分配。
+
+### 追问四：动画通知和武器检测谁先执行？
+
+攻击通知负责控制判定窗口，检测逻辑需要确保读取到已经完成更新的骨骼变换。
+
+可以通过 Tick 依赖、骨骼变换完成回调等方式安排检测时机。
+
+如果直接在不合适的 Tick 阶段读取 Socket，可能读到上一帧骨骼位置，导致武器特效和实际判定错位。
+
+---
+
+## 2.10 面试参考回答
+
+> 我会使用 AnimNotifyState 控制攻击生效窗口，在武器刀根、刀身和刀尖设置多个 Socket，记录前后采样位置，通过 Sphere Sweep 检测运动轨迹。
+>
+> 对于高速旋转武器，由于直线扫掠无法完整覆盖圆弧，我会根据旋转角度和允许误差进行自适应子步采样，必要时使用离线烘焙轨迹。
+>
+> 命中后按攻击实例和伤害段维护去重集合，同时进行阵营、遮挡和战斗状态校验。
+>
+> 网络环境下客户端预测命中表现，服务器负责最终伤害结算，并保证服务器骨骼刷新正确。对于大量怪物，还会使用简化攻击区域和轨迹烘焙降低 CPU 开销。
+
+---
+
+# 三、第二题：大型动作游戏技能资源异步加载系统
+
+## 3.1 面试题目
+
+假设游戏中有：
+
+- 100 个可操作角色。
+- 每个角色拥有 20 个技能。
+- 每个技能包含动画、特效、音效、材质和镜头资源。
+- 玩家可以随时切换队伍中的三个角色。
+- 游戏支持开放世界、多人联机以及资源热更新。
+
+目前项目出现以下问题。
+
+1. 加载技能配置表时，所有技能资源都被加载进入内存。
+2. 第一次释放技能时出现明显卡顿。
+3. 切换角色后内存持续增长。
+4. 异步加载完成时，角色可能已经被销毁。
+5. 多个角色同时请求相同资源，释放时发生错误。
+
+**请设计一套完整的技能资源管理系统。**
+
+---
+
+## 3.2 为什么加载配置表会把所有技能资源一起加载？
+
+核心原因通常是 Hard Reference（硬引用）。
+
+### 错误设计
+
+```cpp
+USTRUCT(BlueprintType)
+struct FSkillConfig : public FTableRowBase
+{
+    GENERATED_BODY()
+
+    UPROPERTY(EditAnywhere)
+    int32 SkillId;
+
+    // 动画硬引用
+    UPROPERTY(EditAnywhere)
+    TObjectPtr<UAnimMontage> Montage;
+
+    // 特效硬引用
+    UPROPERTY(EditAnywhere)
+    TObjectPtr<UNiagaraSystem> Effect;
+
+    // 音效硬引用
+    UPROPERTY(EditAnywhere)
+    TObjectPtr<USoundBase> Sound;
+};
+```
+
+加载 DataTable 时，其硬引用依赖也会被加载。
+
+而特效资源又可能引用材质，材质继续引用贴图，形成庞大的依赖关系。
+
+```mermaid
+flowchart TD
+    A["技能配置表 DataTable"] --> B["技能 A"]
+    A --> C["技能 B"]
+    A --> D["其他技能"]
+    B --> E["动画 Montage"]
+    B --> F["Niagara 特效"]
+    B --> G["音效 Sound"]
+    F --> H["材质 Material"]
+    H --> I["贴图 Texture"]
+    C --> J["其他动画与特效"]
+    D --> K["大量间接依赖"]
+```
+
+假设每个技能独占资源平均为 5 MB，2000 个技能的简单估算就达到约 10 GB。实际占用还受到资源复用、压缩与流送策略影响。
+
+---
+
+## 3.3 使用软引用解决资源依赖
+
+### 推荐设计
+
+```cpp
+USTRUCT(BlueprintType)
+struct FSkillConfig : public FTableRowBase
+{
+    GENERATED_BODY()
+
+    UPROPERTY(EditAnywhere)
+    int32 SkillId = 0;
+
+    // 技能伤害倍率
+    UPROPERTY(EditAnywhere)
+    float DamageRate = 1.0f;
+
+    // 动画软引用
+    UPROPERTY(EditAnywhere)
+    TSoftObjectPtr<UAnimMontage> Montage;
+
+    // 特效软引用
+    UPROPERTY(EditAnywhere)
+    TSoftObjectPtr<UNiagaraSystem> Effect;
+
+    // 音效软引用
+    UPROPERTY(EditAnywhere)
+    TSoftObjectPtr<USoundBase> Sound;
+
+    // 技能类软引用
+    UPROPERTY(EditAnywhere)
+    TSoftClassPtr<UGameplayAbility> AbilityClass;
+};
+```
+
+### 常见指针类型区别
+
+| 类型 | 中文含义 | 是否形成资源硬依赖 | 是否可以阻止 GC |
+|---|---|---|---|
+| `TObjectPtr<T>` | UObject 对象指针 | 作为序列化对象属性时通常会 | GC 可见强引用时可以 |
+| `TSoftObjectPtr<T>` | 软对象引用 | 否 | 否 |
+| `TSoftClassPtr<T>` | 软类引用 | 否 | 否 |
+| `TWeakObjectPtr<T>` | 弱对象引用 | 否 | 否 |
+| `TSubclassOf<T>` | 受类型限制的类引用 | 通常会 | GC 可见强引用时可以 |
+| `FSoftObjectPath` | 软对象路径 | 否 | 否 |
+
+### TSoftObjectPtr 底层原理
+
+可以将其理解成资产路径与弱对象缓存的组合。
+
+```cpp
+// 概念性结构，省略引擎内部实现
+struct FSoftObjectPtrConcept
+{
+    // 资源路径
+    FSoftObjectPath ObjectPath;
+
+    // 已加载对象的弱引用缓存
+    FWeakObjectPtr WeakPtr;
+};
+```
+
+常用方法：
+
+```cpp
+// 是否没有配置资源路径
+Skill.Montage.IsNull();
+
+// 当前是否能获取到有效对象
+Skill.Montage.IsValid();
+
+// 是否存在路径但当前对象尚未解析
+Skill.Montage.IsPending();
+
+// 获取已经加载的资源
+// 不会主动同步加载
+UAnimMontage* Montage = Skill.Montage.Get();
+
+// 获取资源路径
+FSoftObjectPath Path =
+    Skill.Montage.ToSoftObjectPath();
+
+// 同步加载，可能导致游戏线程阻塞
+UAnimMontage* LoadedMontage =
+    Skill.Montage.LoadSynchronous();
+```
+
+**一个常见面试陷阱是把软引用理解成自动异步加载。**
+
+软引用提供了延迟加载能力，具体加载时机仍然需要由业务系统决定。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/object-pointers-in-unreal-engine?lang=en-US\&utm_source=chatgpt.com)
+
+---
+
+## 3.4 AssetManager 和 StreamableManager 的区别
+
+这是资源管理面试中的高频问题。
+
+| 对比项 | UAssetManager | FStreamableManager |
+|---|---|---|
+| 中文名称 | 资产管理器 | 流式加载管理器 |
+| 类型 | UObject | 普通 C++ 类 |
+| 管理层级 | 项目资产管理 | 具体资源加载 |
+| 主要标识 | FPrimaryAssetId | FSoftObjectPath |
+| 资产分类 | 支持 | 不负责业务分类 |
+| Asset Bundle | 支持 | 由上层组织 |
+| 异步加载 | 支持 | 支持 |
+| 生命周期控制 | 主资产加载与卸载状态 | StreamableHandle |
+| 打包管理 | 支持规则、Cook、Chunk 管理 | 不负责项目打包规则 |
+
+两者可以组合使用。
+
+```mermaid
+flowchart TD
+    A["战斗系统 / GAS"] --> B["项目技能资源管理器"]
+    B --> C["UAssetManager<br/>资产分类与分组"]
+    C --> D["FStreamableManager<br/>路径加载与句柄"]
+    D --> E["异步包加载系统"]
+    E --> F["磁盘与 IoStore"]
+    E --> G["UObject 创建、反序列化与初始化"]
+    G --> H["资源加载完成回调"]
+    H --> B
+```
+
+`UAssetManager` 提供主资产识别、资产扫描、分组、加载及打包管理。`FStreamableManager` 则可以直接根据资源路径发起异步加载。[Epic Developer Community](https://dev.epicgames.com/documentation/en-us/unreal-engine/asset-management-in-unreal-engine?utm_source=chatgpt.com)
+
+---
+
+## 3.5 如何设计大型项目的资源分组？
+
+推荐使用 `UPrimaryDataAsset`（主数据资产）结合 Asset Bundle（资产分组）。
+
+### 按角色配置资源
+
+```cpp
+UCLASS(BlueprintType)
+class UCharacterSkillAsset : public UPrimaryDataAsset
+{
+    GENERATED_BODY()
+
+public:
+
+    // 角色信息界面需要的资源
+    UPROPERTY(EditAnywhere, meta = (AssetBundles = "UI"))
+    TSoftObjectPtr<UTexture2D> CharacterIcon;
+
+    // 战斗核心动画
+    UPROPERTY(EditAnywhere, meta = (AssetBundles = "Combat"))
+    TArray<TSoftObjectPtr<UAnimMontage>> CombatMontages;
+
+    // 普通技能特效
+    UPROPERTY(EditAnywhere, meta = (AssetBundles = "Combat"))
+    TArray<TSoftObjectPtr<UNiagaraSystem>> CombatEffects;
+
+    // 大招演出资源
+    UPROPERTY(EditAnywhere, meta = (AssetBundles = "Ultimate"))
+    TSoftObjectPtr<ULevelSequence> UltimateSequence;
+
+    // 大招特效
+    UPROPERTY(EditAnywhere, meta = (AssetBundles = "Ultimate"))
+    TArray<TSoftObjectPtr<UNiagaraSystem>> UltimateEffects;
+};
+```
+
+`UPrimaryDataAsset` 自带主资产 ID 和资产分组支持。还需要在项目 Asset Manager 设置中正确配置资产扫描类型、目录及打包规则。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/Engine/Engine/UPrimaryDataAsset?application_version=5.5\&utm_source=chatgpt.com)
+
+### 资源分级策略
+
+| 分组 | 资源内容 | 加载时机 | 释放时机 |
+|---|---|---|---|
+| Common | 公共受击、通用特效 | 进入游戏 | 离开对应玩法 |
+| UI | 头像、技能图标 | 打开界面前 | 关闭后延迟释放 |
+| Combat | 普攻、闪避、常用技能 | 进入队伍前 | 离开队伍后 |
+| Ultimate | 大招动画、演出、特效 | 提前预加载 | 根据复用情况释放 |
+| Boss | Boss 专属技能 | 接近战斗区域 | 离开战斗区域 |
+| Remote | 远端玩家简化表现 | 进入网络相关范围 | 离开相关范围 |
+
+### 三角色即时切换如何处理？
+
+```mermaid
+flowchart TD
+    A["玩家当前队伍"] --> B["角色 A · 当前操作"]
+    A --> C["角色 B · 后台待命"]
+    A --> D["角色 C · 后台待命"]
+    B --> E["核心技能全部就绪"]
+    C --> F["切人和战斗资源就绪"]
+    D --> G["切人和战斗资源就绪"]
+    E --> H["按需预加载大招演出"]
+    F --> H
+    G --> H
+```
+
+对于允许无缝切人的动作游戏，后台角色随时可能登场，因此需要提前准备其切人攻击、基础动作以及立即可用的技能资源。
+
+不能等玩家按下切换键后才开始加载核心技能。
+
+---
+
+## 3.6 C++ 实现技能异步加载
+
+### 第一步：保存加载句柄和运行时资源
+
+```cpp
+// 当前异步加载请求
+TSharedPtr<FStreamableHandle> LoadHandle;
+
+// 加载完成后持有资源，避免被 GC
+UPROPERTY(Transient)
+TObjectPtr<UAnimMontage> LoadedMontage;
+
+UPROPERTY(Transient)
+TObjectPtr<UNiagaraSystem> LoadedEffect;
+
+// 请求版本号
+uint32 RequestVersion = 0;
+```
+
+### 第二步：发起异步加载
+
+```cpp
+void USkillResourceComponent::LoadSkillAssets(
+    const FSkillConfig& Config)
+{
+    // 使历史请求失效，并释放本组件原有资源
+    ReleaseSkillAssets();
+
+    const uint32 CurrentVersion = RequestVersion;
+
+    // 本例要求动画必须配置
+    if (Config.Montage.IsNull())
+    {
+        OnSkillLoadFailed();
+        return;
+    }
+
+    TArray<FSoftObjectPath> Paths;
+
+    Paths.Add(Config.Montage.ToSoftObjectPath());
+
+    if (!Config.Effect.IsNull())
+    {
+        Paths.AddUnique(Config.Effect.ToSoftObjectPath());
+    }
+
+    FStreamableManager& Manager =
+        UAssetManager::GetStreamableManager();
+
+    // 弱引用，避免异步回调访问销毁的组件
+    TWeakObjectPtr<USkillResourceComponent> WeakThis(this);
+
+    // 拷贝需要的软引用，避免捕获临时配置引用
+    const auto MontageRef = Config.Montage;
+    const auto EffectRef = Config.Effect;
+
+    LoadHandle = Manager.RequestAsyncLoad(
+        Paths,
+        FStreamableDelegate::CreateLambda(
+            [WeakThis, CurrentVersion, MontageRef, EffectRef]()
+            {
+                USkillResourceComponent* Self = WeakThis.Get();
+
+                if (!Self)
+                {
+                    return;
+                }
+
+                // 避免旧请求覆盖新角色或新技能的数据
+                if (Self->RequestVersion != CurrentVersion)
+                {
+                    return;
+                }
+
+                Self->LoadedMontage = MontageRef.Get();
+                Self->LoadedEffect = EffectRef.Get();
+
+                // 加载结束仍然需要检查必需资源
+                if (!Self->LoadedMontage)
+                {
+                    Self->OnSkillLoadFailed();
+                    return;
+                }
+
+                // 本例特效属于可降级资源
+                Self->OnSkillAssetsReady();
+            }
+        )
+    );
+
+    if (!LoadHandle.IsValid())
+    {
+        OnSkillLoadFailed();
+    }
+}
+```
+
+### 第三步：释放资源
+
+```cpp
+void USkillResourceComponent::ReleaseSkillAssets()
+{
+    // 所有旧请求失效
+    ++RequestVersion;
+
+    if (LoadHandle.IsValid())
+    {
+        if (LoadHandle->IsLoadingInProgress())
+        {
+            // 取消当前请求
+            LoadHandle->CancelHandle();
+        }
+        else
+        {
+            // 释放句柄持有的资源
+            LoadHandle->ReleaseHandle();
+        }
+
+        LoadHandle.Reset();
+    }
+
+    // 清空业务层强引用
+    LoadedMontage = nullptr;
+    LoadedEffect = nullptr;
+}
+```
+
+角色离场时，还需要在 `EndPlay` 等生命周期节点执行释放操作。
+
+```cpp
+void USkillResourceComponent::EndPlay(
+    const EEndPlayReason::Type EndPlayReason)
+{
+    ReleaseSkillAssets();
+
+    Super::EndPlay(EndPlayReason);
+}
+```
+
+上述代码演示单个组件独立持有请求的模式。多个业务模块共享资源时，需要由统一管理器协调请求和释放。
+
+---
+
+## 3.7 StreamableHandle 底层作用是什么？
+
+这是非常重要的追问。
+
+`FStreamableHandle`（流式加载句柄）代表一次资源加载请求以及与该请求关联的资源持有状态。
+
+| API | 作用 |
+|---|---|
+| `GetProgress()` | 获取加载进度 |
+| `HasLoadCompleted()` | 判断请求是否完成 |
+| `IsLoadingInProgress()` | 判断是否正在加载 |
+| `GetLoadedAsset()` | 获取已加载的资产 |
+| `GetLoadedAssets()` | 获取多个资产 |
+| `CancelHandle()` | 取消请求并阻止完成回调 |
+| `ReleaseHandle()` | 释放句柄的资源持有状态 |
+| `WaitUntilComplete()` | 阻塞等待完成 |
+
+需要区分三个概念。
+
+1. `TSharedPtr<FStreamableHandle>` 管理的是 C++ 加载句柄。
+2. 活跃句柄可以通过加载系统保持对应 UObject 资源存活。
+3. 业务对象也可以通过 `UPROPERTY` 独立持有已加载资源。
+
+另外，`HasLoadCompleted()` 为真仍然可能存在加载失败的资源，失败条目可能为 `nullptr`。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/Engine/Engine/FStreamableHandle?application_version=5.5\&utm_source=chatgpt.com)
+
+### LoadPrimaryAsset 和 PreloadPrimaryAssets 的区别
+
+| 接口 | 生命周期特点 |
+|---|---|
+| `LoadPrimaryAsset` | AssetManager 管理正式加载状态，通常需要显式卸载 |
+| `PreloadPrimaryAssets` | 通过预加载句柄维持资源，释放句柄后可失去该持有关系 |
+| `RequestAsyncLoad` | 根据句柄管理模式以及业务强引用控制生命周期 |
+| `UnloadPrimaryAsset` | 移除对应主资产的正式加载状态 |
+
+预加载适合可能即将使用的资源，正式加载适合当前确定需要长期使用的资源。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/Engine/UAssetManager/PreloadPrimaryAssets?utm_source=chatgpt.com)
+
+---
+
+## 3.8 多个角色共享资源如何处理？
+
+假设角色 A 和角色 B 同时使用一个火焰特效。
+
+如果角色 A 离开队伍时直接取消共享句柄，就可能影响角色 B。
+
+可以设计业务层引用计数。
+
+```cpp
+struct FSkillResourceEntry
+{
+    // 业务使用者数量
+    int32 RefCount = 0;
+
+    // 实际资源加载句柄
+    TSharedPtr<FStreamableHandle> Handle;
+
+    // 等待资源完成的业务回调
+    TArray<FSimpleDelegate> PendingCallbacks;
+};
+
+// 资源路径对应缓存记录
+TMap<FSoftObjectPath, FSkillResourceEntry> ResourceCache;
+```
+
+运行过程：
+
+| 操作 | 引用计数 | 资源状态 |
+|---|---:|---|
+| 角色 A 请求资源 | 1 | 开始加载 |
+| 角色 B 请求相同资源 | 2 | 复用请求 |
+| 加载完成 | 2 | 通知两个角色 |
+| 角色 A 离开 | 1 | 继续保留 |
+| 角色 B 离开 | 0 | 进入待释放状态 |
+| 超过缓存时间 | 0 | 释放句柄 |
+
+实际项目还需要处理：
+
+- 请求合并。
+- 回调取消与失效。
+- 加载失败与重试。
+- 多个 Bundle 的同时需求。
+- 内存预算。
+- LRU（最近最少使用）缓存淘汰。
+
+业务引用计数负责判断哪些系统仍需要资源，最终 UObject 内存释放依然遵循 UE 的 GC 机制。
+
+---
+
+## 3.9 高频深入追问：为什么异步加载完成后第一次释放技能仍然卡顿？
+
+因为资源加载完成后，还有可能存在首次使用的初始化开销。
+
+| 卡顿原因 | 解决方案 |
+|---|---|
+| PSO 首次创建 | PSO 预缓存 |
+| Niagara 首次激活 | 特效预热、组件池 |
+| 材质与着色器相关初始化 | 提前准备渲染资源 |
+| Actor 首次生成 | 对象池或提前生成 |
+| 动画实例初始化 | 提前初始化必要组件 |
+| 纹理 Mip 流送 | 提前请求所需清晰度 |
+| 加载完成回调集中执行 | 分帧初始化 |
+| 大量 UObject 创建 | 控制加载批次与并发 |
+
+因此技能资源管理需要区分多个阶段。
+
+```mermaid
+flowchart LR
+    A["未加载"] --> B["异步加载中"]
+    B --> C["资源对象已加载"]
+    C --> D["初始化与预热"]
+    D --> E["技能可用"]
+    B --> F["加载失败"]
+    F --> G["重试或降级"]
+    G --> B
+```
+
+尤其需要区分：
+
+- Loaded，资源对象已经加载。
+- Ready，业务已经满足使用条件。
+
+---
+
+## 3.10 其他高频面试追问
+
+### 追问一：使用软引用后，资源一定会被打包吗？
+
+不能仅凭运行时存在资源路径来保证。
+
+需要检查：
+
+- Asset Manager 扫描配置。
+- Primary Asset 的 Cook 规则。
+- 资源依赖关系。
+- Primary Asset Label。
+- Chunk 分包配置。
+- 动态拼接路径对应的资源是否被纳入 Cook。
+
+### 追问二：为什么释放句柄后内存没有下降？
+
+常见原因包括：
+
+- 其他组件仍然持有强引用。
+- AssetManager 仍然保留正式加载状态。
+- 其他加载句柄仍然活跃。
+- 蓝图 CDO（类默认对象）存在硬引用。
+- 对象池仍然持有资源。
+- GC 尚未执行。
+- 内存分配器保留了已释放的内存块。
+- 渲染线程或 GPU 资源尚未完成释放。
+
+排查工具包括 Reference Viewer、Size Map、Asset Audit、Unreal Insights、Memory Insights 和 `memreport -full`。
+
+### 追问三：GAS 技能类本身是否也会导致大量资源加载？
+
+会。
+
+例如 `UGameplayAbility` 蓝图的默认属性直接引用了大量 Montage、Niagara、音效和材质。
+
+当技能类加载并创建 CDO 时，其硬引用依赖也可能被加载。
+
+因此大型项目通常会将技能逻辑和表现资源拆分，使用技能 ID、主数据资产以及软引用组织资源。
+
+### 追问四：玩家释放技能时资源还没有加载完成怎么办？
+
+可以根据资源重要程度处理。
+
+- 核心战斗资源提前完成加载，保证技能可用。
+- 非关键特效使用低成本替代表现。
+- 远端角色使用简化表现。
+- 尚未准备好的角色暂缓进入可操作状态。
+- 对加载失败资源进行记录、重试或降级。
+
+联网游戏的权威伤害逻辑应避免依赖纯表现资源的加载结果。
+
+---
+
+## 3.11 面试参考回答
+
+> 我会将技能数值配置和表现资源分离，通过 TSoftObjectPtr 和 TSoftClassPtr 避免配置表产生大量硬引用。
+>
+> 使用 AssetManager 管理主资产和 Asset Bundle，按照角色、战斗、UI、大招等维度进行分组，通过 StreamableManager 发起具体异步加载请求。
+>
+> 对当前队伍的核心技能提前加载，对可能使用的资源进行预加载，同时通过加载句柄、业务引用计数和缓存淘汰策略管理生命周期。
+>
+> 异步回调使用弱引用和请求版本号解决对象销毁、角色切换以及旧请求覆盖问题。对于首次释放技能卡顿，还需要考虑 PSO、Niagara 和组件初始化等预热开销。
+
+---
+
+# 四、第三题：UE 的 UObject GC 如何避免战斗对象被错误回收？
+
+## 4.1 面试题目
+
+战斗系统中，你创建了一个技能运行时对象。
+
+```cpp
+class UCombatComponent : public UActorComponent
+{
+    GENERATED_BODY()
+
+public:
+
+    USkillRuntime* CurrentSkill;
+
+    void StartSkill()
+    {
+        CurrentSkill = NewObject<USkillRuntime>(this);
+    }
+};
+```
+
+游戏正常运行一段时间后，偶尔访问 `CurrentSkill` 发生崩溃。
+
+通过测试发现，执行垃圾回收后更容易复现。
+
+请回答：
+
+1. 为什么对象可能被 GC 回收？
+2. `NewObject` 已经传入了 Outer，为什么还会被回收？
+3. 添加 `UPROPERTY` 为什么能够解决？
+4. `TObjectPtr` 是否一定能阻止 GC？
+5. 普通 C++ 类如何持有 UObject？
+6. 增量 GC 如何保证跨帧引用变化的正确性？
+
+---
+
+## 4.2 UE 的 GC 底层原理
+
+GC（Garbage Collection，垃圾回收）主要负责 UObject 的内存生命周期管理。
+
+UE 使用 Mark and Sweep（标记与清扫）思想，通过 Reachability Analysis（可达性分析）确定对象能否继续存活。
+
+### 核心概念
+
+| 名词 | 中文解释 |
+|---|---|
+| Root Set | 根对象集合 |
+| Reference Chain | 引用链 |
+| Reachability Analysis | 可达性分析 |
+| Mark | 标记 |
+| Sweep | 清扫 |
+| Unreachable | 不可达对象 |
+| Garbage | 已被判定为垃圾的对象 |
+| Write Barrier | 写屏障 |
+| GC Cluster | GC 对象集群 |
+
+### 引用关系示意图
+
+```mermaid
+flowchart TD
+    R["GC Root 根集合"] --> W["World"]
+    W --> L["Level"]
+    L --> A["Character"]
+    A --> C["CombatComponent"]
+    C -->|UPROPERTY 强引用| S["SkillRuntime"]
+    S -->|UPROPERTY 强引用| E["技能资源"]
+    C -. "未注册的裸指针" .-> B["临时战斗对象"]
+    X["对象 X"] --> Y["对象 Y"]
+    Y --> X
+
+    style S fill:#d5f5df,stroke:#228b22,color:#163e21
+    style E fill:#d5f5df,stroke:#228b22,color:#163e21
+    style B fill:#fbdada,stroke:#bb3333,color:#691c1c
+    style X fill:#fbdada,stroke:#bb3333,color:#691c1c
+    style Y fill:#fbdada,stroke:#bb3333,color:#691c1c
+```
+
+假设图中没有其他引用关系：
+
+- `SkillRuntime` 可以通过根对象的引用链访问，因此能够存活。
+- 技能资源通过 `SkillRuntime` 持有，也能够存活。
+- 临时战斗对象只存在一个 GC 无法识别的裸指针，可能被回收。
+- 对象 X 和 Y 相互引用，但无法从根集合访问，也可以被回收。
+
+这也是 UE 的 GC 可以处理普通 UObject 循环引用的原因。
+
+---
+
+## 4.3 GC 执行流程
+
+可以将底层过程简化为以下几个阶段。
+
+```mermaid
+flowchart TD
+    A["触发垃圾回收"] --> B["确定根对象和保留对象"]
+    B --> C["遍历 GC 可见引用"]
+    C --> D["标记可达 UObject"]
+    D --> E["收集不可达对象"]
+    E --> F["BeginDestroy"]
+    F --> G{"异步资源清理完成？"}
+    G -->|否| H["等待后续清理"]
+    H --> G
+    G -->|是| I["FinishDestroy"]
+    I --> J["析构对象并释放内存"]
+```
+
+相关源码主要位于：
+
+| 源码文件 | 主要作用 |
+|---|---|
+| `GarbageCollection.cpp` | GC 主流程、可达性分析 |
+| `UObjectArray.cpp` | UObject 全局对象数组管理 |
+| `GCObject.h` | 非 UObject 对象向 GC 注册引用 |
+| `ObjectPtr.h` | TObjectPtr 相关实现 |
+| `WeakObjectPtr.cpp` | 弱引用有效性判断 |
+| `UObjectGlobals.cpp` | UObject 创建等全局操作 |
+| `Obj.cpp` | UObject 生命周期相关逻辑 |
+
+具体内部函数会随着 UE5 小版本演进发生变化。
+
+### 概念性伪代码
+
+```cpp
+void CollectGarbageConcept()
+{
+    // 1. 获取根对象集合
+    TArray<UObject*> WorkList = GetRootObjects();
+
+    // 2. 从根集合开始遍历
+    while (!WorkList.IsEmpty())
+    {
+        UObject* Object = WorkList.Pop();
+
+        if (IsAlreadyMarked(Object))
+        {
+            continue;
+        }
+
+        // 当前对象可以从根集合访问
+        MarkReachable(Object);
+
+        // 获取反射属性和手动注册的引用
+        TArray<UObject*> References =
+            CollectReferences(Object);
+
+        for (UObject* Ref : References)
+        {
+            if (Ref)
+            {
+                WorkList.Add(Ref);
+            }
+        }
+    }
+
+    // 3. 处理不可达对象
+    for (UObject* Object : AllObjects)
+    {
+        if (!IsReachable(Object))
+        {
+            ScheduleDestruction(Object);
+        }
+    }
+}
+```
+
+真实引擎还包含并行处理、GC Cluster、增量分析、对象标志以及分阶段清理等优化。
+
+---
+
+## 4.4 为什么裸指针无法阻止 GC？
+
+回到题目中的代码。
+
+```cpp
+USkillRuntime* CurrentSkill;
+```
+
+它是一个普通 C++ 成员变量。
+
+编译器知道这里保存了一个指针，但如果没有通过反射或者其他机制注册引用，UE 的 GC 无法从这个成员发现对应对象。
+
+```cpp
+CurrentSkill = NewObject<USkillRuntime>(this);
+```
+
+执行后可能出现：
+
+1. 创建 `USkillRuntime` 对象。
+2. 将对象地址保存到普通裸指针。
+3. GC 开始执行。
+4. GC 无法通过有效的引用链找到该对象。
+5. 对象被回收。
+6. 普通指针仍然保存原来的地址。
+7. 再次访问产生悬空指针问题。
+
+无法被 GC 识别的裸指针不会自动获得对象生命周期保护，也不会保证在对象销毁后自动清空。[Epic Developer Community](https://dev.epicgames.com/documentation/en-us/unreal-engine/unreal-object-handling-in-unreal-engine?utm_source=chatgpt.com)
+
+### 正确写法
+
+```cpp
+UPROPERTY(Transient)
+TObjectPtr<USkillRuntime> CurrentSkill;
+```
+
+```cpp
+void UCombatComponent::StartSkill()
+{
+    CurrentSkill = NewObject<USkillRuntime>(this);
+}
+```
+
+只要当前组件仍然可达，并且该对象没有被主动标记销毁，这条强引用就能使技能运行时对象保持可达。
+
+---
+
+## 4.5 UPROPERTY 为什么能够阻止 GC？
+
+`UPROPERTY` 是 UE 反射系统中的属性声明标记。
+
+经过 UHT（Unreal Header Tool，虚幻头文件工具）处理后，引擎会为相应属性生成反射信息。
+
+例如：
+
+```cpp
+UPROPERTY()
+TObjectPtr<USkillRuntime> CurrentSkill;
+```
+
+引擎能够获知：
+
+- 属性所属的类。
+- 属性类型。
+- 属性在对象内存中的偏移。
+- 该属性是否包含 UObject 引用。
+- GC 应如何遍历这个引用。
+
+GC 可以利用生成的引用遍历信息找到 `CurrentSkill` 指向的对象。
+
+### 注意一个容易混淆的点
+
+```cpp
+UPROPERTY()
+TWeakObjectPtr<AActor> Target;
+```
+
+虽然这里也使用了 `UPROPERTY`，但它依然是弱引用，无法阻止目标对象被回收。
+
+**是否能够保活对象，取决于 GC 可见性和引用类型。**
+
+---
+
+## 4.6 高频追问：Outer 能否保证对象不被回收？
+
+不能仅依靠 Outer 保证。
+
+```cpp
+USkillRuntime* Skill =
+    NewObject<USkillRuntime>(CombatComponent);
+```
+
+这里的 `CombatComponent` 是 `Skill` 的 Outer（外部对象）。
+
+Outer 主要用于：
+
+- 表达对象的归属关系。
+- 构建对象路径和名称。
+- 确定对象所属上下文。
+- 支持部分对象管理和序列化行为。
+
+需要注意引用方向。
+
+```mermaid
+flowchart TD
+    A["CombatComponent"] -->|UPROPERTY 强引用| B["SkillRuntime"]
+    B -->|Outer 归属关系| A
+    C["OtherComponent"] -. "没有注册强引用" .-> D["OtherSkill"]
+    D -->|Outer 归属关系| C
+```
+
+创建对象时设置 Outer，并不自动为 Outer 添加一个指向该对象的 GC 强引用。
+
+因此，最可靠的常见写法是：
+
+```cpp
+UPROPERTY(Transient)
+TObjectPtr<USkillRuntime> CurrentSkill;
+
+CurrentSkill = NewObject<USkillRuntime>(this);
+```
+
+---
+
+## 4.7 TObjectPtr、TWeakObjectPtr、TStrongObjectPtr 有什么区别？
+
+这是 UE5 内存管理必考题。
+
+| 指针类型 | 能否保活 UObject | 典型使用场景 |
+|---|---|---|
+| `UObject*` 未注册裸指针 | 否 | 临时变量、函数参数 |
+| `UPROPERTY UObject*` | 传统模式下可以 | 旧项目成员变量 |
+| `TObjectPtr<T>` 单独使用 | 不保证 | 需要配合 GC 引用注册 |
+| `UPROPERTY TObjectPtr<T>` | 可以 | UObject 持有其他 UObject |
+| `TWeakObjectPtr<T>` | 否 | 锁定目标、异步回调 |
+| `TSoftObjectPtr<T>` | 否 | 可延迟加载的资产 |
+| `TStrongObjectPtr<T>` | 可以 | 非 UObject 的短期强持有 |
+| `TSharedPtr<T>` | 不适用于管理 UObject | 普通 C++ 对象 |
+| `TUniquePtr<T>` | 不适用于管理 UObject | 普通 C++ 独占对象 |
+
+Epic 官方也明确说明，仅有 `TObjectPtr` 声明并不足以保证常规成员的 GC 安全性，需要使其成为 GC 可见引用。`TStrongObjectPtr` 则能够在其持有期间阻止普通 GC 回收目标。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/object-pointers-in-unreal-engine?lang=en-US\&utm_source=chatgpt.com)
+
+### 战斗系统的实际选择
+
+```cpp
+// 当前技能由战斗组件负责持有
+UPROPERTY()
+TObjectPtr<USkillRuntime> CurrentSkill;
+
+// 锁定敌人，不应该因为锁定关系延长其生命周期
+UPROPERTY()
+TWeakObjectPtr<AActor> LockedTarget;
+
+// 技能特效资源，允许延迟加载
+UPROPERTY()
+TSoftObjectPtr<UNiagaraSystem> SkillEffect;
+
+// 普通 C++ 数据，使用智能指针
+TSharedPtr<FCombatCalculationData> CalculationData;
+```
+
+### TWeakObjectPtr 如何判断对象是否有效？
+
+可以将其核心机制理解为：
+
+```cpp
+struct FWeakObjectPtrConcept
+{
+    // UObject 全局对象数组中的索引
+    int32 ObjectIndex;
+
+    // 对象序列号
+    int32 ObjectSerialNumber;
+};
+```
+
+当对象被销毁后，其在全局对象数组中的槽位可能被其他对象复用。
+
+如果仅保存索引，就可能错误地获取到一个新对象。
+
+因此还需要比较序列号，识别当前槽位是否仍然对应原来的对象。
+
+```cpp
+if (AActor* Target = LockedTarget.Get())
+{
+    // 获取成功，继续执行目标相关逻辑
+    AttackTarget(Target);
+}
+```
+
+这种机制特别适合目标锁定系统、仇恨列表和异步回调。
+
+---
+
+## 4.8 普通 C++ 类如何持有 UObject？
+
+假设存在一个普通 C++ 战斗管理器。
+
+```cpp
+class FCombatManager
+{
+public:
+
+    TObjectPtr<USkillRuntime> CurrentSkill;
+};
+```
+
+因为 `FCombatManager` 没有继承 UObject，普通成员无法通过常规 `UPROPERTY` 方式参与 GC。
+
+这里有三种方案。
+
+### 方案一：FGCObject
+
+`FGCObject` 允许普通 C++ 类主动向 GC 报告自己所持有的 UObject 引用。
+
+```cpp
+#include "UObject/GCObject.h"
+
+class FCombatManager : public FGCObject
+{
+public:
+
+    TObjectPtr<USkillRuntime> CurrentSkill;
+
+    TArray<TObjectPtr<USkillRuntime>> SkillPool;
+
+    virtual void AddReferencedObjects(
+        FReferenceCollector& Collector) override
+    {
+        // 手动向 GC 注册当前技能
+        Collector.AddReferencedObject(CurrentSkill);
+
+        // 注册对象池中的全部技能对象
+        for (TObjectPtr<USkillRuntime>& Skill : SkillPool)
+        {
+            Collector.AddReferencedObject(Skill);
+        }
+    }
+
+    virtual FString GetReferencerName() const override
+    {
+        return TEXT("FCombatManager");
+    }
+};
+```
+
+底层思路：
+
+```mermaid
+flowchart TD
+    A["GC 开始遍历引用"] --> B["FGCObject 引用转发机制"]
+    B --> C["FCombatManager"]
+    C --> D["AddReferencedObjects"]
+    D --> E["CurrentSkill"]
+    D --> F["SkillPool 中的对象"]
+```
+
+需要注意，`FGCObject` 实例不适合直接按值存入可能发生内存重定位的 UE 容器，否则可能导致 GC 访问错误。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/CoreUObject/FGCObject?utm_source=chatgpt.com)
+
+### 方案二：TStrongObjectPtr
+
+适用于普通 C++ 对象临时持有某个 UObject。
+
+```cpp
+class FSkillTask
+{
+public:
+
+    TStrongObjectPtr<USkillRuntime> Skill;
+
+    void Initialize(USkillRuntime* InSkill)
+    {
+        Skill.Reset(InSkill);
+    }
+
+    void Finish()
+    {
+        // 释放强引用
+        Skill.Reset();
+    }
+};
+```
+
+优点是使用方便。
+
+缺点是容易形成难以排查的长期引用，频繁创建和销毁也存在额外管理成本。
+
+### 方案三：由 UObject 管理器统一持有
+
+例如使用 `UWorldSubsystem` 管理战斗对象池。
+
+```cpp
+UCLASS()
+class UCombatWorldSubsystem : public UWorldSubsystem
+{
+    GENERATED_BODY()
+
+public:
+
+    UPROPERTY(Transient)
+    TArray<TObjectPtr<USkillRuntime>> SkillPool;
+};
+```
+
+这种方案可以让管理器生命周期自然跟随当前 World。
+
+对于大量有明确关卡归属的战斗对象，通常更加方便。
+
+---
+
+## 4.9 高频追问：TArray 中的 UObject 会被 GC 吗？
+
+看下面四种写法。
+
+### 写法一
+
+```cpp
+TArray<USkillRuntime*> Skills;
+```
+
+无法自动保证 GC 安全。
+
+### 写法二
+
+```cpp
+TArray<TObjectPtr<USkillRuntime>> Skills;
+```
+
+单独这样声明，依然没有将整个容器注册到常规反射引用链中。
+
+### 写法三
+
+```cpp
+UPROPERTY()
+TArray<TObjectPtr<USkillRuntime>> Skills;
+```
+
+推荐写法。
+
+前提是容器所在的 UObject 本身可达。
+
+### 写法四
+
+```cpp
+UPROPERTY()
+TArray<TWeakObjectPtr<USkillRuntime>> Skills;
+```
+
+其中的弱引用不会阻止技能对象被回收。
+
+### 更隐蔽的情况：嵌套结构体
+
+```cpp
+USTRUCT()
+struct FSkillData
+{
+    GENERATED_BODY()
+
+    UPROPERTY()
+    TObjectPtr<USkillRuntime> Skill;
+};
+```
+
+外层如果这样声明：
+
+```cpp
+FSkillData Data;
+```
+
+仍然可能出现 GC 引用链中断。
+
+推荐写法：
+
+```cpp
+UPROPERTY()
+FSkillData Data;
+```
+
+需要确保从可达 UObject 到最终目标对象之间的引用路径能够被 GC 识别。
+
+---
+
+## 4.10 高频追问：AddToRoot 能不能解决所有问题？
+
+```cpp
+USkillRuntime* Skill =
+    NewObject<USkillRuntime>();
+
+Skill->AddToRoot();
+```
+
+`AddToRoot()` 可以将对象加入根集合，使普通可达性分析保留该对象。
+
+使用结束需要配对：
+
+```cpp
+Skill->RemoveFromRoot();
+```
+
+但这种方式存在明显风险。
+
+- 忘记移除可能导致长期内存占用。
+- 容易跨关卡保留不需要的对象。
+- 可能间接保留大量资源。
+- 生命周期管理分散。
+- 增加对象引用排查难度。
+
+通常优先选择：
+
+1. `UPROPERTY + TObjectPtr`。
+2. `Subsystem` 管理对象。
+3. `FGCObject`。
+4. `TStrongObjectPtr`。
+
+确实需要显式根对象生命周期时，再考虑 `AddToRoot`。
+
+---
+
+## 4.11 UE5 增量 GC 的底层原理
+
+这一部分属于高级岗位常见深入追问。
+
+### 为什么传统 GC 容易导致卡顿？
+
+假设游戏运行时存在几十万个 UObject。
+
+如果在一帧中完成大量对象引用遍历，可能产生明显的 Game Thread（游戏线程）停顿。
+
+60 FPS 每帧预算约为：
+
+\[
+\frac{1000}{60}=16.67ms
+\]
+
+假设正常游戏逻辑需要 12 ms，某一帧 GC 额外消耗 15 ms。
+
+该帧总耗时达到：
+
+\[
+12+15=27ms
+\]
+
+对应约 37 FPS，玩家会感受到一次明显卡顿。
+
+### 增量可达性分析
+
+Incremental Reachability Analysis（增量可达性分析）将部分引用遍历工作拆分到多帧执行。
+
+以下是用于说明原理的假设数据。
+
+| 帧 | 集中执行 GC | 增量执行 GC |
+|---|---:|---:|
+| 第 1 帧 | 27 ms | 15 ms |
+| 第 2 帧 | 12 ms | 15 ms |
+| 第 3 帧 | 12 ms | 15 ms |
+| 第 4 帧 | 12 ms | 15 ms |
+| 第 5 帧 | 12 ms | 15 ms |
+
+增量 GC 的主要收益是降低单帧峰值，并不保证减少总工作量。
+
+### 增量 GC 最大的难点是什么？
+
+**GC 分帧执行期间，对象之间的引用关系仍然可能发生变化。**
+
+假设：
+
+1. 第一帧 GC 已经扫描完对象 A。
+2. 对象 B 暂时还没有被标记为可达。
+3. 第二帧游戏执行了 `A->Skill = B`。
+4. GC 继续扫描其他对象。
+5. 如果不重新处理引用变化，B 就可能被错误回收。
+
+```mermaid
+sequenceDiagram
+    participant GC as 垃圾回收器
+    participant A as 对象 A
+    participant B as 对象 B
+    participant G as 游戏逻辑
+
+    GC->>A: 扫描完成
+    G->>A: 将 Skill 设置为 B
+    A->>B: 建立新的强引用
+    A->>GC: 写屏障通知引用发生变化
+    GC->>B: 标记为可达并处理引用
+    GC->>GC: 继续后续可达性分析
+```
+
+### Write Barrier（写屏障）
+
+这是 UE5 引入和推广 `TObjectPtr` 的重要原因之一。
+
+概念性伪代码：
+
+```cpp
+void AssignObject(UObject* NewObject)
+{
+    // 正常保存指针
+    ObjectPointer = NewObject;
+
+    // 增量可达性分析期间
+    if (IsIncrementalGCInProgress())
+    {
+        // 通知垃圾回收器处理新引用
+        MarkObjectReachable(NewObject);
+    }
+}
+```
+
+增量分析期间，受支持的 `TObjectPtr` 属性赋值可以触发 GC 写屏障，避免新增引用被遗漏。
+
+Epic 的文档还特别强调，为增量可达性分析迁移项目时，需要检查 GC 可见的 UObject 引用，包括手动报告的引用。该特性在当前官方文档中仍标注为实验性，并存在多线程安全方面的限制。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/incremental-garbage-collection-in-unreal-engine?utm_source=chatgpt.com)
+
+### 增量 GC 配置
+
+可用于专项测试的示例：
+
+```ini
+[ConsoleVariables]
+
+; 开启增量可达性分析
+gc.AllowIncrementalReachability=1
+
+; 开启增量收集不可达对象
+gc.AllowIncrementalGather=1
+
+; 可达性分析单帧软时间预算为 2ms
+gc.IncrementalReachabilityTimeLimit=0.002
+```
+
+这里的 2 ms 是软时间预算，仍然可能超出。
+
+商业项目需要结合实际 UE 版本、线程模型及目标平台进行压力测试，不能直接将以上配置当作通用上线方案。
+
+---
+
+## 4.12 战斗系统如何减少 GC 卡顿？
+
+### ① 高频对象使用对象池
+
+适合对象池的对象：
+
+- 子弹。
+- 高频特效组件。
+- 飘字 UI。
+- 临时攻击检测体。
+- 高频创建的技能运行时对象。
+
+```cpp
+UPROPERTY(Transient)
+TArray<TObjectPtr<USkillRuntime>> FreePool;
+
+UPROPERTY(Transient)
+TArray<TObjectPtr<USkillRuntime>> ActiveSkills;
+```
+
+```cpp
+USkillRuntime* UCombatComponent::AcquireSkill()
+{
+    USkillRuntime* Skill = nullptr;
+
+    if (!FreePool.IsEmpty())
+    {
+        // 从对象池获取
+        Skill = FreePool.Pop();
+    }
+    else
+    {
+        // 池为空时创建对象
+        Skill = NewObject<USkillRuntime>(this);
+    }
+
+    // 保存强引用，确保使用期间存活
+    ActiveSkills.Add(Skill);
+
+    Skill->ResetRuntimeData();
+
+    return Skill;
+}
+```
+
+```cpp
+void UCombatComponent::ReleaseSkill(USkillRuntime* Skill)
+{
+    if (!IsValid(Skill))
+    {
+        return;
+    }
+
+    if (ActiveSkills.RemoveSingleSwap(Skill) == 0)
+    {
+        return;
+    }
+
+    // 清理技能运行时状态
+    Skill->ResetRuntimeData();
+
+    // 限制池容量
+    if (FreePool.Num() < 100)
+    {
+        FreePool.Add(Skill);
+    }
+}
+```
+
+对象回池时尤其需要清理：
+
+- 定时器。
+- 委托绑定。
+- 异步任务。
+- 命中记录。
+- 目标引用。
+- 历史技能状态。
+- 不需要继续持有的资源引用。
+
+否则可能出现旧技能的回调影响新技能的问题。
+
+### ② 减少不必要的 UObject
+
+大量纯数值数据可以使用普通结构体。
+
+```cpp
+USTRUCT()
+struct FDamageResult
+{
+    GENERATED_BODY()
+
+    float Damage = 0.0f;
+
+    bool bCritical = false;
+
+    FVector HitLocation = FVector::ZeroVector;
+};
+```
+
+没有独立 UObject 生命周期需求的伤害计算结果、临时数学数据、攻击采样点等，可以直接使用结构体。
+
+### ③ 控制资源强引用范围
+
+例如战斗结束后：
+
+```cpp
+CurrentSkill = nullptr;
+
+ActiveSkills.Reset();
+
+LoadedMontage = nullptr;
+LoadedEffect = nullptr;
+```
+
+及时断开已经没有业务需求的强引用。
+
+### ④ 合理利用 GC Cluster
+
+GC Cluster（垃圾回收对象集群）可以将一组具有相近生命周期的对象组织在一起，减少可达性分析过程中需要独立处理的对象数量。
+
+但集群内对象也可能因为整体生命周期关系被更长时间地保留。
+
+需要根据实际对象规模和引用关系评估收益。
+
+---
+
+## 4.13 高频面试追问及答案
+
+### 追问一：两个 UObject 互相强引用会造成内存泄漏吗？
+
+如果两者只是通过普通 GC 可见强引用相互引用，并且整个引用环都无法从根集合访问，那么 GC 可以回收它们。
+
+如果其中一个对象被 `AddToRoot`、外部强持有或者长期存活的管理器引用，整个引用环就可能继续存活。
+
+### 追问二：为什么不能用 TSharedPtr 管理 UObject？
+
+因为二者采用不同的生命周期管理机制。
+
+- `TSharedPtr` 依赖引用计数。
+- UObject 依赖 UE 对象系统和垃圾回收机制。
+
+让普通 C++ 智能指针直接负责 UObject 的销毁，可能与引擎的对象管理发生冲突。
+
+### 追问三：UPROPERTY 能阻止 Actor 被 Destroy 吗？
+
+不能。
+
+```cpp
+UPROPERTY()
+TObjectPtr<AActor> Target;
+```
+
+即使持有强引用，其他逻辑仍然可以执行：
+
+```cpp
+Target->Destroy();
+```
+
+Actor 主动销毁与普通 UObject 因不可达而被垃圾回收属于不同的生命周期过程。
+
+访问 Actor 时仍然需要进行有效性判断。
+
+```cpp
+if (IsValid(Target))
+{
+    Target->TakeDamage(/* ... */);
+}
+```
+
+### 追问四：异步任务中持有 UObject 裸指针安全吗？
+
+存在对象提前销毁、线程安全和生命周期方面的风险。
+
+常见设计是：
+
+- 游戏线程读取 UObject 数据。
+- 将需要计算的数据复制为普通结构体。
+- 工作线程处理纯数据。
+- 返回游戏线程。
+- 通过弱引用检查对象是否仍然有效。
+- 校验任务版本后应用计算结果。
+
+即使使用强引用保证了对象存活，也不能自动保证该 UObject 的成员访问是线程安全的。
+
+### 追问五：为什么对象池有时反而增加 GC 开销？
+
+对象池虽然减少了创建与销毁次数，但如果长期保留大量 UObject：
+
+- 活跃对象总数增加。
+- GC 遍历引用数量增加。
+- 池中对象可能持续引用大量资源。
+- 内存占用无法及时下降。
+
+因此对象池需要容量上限、空闲回收和资源清理策略。
+
+---
+
+## 4.14 面试参考回答
+
+> UE 的 UObject GC 主要通过从根集合出发进行可达性分析，判断对象是否仍然存活。
+>
+> 普通裸指针无法自动被 GC 识别，因此战斗组件持有技能运行时对象时，我通常使用 UPROPERTY 配合 TObjectPtr，确保存在完整的强引用链。
+>
+> 对于锁定目标、临时缓存和异步回调，我会使用 TWeakObjectPtr。普通 C++ 管理器需要持有 UObject 时，可以使用 FGCObject 或 TStrongObjectPtr。
+>
+> 在性能优化方面，会减少高频 UObject 创建，合理使用对象池并控制对象数量。UE5 增量可达性分析可以降低单帧 GC 峰值，同时通过 TObjectPtr 的写屏障处理分帧期间新增的对象引用。
+
+---
+
+# 五、本期综合实战追问
+
+下面这道题将三道题连接起来，非常适合作为中高级客户端岗位的连续追问。
+
+## 5.1 综合场景
+
+玩家释放一个持续 5 秒的高速旋风斩技能。
+
+技能释放过程中出现以下情况：
+
+1. 高速旋转时偶尔漏判。
+2. 同一个怪物每帧都受到伤害。
+3. 第一次释放技能时卡顿。
+4. 技能被取消后，异步特效仍然播放。
+5. 技能执行过程中触发 GC，之后游戏崩溃。
+6. 切换角色后，原角色技能资源始终无法释放。
+
+你会如何解决？
+
+## 5.2 参考解决方案
+
+| 问题 | 主要原因 | 解决方案 |
+|---|---|---|
+| 高速旋转漏判 | 直线扫掠存在圆弧误差 | 多点 Sweep、旋转子步采样 |
+| 每帧重复伤害 | 缺少命中间隔控制 | 每目标记录上次命中时间 |
+| 首次释放卡顿 | 资源未加载或未预热 | 异步预加载、PSO 与特效预热 |
+| 取消后仍播放特效 | 旧异步回调继续生效 | 取消句柄、弱引用、请求版本号 |
+| GC 后崩溃 | 运行时对象引用链中断 | UPROPERTY、TObjectPtr、FGCObject |
+| 角色切换后内存不降 | 存在残留强引用 | 检查句柄、对象池、CDO 和管理器 |
+
+## 5.3 完整技能生命周期设计
+
+```mermaid
+flowchart TD
+    A["角色进入队伍"] --> B["预加载技能资源"]
+    B --> C["资源初始化与预热"]
+    C --> D["赋予 GAS 技能"]
+    D --> E["玩家释放技能"]
+    E --> F["创建或获取技能运行时对象"]
+    F --> G["播放 Montage"]
+    G --> H["开启攻击判定窗口"]
+    H --> I["武器轨迹子步检测"]
+    I --> J["命中间隔、阵营、遮挡校验"]
+    J --> K["服务器结算伤害"]
+    K --> L{"技能是否结束？"}
+    L -->|否| I
+    L -->|是| M["关闭攻击检测"]
+    E -. "技能取消或角色死亡" .-> M
+    M --> N["取消异步请求、定时器和委托"]
+    N --> O["运行时对象回池或解除引用"]
+    O --> P{"角色是否离开队伍？"}
+    P -->|否| D
+    P -->|是| Q["释放资源使用权"]
+    Q --> R["GC 回收不可达对象"]
+```
+
+能够将这几个系统串联起来，说明你已经具备从完整技能生命周期分析问题的能力。
+
+---
+
+# 六、本期复习重点
+
+以下 15 个问题建议重点掌握，尤其是标记为必会的部分。
+
+| 序号 | 问题 | 重要程度 |
+|---:|---|---|
+| 1 | 为什么高速武器会产生隧穿？ | ★★★★★ |
+| 2 | Sphere Sweep 为什么仍然可能漏判？ | ★★★★★ |
+| 3 | 为什么刀尖位置 Lerp 无法解决圆弧误差？ | ★★★★★ |
+| 4 | 多段技能如何进行命中去重？ | ★★★★★ |
+| 5 | 专用服务器如何正确获取 Socket 坐标？ | ★★★★★ |
+| 6 | 硬引用和软引用的底层区别是什么？ | ★★★★★ |
+| 7 | AssetManager 和 StreamableManager 有什么区别？ | ★★★★★ |
+| 8 | StreamableHandle 如何影响资源生命周期？ | ★★★★★ |
+| 9 | 为什么异步加载完成之后仍然卡顿？ | ★★★★★ |
+| 10 | 如何解决异步加载回调失效问题？ | ★★★★★ |
+| 11 | UE GC 如何判断一个对象是否存活？ | ★★★★★ |
+| 12 | 为什么 Outer 不能单独保证对象存活？ | ★★★★★ |
+| 13 | TObjectPtr 是否一定能够阻止 GC？ | ★★★★★ |
+| 14 | FGCObject 的底层原理是什么？ | ★★★★☆ |
+| 15 | 增量 GC 为什么需要写屏障？ | ★★★★☆ |
+
+**本期最值得深入掌握的三个知识点：**
+
+- 高速旋转武器的圆弧误差与时间子步采样。
+- 异步加载句柄与 UObject 强引用之间的关系。
+- GC 可达性分析与增量 GC 写屏障。
+
+---
