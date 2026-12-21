@@ -1,0 +1,5098 @@
+# UE5 动画系统与战斗系统深度解析
+
+以《鸣潮》这类高速动作、连招、闪避、弹反、空中战斗和多人联机游戏为背景，从 UE5 引擎底层一直讲到商业项目中的战斗系统设计。
+
+本文以 **UE5.5 的经典 `ACharacter + CharacterMovementComponent + GAS` 架构**为主要源码参考，其他 UE5 版本的部分函数和执行顺序可能存在差异。商业项目部分采用可落地的架构设计举例，不代表《鸣潮》实际使用的内部源码。
+
+我还制作了两个配套文件，方便你直观理解。
+
+| 文件 | 内容 |
+|---|---|
+| CombatLab.html[CombatLab.html](sandbox:/workspace/scratch/88703cb199c5/CombatLab.html) | 交互式示意图，可以拖动攻击时间轴、调整帧率、武器采样点和子步数量，观察漏判原因 |
+| CombatLab.cpp[CombatLab.cpp](sandbox:/workspace/scratch/88703cb199c5/CombatLab.cpp) | 带中文注释的独立 C++17 示例，包含攻击窗口、轨迹扫掠、输入缓存、取消和命中去重 |
+
+独立 C++ 示例已经通过 17 项测试。交互图的计算逻辑也已验证，但当前环境缺少可运行的 Chromium 内核，未完成实际页面视觉检查。下文涉及 UE API 的代码属于项目接入示例，未在完整 UE 工程中编译。
+
+---
+
+# 一、整体知识体系
+
+建议按照下面的顺序学习，也是面试中比较容易深入追问的方向。
+
+| 章节 | 核心知识 | 面试重要程度 |
+|---|---|---|
+| 1 | 动画与战斗系统整体架构 | ⭐⭐⭐⭐⭐ |
+| 2 | AnimInstance 与 AnimInstanceProxy | ⭐⭐⭐⭐⭐ |
+| 3 | 动画更新 Update 与求值 Evaluate | ⭐⭐⭐⭐⭐ |
+| 4 | 动画多线程底层原理 | ⭐⭐⭐⭐⭐ |
+| 5 | Montage 动画蒙太奇 | ⭐⭐⭐⭐⭐ |
+| 6 | Slot 插槽与局部骨骼混合 | ⭐⭐⭐⭐⭐ |
+| 7 | Notify 动画通知 | ⭐⭐⭐⭐⭐ |
+| 8 | Root Motion 根运动 | ⭐⭐⭐⭐⭐ |
+| 9 | Root Motion Source 根运动源 | ⭐⭐⭐⭐⭐ |
+| 10 | Motion Warping 运动扭曲 | ⭐⭐⭐⭐⭐ |
+| 11 | 武器轨迹扫掠与攻击检测 | ⭐⭐⭐⭐⭐ |
+| 12 | 连招窗口与输入缓存 | ⭐⭐⭐⭐⭐ |
+| 13 | 取消窗口与技能打断 | ⭐⭐⭐⭐⭐ |
+| 14 | 受击、击飞、霸体、顿帧 | ⭐⭐⭐⭐⭐ |
+| 15 | 服务器骨骼判定与网络同步 | ⭐⭐⭐⭐⭐ |
+| 16 | GAS 与动画系统结合 | ⭐⭐⭐⭐⭐ |
+| 17 | 动画性能优化 | ⭐⭐⭐⭐ |
+| 18 | 高频面试题及答案 | ⭐⭐⭐⭐⭐ |
+
+---
+
+# 二、动画系统与战斗系统整体架构
+
+## 2.1 一次普通攻击涉及哪些系统
+
+假设玩家操作角色执行一次突进攻击。
+
+整个过程可能包含以下操作。
+
+1. 玩家按下攻击键。
+2. 输入系统缓存攻击指令。
+3. 战斗系统检查当前能否攻击。
+4. GAS 激活普通攻击技能。
+5. 播放攻击 Montage。
+6. Motion Warping 调整突进目标。
+7. Root Motion 驱动角色移动。
+8. 动画进入攻击判定窗口。
+9. 获取武器骨骼与 Socket 坐标。
+10. 执行武器轨迹扫掠。
+11. 检测是否命中敌人。
+12. 判断闪避、格挡、弹反、霸体。
+13. 计算伤害与削韧。
+14. 敌人播放受击动画。
+15. 触发打击特效、音效、震屏、顿帧。
+16. 开启连招窗口。
+17. 根据玩家输入进入下一段攻击。
+18. 技能结束并清理状态。
+
+### 整体架构图
+
+```mermaid
+flowchart TD
+    A["Enhanced Input<br/>增强输入"] --> B["输入缓存"]
+    B --> C["战斗组件 CombatComponent"]
+    C --> D["GAS 技能系统"]
+
+    D --> E["动画系统 AnimInstance"]
+    D --> F["角色移动组件 CMC"]
+    D --> G["攻击判定组件"]
+
+    E --> H["Montage / Slot"]
+    H --> I["Notify / 动作时间轴"]
+    H --> J["骨骼姿势求值"]
+
+    I --> G
+    J --> G
+
+    H --> K["Root Motion"]
+    K --> L["Motion Warping"]
+    L --> F
+
+    G --> M["碰撞查询与命中筛选"]
+    M --> N["伤害与防御结算"]
+    N --> O["受击 / 硬直 / 击飞"]
+    N --> P["特效 / 音效 / 顿帧"]
+```
+
+## 2.2 商业项目中的模块职责
+
+建议将动画表现、战斗逻辑、移动逻辑分别管理。
+
+| 模块 | 主要职责 |
+|---|---|
+| `ACharacter` | 角色实体及组件组织 |
+| `UCombatComponent` | 连招、攻击状态、取消规则 |
+| `UAbilitySystemComponent` | 技能激活、标签、效果、网络预测 |
+| `UGameplayAbility` | 单个技能的生命周期 |
+| `UAnimInstance` | 动画参数、状态机、Montage 播放 |
+| `UCharacterMovementComponent` | 移动、碰撞、网络移动预测 |
+| `UMotionWarpingComponent` | 根运动目标对齐 |
+| `UHitDetectionComponent` | 武器轨迹、碰撞查询 |
+| `UHitReactionComponent` | 受击、击飞、硬直表现 |
+| `UAttributeSet` | 血量、攻击力、韧性等属性 |
+| `UPrimaryDataAsset` | 技能、动作及判定配置 |
+
+### 非常重要的设计原则
+
+**战斗系统维护权威战斗状态，动画系统负责生成姿势、表现动作并提供时间信息。**
+
+例如角色正在攻击，可以通过以下标签表达。
+
+```cpp
+State.Attacking          // 正在攻击
+State.Dodging            // 正在闪避
+State.Stunned            // 处于硬直
+State.Invincible         // 无敌
+State.SuperArmor         // 霸体
+
+Window.Combo             // 连招窗口
+Window.Cancel.Dodge      // 闪避取消窗口
+Window.Cancel.Skill      // 技能取消窗口
+Window.Attack            // 伤害判定窗口
+```
+
+如果完全通过动画是否正在播放来判断角色能否攻击，就会遇到以下问题。
+
+- 动画正在 Blend Out，逻辑上已经允许闪避。
+- 动画被打断，但攻击判定没有关闭。
+- 专用服务器没有刷新动画骨骼。
+- 客户端正在预测播放技能，服务器尚未确认。
+- 动画播放速度与技能时间发生变化。
+
+因此需要把**动作时间、逻辑状态、动画权重**分别理解。
+
+---
+
+# 三、AnimInstance 动画实例详解
+
+## 3.1 AnimInstance 是什么
+
+`UAnimInstance` 是 UE 动画系统中负责运行一个动画实例的 UObject。
+
+一个常见角色的组成关系如下。
+
+```mermaid
+flowchart TD
+    A["ACharacter"] --> B["CapsuleComponent<br/>胶囊体"]
+    A --> C["CharacterMovementComponent<br/>角色移动组件"]
+    A --> D["SkeletalMeshComponent<br/>骨骼网格组件"]
+    D --> E["SkeletalMesh<br/>骨骼网格资产"]
+    D --> F["AnimInstance<br/>动画实例"]
+    F --> G["状态机 State Machine"]
+    F --> H["Montage 播放实例"]
+    F --> I["AnimGraph 动画图"]
+    F --> J["AnimInstanceProxy<br/>动画代理"]
+```
+
+需要区分以下几个概念。
+
+| 名称 | 中文含义 | 作用 |
+|---|---|---|
+| Skeleton | 骨架 | 定义骨骼层级及相关共享数据 |
+| Skeletal Mesh | 骨骼网格 | 模型、顶点、蒙皮权重等 |
+| Animation Sequence | 动画序列 | 保存骨骼动画数据 |
+| Animation Blueprint | 动画蓝图 | 定义动画逻辑和动画图 |
+| AnimInstance | 动画实例 | 动画蓝图运行时实例 |
+| AnimInstanceProxy | 动画代理 | 封装动画图更新、求值所需的数据与操作 |
+| AnimMontage | 动画蒙太奇资产 | 组织可由游戏逻辑控制的动画 |
+| FAnimMontageInstance | 蒙太奇播放实例 | 保存某次播放的时间、权重等运行状态 |
+
+### 类比理解
+
+假设有两个角色都使用 `ABP_Player` 动画蓝图。
+
+| 数据 | 角色 A | 角色 B |
+|---|---|---|
+| Animation Blueprint | ABP_Player | ABP_Player |
+| AnimInstance | 实例 A | 实例 B |
+| Speed | 600 | 0 |
+| IsFalling | false | true |
+| 当前 Montage | Attack01 | HitReact |
+
+两个角色可以共享动画蓝图类和动画资源，但各自拥有独立的运行状态。
+
+这和你之前了解的 CDO、UClass、UObject 实例关系是一致的。
+
+---
+
+## 3.2 自定义 AnimInstance
+
+### 头文件
+
+```cpp
+#pragma once
+
+#include "CoreMinimal.h"
+#include "Animation/AnimInstance.h"
+#include "CombatAnimInstance.generated.h"
+
+UCLASS()
+class YOURGAME_API UCombatAnimInstance : public UAnimInstance
+{
+    GENERATED_BODY()
+
+public:
+
+    // 动画实例初始化
+    virtual void NativeInitializeAnimation() override;
+
+    // 普通动画更新入口
+    virtual void NativeUpdateAnimation(
+        float DeltaSeconds) override;
+
+    // 线程安全动画更新入口
+    virtual void NativeThreadSafeUpdateAnimation(
+        float DeltaSeconds) override;
+
+protected:
+
+    // 地面移动速度
+    UPROPERTY(BlueprintReadOnly, Category = "Movement")
+    float GroundSpeed = 0.0f;
+
+    // 是否处于下落状态
+    UPROPERTY(BlueprintReadOnly, Category = "Movement")
+    bool bIsFalling = false;
+
+    // 是否应该进入移动动画
+    UPROPERTY(BlueprintReadOnly, Category = "Movement")
+    bool bShouldMove = false;
+
+private:
+
+    // 游戏线程采集的数据快照
+    FVector CachedVelocity = FVector::ZeroVector;
+
+    bool bCachedFalling = false;
+};
+```
+
+### CPP 文件
+
+```cpp
+#include "CombatAnimInstance.h"
+#include "GameFramework/Character.h"
+#include "GameFramework/CharacterMovementComponent.h"
+
+void UCombatAnimInstance::NativeInitializeAnimation()
+{
+    Super::NativeInitializeAnimation();
+
+    CachedVelocity = FVector::ZeroVector;
+    bCachedFalling = false;
+}
+
+void UCombatAnimInstance::NativeUpdateAnimation(
+    float DeltaSeconds)
+{
+    Super::NativeUpdateAnimation(DeltaSeconds);
+
+    CachedVelocity = FVector::ZeroVector;
+    bCachedFalling = false;
+
+    // 在普通游戏线程更新路径中采集外部对象数据
+    ACharacter* Character =
+        Cast<ACharacter>(TryGetPawnOwner());
+
+    if (!Character)
+    {
+        return;
+    }
+
+    CachedVelocity = Character->GetVelocity();
+
+    if (const UCharacterMovementComponent* Move =
+        Character->GetCharacterMovement())
+    {
+        bCachedFalling = Move->IsFalling();
+    }
+}
+
+void UCombatAnimInstance::NativeThreadSafeUpdateAnimation(
+    float DeltaSeconds)
+{
+    Super::NativeThreadSafeUpdateAnimation(DeltaSeconds);
+
+    // 仅使用本次更新准备好的动画数据
+    GroundSpeed = CachedVelocity.Size2D();
+
+    bIsFalling = bCachedFalling;
+
+    bShouldMove = GroundSpeed > 5.0f;
+}
+```
+
+这个例子采用简单的数据快照方式。大型项目中可以进一步使用 `FAnimInstanceProxy` 或动画蓝图的 Property Access 管理跨线程数据。
+
+前提是不能有其他线程在动画任务运行期间随意修改这些缓存变量。
+
+---
+
+## 3.3 AnimInstance 常用生命周期
+
+| 函数 | 中文说明 | 常见用途 |
+|---|---|---|
+| `NativeInitializeAnimation()` | 初始化动画 | 初始化缓存 |
+| `NativeUpdateAnimation()` | 动画更新 | 采集角色运动数据 |
+| `NativeThreadSafeUpdateAnimation()` | 线程安全更新 | 计算速度、方向、动画参数 |
+| `NativePostEvaluateAnimation()` | 动画求值后回调 | 求值后的附加处理 |
+| `NativeUninitializeAnimation()` | 动画实例反初始化 | 解除绑定及清理缓存 |
+
+需要特别注意，`NativeThreadSafeUpdateAnimation()` 可能在工作线程执行，也可能走游戏线程路径，不能依赖固定的线程编号。
+
+Epic 提供了专门的线程安全更新入口，并推荐使用线程安全函数及 Property Access 减少动画蓝图事件图中的游戏线程工作。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/Engine/UAnimInstance/NativeThreadSafeUpdateAnimation?lang=en-US\&utm_source=chatgpt.com)
+
+---
+
+# 四、UE5 动画更新与求值源码详解
+
+这是整个动画系统最重要的底层知识之一。
+
+## 4.1 重点源码文件
+
+以下路径以 `Engine/Source/Runtime/Engine/` 为根目录。
+
+| 源码文件 | 主要内容 |
+|---|---|
+| `Private/Components/SkinnedMeshComponent.cpp` | 蒙皮网格组件 Tick |
+| `Private/Components/SkeletalMeshComponent.cpp` | 动画任务调度、骨骼刷新 |
+| `Private/Animation/AnimInstance.cpp` | 动画实例更新、Montage 控制 |
+| `Private/Animation/AnimInstanceProxy.cpp` | 动画代理更新与求值 |
+| `Private/Animation/AnimMontage.cpp` | Montage 播放推进 |
+| `Private/Animation/AnimSequence.cpp` | 动画序列采样 |
+| `Private/Animation/AnimNodeBase.cpp` | 动画节点基础逻辑 |
+| `Private/Animation/AnimNode_StateMachine.cpp` | 动画状态机 |
+| `Private/Animation/AnimNode_Slot.cpp` | Slot 混合 |
+| `Private/Components/CharacterMovementComponent.cpp` | 根运动与角色移动 |
+| `Private/GameFramework/RootMotionSource.cpp` | 根运动源相关实现，可通过类名定位具体版本路径 |
+
+阅读源码时，重点关注下面三个阶段。
+
+| 阶段 | 英文 | 作用 |
+|---|---|---|
+| 更新 | Update | 推进时间、计算状态和混合权重 |
+| 求值 | Evaluate | 生成当前动画姿势 |
+| 骨骼刷新 | Refresh / Finalize | 更新组件空间骨骼变换并发布结果 |
+
+---
+
+## 4.2 Update 和 Evaluate 有什么区别
+
+假设一个角色正在从待机切换到跑步。
+
+当前数据如下。
+
+```cpp
+Speed = 500.0f;
+
+IdleWeight = 0.3f;
+
+RunWeight = 0.7f;
+
+RunAnimationTime = 0.45f;
+```
+
+### Update 阶段
+
+负责计算以下信息。
+
+- 当前应该播放什么动画。
+- 状态机是否发生切换。
+- 当前播放时间是多少。
+- 不同动画之间的混合权重。
+- Montage 播放位置。
+- 动画资产播放器的同步关系。
+- 需要触发哪些动画事件。
+
+### Evaluate 阶段
+
+根据已经计算好的动画状态，执行具体的姿势采样和混合。
+
+例如对于右手骨骼。
+
+```cpp
+IdleHandPosition = FVector(10, 20, 30);
+
+RunHandPosition = FVector(30, 40, 50);
+```
+
+混合之后。
+
+\[
+P_{\text{final}}
+=0.3P_{\text{idle}}+0.7P_{\text{run}}
+\]
+
+得到。
+
+\[
+P_{\text{final}}=(24,34,44)
+\]
+
+旋转通常使用四元数插值及归一化处理，具体实现取决于动画节点和混合方式。
+
+### 对比总结
+
+| 对比项 | Update 更新 | Evaluate 求值 |
+|---|---|---|
+| 推进播放状态 | 是 | 通常不负责 |
+| 判断状态机切换 | 是 | 否 |
+| 计算混合权重 | 是 | 使用已计算的权重 |
+| 解压动画骨骼数据 | 通常不承担完整姿势解压 | 是 |
+| 生成骨骼局部姿势 | 否 | 是 |
+| 执行动画姿势混合 | 准备混合参数 | 执行混合 |
+| 可以独立跳过 | 可以受调度控制 | 可以受调度控制 |
+
+**动画时间发生变化，不代表骨骼坐标已经发生变化。**
+
+这句话对服务器攻击判定尤其重要。
+
+---
+
+## 4.3 动画更新源码调用链
+
+以下是典型执行路径，省略了分支判断、缓存、Linked AnimInstance 和部分中间封装。异步求值、根运动和网络移动会改变实际调用时机。
+
+```mermaid
+flowchart TD
+    A["USkinnedMeshComponent::TickComponent"] --> B["USkeletalMeshComponent::TickPose"]
+    B --> C["TickAnimation"]
+    C --> D["UAnimInstance::UpdateAnimation"]
+
+    D --> E["PreUpdateAnimation"]
+    D --> F["NativeUpdateAnimation"]
+    D --> G["Montage 更新与推进"]
+
+    D --> H{"是否允许并行更新"}
+    H -->|允许| I["调度动画任务"]
+    H -->|立即更新| J["游戏线程执行更新"]
+
+    I --> K["ParallelUpdateAnimation"]
+    J --> K
+
+    K --> L["FAnimInstanceProxy::UpdateAnimation"]
+    L --> M["UpdateAnimationNode"]
+    M --> N["Update_AnyThread"]
+    L --> O["TickAssetPlayerInstances"]
+```
+
+对应的核心函数入口。
+
+```cpp
+USkinnedMeshComponent::TickComponent()
+
+USkeletalMeshComponent::TickPose()
+
+USkeletalMeshComponent::TickAnimation()
+
+UAnimInstance::UpdateAnimation()
+
+UAnimInstance::ParallelUpdateAnimation()
+
+FAnimInstanceProxy::UpdateAnimation()
+
+FAnimInstanceProxy::UpdateAnimationNode()
+
+FAnimNode_Base::Update_AnyThread()
+
+FAnimInstanceProxy::TickAssetPlayerInstances()
+```
+
+引擎公开 API 中，`FAnimInstanceProxy::UpdateAnimation()` 负责代理更新、动画图更新及资产播放器推进，`ParallelUpdateAnimation()` 是可在工作线程运行的更新入口。[Epic Developer Community](https://dev.epicgames.com/documentation/en-us/unreal-engine/API/Runtime/Engine/Components/USkeletalMeshComponent?application_version=5.5\&utm_source=chatgpt.com)
+
+### 简化源码理解
+
+```cpp
+// 教学伪代码，展示主要职责
+void UAnimInstance::UpdateAnimation(float DeltaSeconds)
+{
+    // 1. 准备本帧动画数据
+    PreUpdateAnimation(DeltaSeconds);
+
+    // 2. 更新 Montage 等播放状态
+    UpdateMontage(DeltaSeconds);
+
+    // 3. 执行用户定义的更新逻辑
+    NativeUpdateAnimation(DeltaSeconds);
+
+    // 4. 判断能否推迟到并行任务更新
+    if (NeedsImmediateUpdate(/* ... */))
+    {
+        // 当前线程立即完成更新工作
+        ParallelUpdateAnimation();
+
+        PostUpdateAnimation();
+    }
+    else
+    {
+        // 标记后续动画任务需要更新
+        bNeedsUpdate = true;
+    }
+}
+```
+
+实际源码比这段复杂得多，但阅读源码时可以先抓住这几个核心职责。
+
+---
+
+## 4.4 动画求值源码调用链
+
+```mermaid
+flowchart TD
+    A["RefreshBoneTransforms"] --> B{"并行求值条件满足"}
+    B -->|是| C["调度并行动画求值任务"]
+    B -->|否| D["当前线程直接求值"]
+    C --> E["ParallelAnimationEvaluation"]
+    D --> F["PerformAnimationProcessing"]
+    E --> F
+    F --> G["UAnimInstance::ParallelEvaluateAnimation"]
+    G --> H["FAnimInstanceProxy::EvaluateAnimation"]
+    H --> I["EvaluateAnimationNode"]
+    I --> J["Evaluate_AnyThread"]
+    J --> K["动画采样与姿势混合"]
+    K --> L["生成局部骨骼姿势"]
+    L --> M["构建组件空间骨骼变换"]
+    M --> N["PostAnimEvaluation / FinalizeBoneTransform"]
+```
+
+这里要重点关注以下函数。
+
+```cpp
+USkeletalMeshComponent::RefreshBoneTransforms()
+
+USkeletalMeshComponent::ParallelAnimationEvaluation()
+
+USkeletalMeshComponent::PerformAnimationProcessing()
+
+UAnimInstance::ParallelEvaluateAnimation()
+
+FAnimInstanceProxy::EvaluateAnimation()
+
+FAnimInstanceProxy::EvaluateAnimationNode()
+
+FAnimNode_Base::Evaluate_AnyThread()
+
+USkeletalMeshComponent::CompleteParallelAnimationEvaluation()
+
+USkeletalMeshComponent::PostAnimEvaluation()
+
+USkeletalMeshComponent::FinalizeBoneTransform()
+```
+
+`ParallelEvaluateAnimation()` 可以从工作线程执行。`FinalizeBoneTransform()` 是本次骨骼变换完成的重要节点，查询骨骼前需要确认对应阶段已经完成。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/Engine/UAnimInstance/ParallelEvaluateAnimation?lang=en-US\&utm_source=chatgpt.com)
+
+---
+
+## 4.5 动画图到底怎么执行
+
+假设动画图中存在以下几个节点。
+
+```mermaid
+flowchart TD
+    A["Idle 待机动画"] --> C["Blend 混合节点"]
+    B["Run 跑步动画"] --> C
+    C --> D["Locomotion 移动状态机"]
+    D --> E["Slot 攻击插槽"]
+    E --> F["IK / 骨骼调整"]
+    F --> G["Output Pose 最终姿势"]
+```
+
+动画图通常从最终输出节点向上游请求所需的姿势。
+
+### Update 阶段
+
+```cpp
+OutputPose.Update()
+    -> IK.Update()
+    -> Slot.Update()
+    -> StateMachine.Update()
+    -> Blend.Update()
+    -> Idle.Update()
+    -> Run.Update()
+```
+
+### Evaluate 阶段
+
+```cpp
+OutputPose.Evaluate()
+    -> IK.Evaluate()
+    -> Slot.Evaluate()
+    -> StateMachine.Evaluate()
+    -> Blend.Evaluate()
+    -> SequencePlayer.Evaluate()
+```
+
+然后将采样出的姿势沿着节点关系逐级返回、混合。
+
+实际过程中，权重为零的分支、缓存姿势、状态机过渡等都可能改变节点是否真正执行。
+
+### 自定义动画节点简化示例
+
+```cpp
+void FAnimNode_MyBlend::Update_AnyThread(
+    const FAnimationUpdateContext& Context)
+{
+    // 根据当前权重更新两个输入分支
+    SourceA.Update(
+        Context.FractionalWeight(1.0f - Alpha));
+
+    SourceB.Update(
+        Context.FractionalWeight(Alpha));
+}
+```
+
+```cpp
+void FAnimNode_MyBlend::Evaluate_AnyThread(
+    FPoseContext& Output)
+{
+    // 两份临时骨骼姿势
+    FPoseContext PoseA(Output);
+    FPoseContext PoseB(Output);
+
+    // 获取上游动画节点的姿势
+    SourceA.Evaluate(PoseA);
+    SourceB.Evaluate(PoseB);
+
+    // 教学伪代码
+    // 实际需要调用对应版本的动画混合接口
+    BlendPose(PoseA, PoseB, Alpha, Output);
+}
+```
+
+---
+
+## 4.6 动画求值生成了什么数据
+
+### FCompactPose
+
+紧凑骨骼姿势数据。
+
+可以简化理解成以下结构。
+
+```cpp
+struct FSimplePose
+{
+    // 每根参与求值的骨骼对应一个局部变换
+    TArray<FTransform> BoneTransforms;
+};
+```
+
+实际的 `FCompactPose` 结合 `FBoneContainer` 管理当前所需骨骼和骨骼索引映射。
+
+### FPoseContext
+
+动画节点求值时使用的上下文。
+
+通常包含以下信息。
+
+- 骨骼姿势 Pose。
+- 动画曲线 Curve。
+- 动画属性 Attributes。
+- 动画代理相关上下文。
+
+### 局部空间到组件空间
+
+假设骨骼层级如下。
+
+```mermaid
+flowchart TD
+    A["Root 根骨骼"] --> B["Pelvis 骨盆"]
+    B --> C["Spine 脊柱"]
+    C --> D["UpperArm 上臂"]
+    D --> E["LowerArm 前臂"]
+    E --> F["Hand_R 右手"]
+    F --> G["Weapon Socket 武器插槽"]
+```
+
+每一根骨骼通常保存相对于父骨骼的局部变换。
+
+在 UE 的 `FTransform` 组合约定中，可以这样理解。
+
+```cpp
+// 子骨骼局部空间 -> 组件空间
+ChildCS = ChildLocal * ParentCS;
+
+// 组件空间 -> 世界空间
+ChildWorld = ChildCS * ComponentToWorld;
+
+// Socket 局部偏移 -> 世界空间
+SocketWorld =
+    SocketLocal * HandCS * ComponentToWorld;
+```
+
+因此，右手的最终世界坐标会受到以下因素共同影响。
+
+- 角色当前世界位置。
+- Mesh 相对胶囊体的变换。
+- 根骨骼动画。
+- 脊柱和手臂动画。
+- Montage 混合权重。
+- IK 修正。
+- 骨骼后处理。
+- Socket 自身偏移。
+
+这也是为什么武器判定不能简单地只使用角色位置加一个固定偏移。
+
+---
+
+# 五、动画多线程底层原理
+
+## 5.1 为什么需要动画多线程
+
+假设场景中存在 100 个角色，每个角色拥有 150 根骨骼。
+
+每帧可能需要处理。
+
+\[
+100\times150=15000
+\]
+
+根骨骼对应的姿势数据。
+
+实际计算还可能包含。
+
+- 多层动画采样。
+- 状态机过渡。
+- 混合空间。
+- Montage。
+- IK。
+- Control Rig。
+- 动画曲线。
+- 物理动画。
+
+因此 UE 会尽可能将符合条件的更新和求值工作放到工作线程执行。
+
+---
+
+## 5.2 FAnimInstanceProxy 为什么存在
+
+`UAnimInstance` 是 UObject，动画图可能需要在工作线程访问大量动画数据。
+
+如果工作线程随意读取游戏线程正在修改的角色对象，就可能出现线程竞争。
+
+例如。
+
+```cpp
+// 不推荐在任意动画工作线程中这样操作
+
+ACharacter* Character =
+    Cast<ACharacter>(TryGetPawnOwner());
+
+Character->GetCharacterMovement()->MaxWalkSpeed = 600;
+
+Character->SetActorLocation(NewLocation);
+```
+
+可能产生的问题包括。
+
+- 游戏线程正在修改角色位置。
+- 角色正在销毁。
+- 移动组件正在执行网络修正。
+- 多个线程同时访问同一变量。
+- UObject 生命周期发生变化。
+
+`FAnimInstanceProxy` 提供动画更新、求值及跨线程数据交换的基础结构。
+
+### 线程执行示意图
+
+```mermaid
+sequenceDiagram
+    participant G as 游戏线程
+    participant P as 动画代理
+    participant W as 工作线程
+    participant M as 骨骼网格
+
+    G->>P: PreUpdate 准备动画数据
+    G->>W: 提交动画任务
+    W->>P: 更新动画图
+    W->>P: 求值骨骼姿势
+    G->>G: 执行其他游戏逻辑
+    W-->>G: 动画任务完成
+    G->>P: PostUpdate 获取结果
+    G->>M: 应用骨骼变换
+    G->>G: 处理需要分发的动画事件
+```
+
+### 自定义 Proxy 示例
+
+```cpp
+struct FCombatAnimInstanceProxy : public FAnimInstanceProxy
+{
+    FCombatAnimInstanceProxy() = default;
+
+    explicit FCombatAnimInstanceProxy(
+        UAnimInstance* Instance)
+        : FAnimInstanceProxy(Instance)
+    {
+    }
+
+    FVector Velocity = FVector::ZeroVector;
+
+    bool bIsFalling = false;
+
+    virtual void PreUpdate(
+        UAnimInstance* InAnimInstance,
+        float DeltaSeconds) override
+    {
+        FAnimInstanceProxy::PreUpdate(
+            InAnimInstance,
+            DeltaSeconds);
+
+        Velocity = FVector::ZeroVector;
+        bIsFalling = false;
+
+        // 游戏线程准备数据
+        ACharacter* Character = Cast<ACharacter>(
+            InAnimInstance->TryGetPawnOwner());
+
+        if (!Character)
+        {
+            return;
+        }
+
+        Velocity = Character->GetVelocity();
+
+        if (const auto* Move =
+            Character->GetCharacterMovement())
+        {
+            bIsFalling = Move->IsFalling();
+        }
+    }
+};
+```
+
+自定义 Proxy 还需要在 AnimInstance 中通过 `CreateAnimInstanceProxy()` 和 `DestroyAnimInstanceProxy()` 管理创建与释放。
+
+---
+
+## 5.3 哪些操作适合工作线程
+
+| 操作 | 是否适合动画工作线程 |
+|---|---|
+| 计算移动速度 | 适合 |
+| 数学插值 | 适合 |
+| 根据快照计算移动方向 | 适合 |
+| 动画姿势混合 | 适合 |
+| 骨骼动画采样 | 适合 |
+| 读取已同步的动画数据 | 适合 |
+| 修改 Actor 坐标 | 不适合 |
+| 直接调用 GAS 结算伤害 | 不适合 |
+| 随意访问 World | 不适合 |
+| SpawnActor | 不适合 |
+| 随意读写外部 UObject | 不适合 |
+
+### 高频追问
+
+**打开多线程动画更新以后，所有动画都会在工作线程执行吗？**
+
+不会。
+
+引擎还需要检查立即更新条件、根运动需求、任务调度条件等。
+
+特别是角色移动需要立即获得动画根运动时，动画更新可能必须在游戏线程同步完成。可以重点查看 `UAnimInstance::NeedsImmediateUpdate()`。[Epic Developer Community](https://dev.epicgames.com/documentation/en-us/unreal-engine/animation-optimization-in-unreal-engine?utm_source=chatgpt.com)
+
+---
+
+# 六、Montage 动画蒙太奇详解
+
+## 6.1 为什么战斗系统大量使用 Montage
+
+状态机适合长期存在的基础运动状态。
+
+例如。
+
+- Idle 待机。
+- Walk 行走。
+- Run 奔跑。
+- Jump 跳跃。
+- Fall 下落。
+- Land 落地。
+
+而动作游戏中往往有大量需要主动控制的动作。
+
+- 普通攻击。
+- 重击。
+- 技能。
+- 闪避。
+- 弹反。
+- 处决。
+- 受击。
+- 起身。
+
+这些动作需要精确控制播放、跳段、中断、混合和时间事件。
+
+Montage 很适合处理这类需求。
+
+## 6.2 状态机和 Montage 对比
+
+| 对比项 | State Machine | Montage |
+|---|---|---|
+| 控制方式 | 状态与过渡条件 | 主动播放控制 |
+| 常见用途 | 基础移动 | 攻击、技能、受击 |
+| 多段动作 | 需要组织状态关系 | Section 支持 |
+| 动态跳转 | 通过状态过渡 | 支持主动跳段 |
+| 播放速度 | 可控制 | 可控制 |
+| 局部身体混合 | 配合动画图 | 配合 Slot |
+| 技能生命周期 | 需要额外协调 | 容易与 GAS 结合 |
+| Root Motion | 支持 | 支持 |
+
+两者通常组合使用。
+
+---
+
+## 6.3 Montage 内部结构
+
+假设存在一个三段普通攻击资源。
+
+```mermaid
+flowchart TD
+    A["AM_NormalAttack"] --> B["Slot 动画轨道"]
+    A --> C["Section 动画段落"]
+    A --> D["Notify 动画事件"]
+    A --> E["Blend 混合设置"]
+
+    B --> F["Attack01 动画序列"]
+    B --> G["Attack02 动画序列"]
+    B --> H["Attack03 动画序列"]
+
+    C --> I["Attack_1"]
+    C --> J["Attack_2"]
+    C --> K["Attack_3"]
+```
+
+### 常用组成部分
+
+| 名称 | 含义 |
+|---|---|
+| Section | 动画段落 |
+| Slot | 动画插槽 |
+| Slot Group | 插槽组 |
+| Notify | 动画通知 |
+| Notify State | 持续时间通知 |
+| Blend In | 淡入 |
+| Blend Out | 淡出 |
+| Play Rate | 播放倍率 |
+| Branching Point | 分支点 |
+| Sync Group | 动画同步组 |
+
+---
+
+## 6.4 Montage 播放源码调用链
+
+```cpp
+UAnimInstance::Montage_Play()
+
+    -> Montage_PlayInternal()
+
+    -> 创建 FAnimMontageInstance
+
+    -> FAnimMontageInstance::Initialize()
+
+    -> FAnimMontageInstance::Play()
+```
+
+播放后的更新路径。
+
+```cpp
+UAnimInstance::UpdateAnimation()
+
+    -> Montage_UpdateWeight()
+
+    -> Montage_Advance()
+
+    -> FAnimMontageInstance::Advance()
+
+    -> 推进播放位置
+
+    -> 处理 Section 切换
+
+    -> 收集 Notify
+
+    -> 提取 Root Motion
+```
+
+`Montage_Advance()` 负责推进动画蒙太奇，具体的播放实例推进逻辑可以继续进入 `FAnimMontageInstance::Advance()` 阅读。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/Engine/Animation/UAnimInstance/Montage_Advance?application_version=5.5\&utm_source=chatgpt.com)
+
+### FAnimMontageInstance 的作用
+
+可以简化理解成以下数据结构。
+
+```cpp
+// 教学简化结构
+struct FSimpleMontageInstance
+{
+    UAnimMontage* Montage;
+
+    // 当前播放位置
+    float Position;
+
+    // 播放倍率
+    float PlayRate;
+
+    // 当前混合权重
+    float BlendWeight;
+
+    // 是否正在播放
+    bool bPlaying;
+
+    // 当前播放实例的标识
+    int32 InstanceID;
+
+    // Section 之间的动态连接关系
+    TArray<int32> NextSections;
+};
+```
+
+同一个 `UAnimMontage` 资产可以被多个角色使用，各自维护不同的播放实例。
+
+---
+
+## 6.5 Montage 常用 C++ 接口
+
+```cpp
+UAnimInstance* AnimInstance =
+    GetMesh()->GetAnimInstance();
+
+if (!AnimInstance || !AttackMontage)
+{
+    return;
+}
+
+// 播放攻击动画
+float Duration = AnimInstance->Montage_Play(
+    AttackMontage,
+    1.0f
+);
+
+if (Duration <= 0.0f)
+{
+    // 动画播放失败
+    return;
+}
+
+// 跳转到第一段攻击
+AnimInstance->Montage_JumpToSection(
+    TEXT("Attack_1"),
+    AttackMontage
+);
+```
+
+其他常用接口。
+
+```cpp
+// 获取当前播放时间
+float Position =
+    AnimInstance->Montage_GetPosition(AttackMontage);
+
+// 获取当前段落
+FName Section =
+    AnimInstance->Montage_GetCurrentSection(AttackMontage);
+
+// 是否正在播放
+bool bPlaying =
+    AnimInstance->Montage_IsPlaying(AttackMontage);
+
+// 设置播放倍率
+AnimInstance->Montage_SetPlayRate(
+    AttackMontage,
+    1.5f
+);
+
+// 0.15 秒淡出
+AnimInstance->Montage_Stop(
+    0.15f,
+    AttackMontage
+);
+```
+
+---
+
+## 6.6 Montage_SetNextSection 和 JumpToSection 的区别
+
+这是连招系统中非常重要的面试题。
+
+### Montage_SetNextSection
+
+```cpp
+AnimInstance->Montage_SetNextSection(
+    TEXT("Attack_1"),
+    TEXT("Attack_2"),
+    AttackMontage
+);
+```
+
+修改当前 Section 播放结束后的连接关系。
+
+### Montage_JumpToSection
+
+```cpp
+AnimInstance->Montage_JumpToSection(
+    TEXT("Attack_2"),
+    AttackMontage
+);
+```
+
+立即改变当前播放位置，进入目标 Section。
+
+| 对比 | SetNextSection | JumpToSection |
+|---|---|---|
+| 当前动作 | 继续播放到段落边界 | 立即跳转 |
+| 播放时间 | 保持连续推进 | 可能发生突变 |
+| 常见用途 | 普通连招衔接 | 强制派生、特殊取消 |
+| 跳过中间动画内容 | 一般不会提前跳过当前段 | 可能跳过 |
+| 攻击轨迹 | 相对容易维护 | 需要重置历史采样 |
+
+两者都是引擎提供的 Montage 控制接口。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/Engine/UAnimInstance/Montage_SetNextSection?lang=en-US\&utm_source=chatgpt.com)
+
+注意，`SetNextSection()` 本身不会自动为两个任意动作生成平滑过渡，动画资产仍然需要做好衔接。
+
+---
+
+# 七、Slot 插槽与局部骨骼混合
+
+## 7.1 Slot 是什么
+
+Slot 是动画图中接收 Montage 姿势的节点。
+
+假设动画图如下。
+
+```mermaid
+flowchart LR
+    A["移动状态机"] --> B["DefaultSlot"]
+    B --> C["Output Pose"]
+    D["攻击 Montage"] --> B
+```
+
+当没有 Montage 播放时，Slot 通常直接输出基础姿势。
+
+当 Montage 播放时，Slot 会根据当前权重，将基础姿势和对应 Montage 姿势混合。
+
+简化公式。
+
+\[
+Pose_{\text{final}}
+=(1-\alpha)Pose_{\text{base}}
++\alpha Pose_{\text{montage}}
+\]
+
+其中 \(\alpha\) 为示意性的 Montage 混合权重。
+
+实际还需要区分 Additive 动画、多个播放实例以及节点权重。
+
+---
+
+## 7.2 为什么 Montage 播放成功了，但是角色没有动作
+
+这是实际开发中非常常见的问题。
+
+可能原因包括。
+
+1. AnimGraph 中没有对应的 Slot 节点。
+2. Slot 名称不一致。
+3. Slot 所在分支权重为零。
+4. Montage 被其他动画打断。
+5. Slot 输出被后续节点覆盖。
+6. Montage 与当前骨架不兼容。
+7. 当前 Mesh 使用了其他 AnimInstance。
+8. 播放权重过低或快速进入 Blend Out。
+
+只调用 `Montage_Play()` 并不能保证该姿势最终出现在画面中。
+
+---
+
+## 7.3 如何实现边跑边攻击
+
+例如角色下半身继续跑步，上半身挥剑。
+
+动画图可以这样设计。
+
+```mermaid
+flowchart TD
+    A["移动状态机"] --> B["Save Cached Pose<br/>缓存移动姿势"]
+    B --> C["基础全身姿势"]
+    B --> D["UpperBody Slot"]
+    E["攻击 Montage"] --> D
+    C --> F["Layered Blend Per Bone"]
+    D --> F
+    F --> G["FullBody Slot"]
+    H["全身闪避或击飞"] --> G
+    G --> I["最终输出姿势"]
+```
+
+### Layered Blend Per Bone
+
+中文通常称为按骨骼分层混合。
+
+可以设置以下混合分支。
+
+```cpp
+BoneName = "spine_01";
+
+BlendDepth = 3;
+```
+
+表示从指定脊柱骨骼开始向子骨骼进行混合，具体权重过渡由 Blend Depth 和节点配置决定。
+
+| 骨骼区域 | 动画来源 |
+|---|---|
+| Root | 移动动画 |
+| Pelvis | 移动动画 |
+| 大腿 | 移动动画 |
+| 小腿 | 移动动画 |
+| 脊柱 | 分层混合 |
+| 手臂 | 攻击动画 |
+| 手掌 | 攻击动画 |
+
+### 注意
+
+**Slot 本身不会自动限制上半身或下半身。**
+
+`UpperBody` 只是一个名字。
+
+真正决定哪些骨骼受到影响的是后续骨骼混合节点、Blend Mask 等配置。
+
+---
+
+## 7.4 Slot Group 的作用
+
+假设配置以下插槽组。
+
+| Slot Group | Slot |
+|---|---|
+| CombatGroup | FullBody |
+| CombatGroup | HeavyAttack |
+| UpperBodyGroup | UpperBody |
+| FacialGroup | Facial |
+
+同一组中的 Montage 通常会相互竞争播放，其他组可以支持同时播放。
+
+但还需要注意 `Montage_Play()` 的 `bStopAllMontages` 参数，某些播放方式默认会停止已有的其他 Montage。
+
+```cpp
+AnimInstance->Montage_Play(
+    ReloadMontage,
+    1.0f,
+    EMontagePlayReturnType::MontageLength,
+    0.0f,
+    false   // 不主动停止所有其他 Montage
+);
+```
+
+最终是否能够同时表现，还取决于动画图中的插槽和混合结构。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/animation-montage-in-unreal-engine?utm_source=chatgpt.com)
+
+---
+
+## 7.5 Slot 底层源码
+
+重点关注。
+
+```cpp
+FAnimNode_Slot::Update_AnyThread()
+
+FAnimNode_Slot::Evaluate_AnyThread()
+
+FAnimInstanceProxy::GetSlotWeight()
+
+FAnimInstanceProxy::SlotEvaluatePose()
+```
+
+简化逻辑。
+
+```cpp
+// 教学伪代码
+void FAnimNode_Slot::Evaluate_AnyThread(
+    FPoseContext& Output)
+{
+    if (SlotWeight <= SMALL_NUMBER)
+    {
+        // 当前没有有效的 Montage 姿势
+        Source.Evaluate(Output);
+        return;
+    }
+
+    FPoseContext SourcePose(Output);
+
+    // 获取基础移动姿势
+    Source.Evaluate(SourcePose);
+
+    // 对指定插槽进行 Montage 姿势求值和混合
+    Proxy->SlotEvaluatePose(/* ... */);
+}
+```
+
+另外一个很重要的选项是。
+
+```cpp
+Always Update Source Pose
+```
+
+当 Montage 完全覆盖基础动画时，该选项决定是否仍然更新被遮盖的源姿势。
+
+打开后可以减少某些动作结束时基础状态突然恢复造成的跳变，但也可能增加动画更新成本。
+
+---
+
+# 八、Notify 动画通知详解
+
+## 8.1 Notify 有哪些类型
+
+| 类型 | 中文含义 | 常见用途 |
+|---|---|---|
+| AnimNotify | 单次通知 | 音效、特效、脚步 |
+| AnimNotifyState | 持续通知 | 攻击窗口、刀光、无敌窗口 |
+| Montage Notify | 蒙太奇通知 | Montage 回调事件 |
+| Montage Notify Window | 蒙太奇通知窗口 | 持续事件 |
+| Branching Point | 分支点处理方式 | 需要精确处理的动作分支 |
+
+---
+
+## 8.2 动作时间轴设计
+
+假设普通攻击第一段长度为 620 毫秒，460 毫秒处可以进入下一段。
+
+| 时间 | 动作事件 |
+|---|---|
+| 0 ms | 技能激活 |
+| 80 ms | 开始突进对齐 |
+| 160 ms | 打开伤害判定 |
+| 205 ms | 玩家提前按下第二次攻击 |
+| 220 ms | 突进对齐结束 |
+| 240 ms | 打开连招窗口 |
+| 280 ms | 关闭伤害判定 |
+| 300 ms | 打开闪避取消窗口 |
+| 420 ms | 关闭连招选择窗口 |
+| 460 ms | 进入二段或进入收招 |
+| 620 ms | 未连招时动作结束 |
+
+这套时间参数与前面的交互文件一致。
+
+### 动作阶段示意图
+
+```mermaid
+flowchart TD
+    A["0 ms 前摇"] --> B["80 ms 突进对齐"]
+    B --> C["160 ms 开始攻击判定"]
+    C --> D["240 ms 开启连招窗口"]
+    D --> E["280 ms 结束攻击判定"]
+    E --> F["300 ms 可闪避取消"]
+    F --> G{"460 ms 检查分支"}
+    G -->|已预定连招| H["第二段攻击"]
+    G -->|没有连招| I["收招动作"]
+    G -->|此前已取消| J["闪避动作"]
+    I --> K["620 ms 攻击结束"]
+```
+
+---
+
+## 8.3 自定义攻击 NotifyState
+
+### 头文件
+
+```cpp
+#pragma once
+
+#include "CoreMinimal.h"
+#include "Animation/AnimNotifies/AnimNotifyState.h"
+#include "ANS_AttackWindow.generated.h"
+
+UCLASS()
+class YOURGAME_API UANS_AttackWindow
+    : public UAnimNotifyState
+{
+    GENERATED_BODY()
+
+public:
+
+    // 当前伤害段的配置编号
+    UPROPERTY(EditAnywhere, Category = "Combat")
+    int32 HitWindowID = 0;
+
+    virtual void NotifyBegin(
+        USkeletalMeshComponent* MeshComp,
+        UAnimSequenceBase* Animation,
+        float TotalDuration,
+        const FAnimNotifyEventReference& EventReference)
+        override;
+
+    virtual void NotifyEnd(
+        USkeletalMeshComponent* MeshComp,
+        UAnimSequenceBase* Animation,
+        const FAnimNotifyEventReference& EventReference)
+        override;
+};
+```
+
+### CPP 文件
+
+```cpp
+void UANS_AttackWindow::NotifyBegin(
+    USkeletalMeshComponent* MeshComp,
+    UAnimSequenceBase* Animation,
+    float TotalDuration,
+    const FAnimNotifyEventReference& EventReference)
+{
+    Super::NotifyBegin(
+        MeshComp,
+        Animation,
+        TotalDuration,
+        EventReference);
+
+    AActor* Owner =
+        MeshComp ? MeshComp->GetOwner() : nullptr;
+
+    if (!Owner)
+    {
+        return;
+    }
+
+    UCombatComponent* Combat =
+        Owner->FindComponentByClass<UCombatComponent>();
+
+    if (Combat)
+    {
+        // 通知战斗组件开启攻击窗口
+        Combat->OpenHitWindow(HitWindowID);
+    }
+}
+```
+
+```cpp
+void UANS_AttackWindow::NotifyEnd(
+    USkeletalMeshComponent* MeshComp,
+    UAnimSequenceBase* Animation,
+    const FAnimNotifyEventReference& EventReference)
+{
+    Super::NotifyEnd(
+        MeshComp,
+        Animation,
+        EventReference);
+
+    AActor* Owner =
+        MeshComp ? MeshComp->GetOwner() : nullptr;
+
+    if (!Owner)
+    {
+        return;
+    }
+
+    UCombatComponent* Combat =
+        Owner->FindComponentByClass<UCombatComponent>();
+
+    if (Combat)
+    {
+        // 关闭对应的伤害段
+        Combat->CloseHitWindow(HitWindowID);
+    }
+}
+```
+
+这里为了突出 Notify 的职责简化了播放实例识别。实际项目应让战斗组件同时校验攻击实例和对应的 Montage 播放上下文，避免旧通知关闭新攻击。
+
+---
+
+## 8.4 NotifyState 为什么不要直接保存角色运行数据
+
+以下写法存在风险。
+
+```cpp
+UCLASS()
+class UANS_AttackWindow : public UAnimNotifyState
+{
+    GENERATED_BODY()
+
+    // 不推荐
+    FVector PreviousSwordLocation;
+
+    // 不推荐
+    TSet<AActor*> HitActors;
+
+    // 不推荐
+    ACharacter* CurrentCharacter;
+};
+```
+
+原因是 NotifyState 对象通常属于动画资产，可能被多个角色和多个播放实例共享。
+
+假设角色 A、B 同时播放同一个攻击动画。
+
+```cpp
+角色 A 写入 PreviousSwordLocation = 100;
+
+角色 B 写入 PreviousSwordLocation = 500;
+```
+
+下一次角色 A 执行扫掠时，可能读取到角色 B 的缓存。
+
+### 正确的数据归属
+
+| 数据 | 推荐存储位置 |
+|---|---|
+| 攻击半径配置 | NotifyState 或动作配置资产 |
+| 伤害段编号 | NotifyState 或动作配置资产 |
+| 上一帧刀尖位置 | 角色攻击判定组件 |
+| 已命中目标集合 | 当前攻击实例 |
+| 当前连招段数 | 战斗组件 |
+| 当前攻击实例 ID | 战斗组件或技能实例 |
+
+---
+
+## 8.5 Notify 底层执行原理
+
+典型路径可以概括为。
+
+```cpp
+FAnimMontageInstance::Advance()
+
+    -> 计算本次经过的动画时间区间
+
+    -> HandleEvents()
+
+    -> 收集经过的 Notify
+
+    -> 写入通知队列
+
+    -> UAnimInstance::DispatchQueuedAnimEvents()
+
+    -> UAnimInstance::TriggerAnimNotifies()
+
+    -> Notify / NotifyBegin / NotifyTick / NotifyEnd
+```
+
+Notify 的收集和最终分发可以处于不同阶段。
+
+引擎会将一些更新期间收集的动画事件排队，再通过专门的事件分发路径处理。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/Engine/Animation/UAnimInstance?application_version=5.5\&utm_source=chatgpt.com)
+
+---
+
+## 8.6 Queued 和 Branching Point 的区别
+
+| 对比项 | Queued | Branching Point |
+|---|---|---|
+| 中文 | 队列通知 | 分支点通知 |
+| 处理方式 | 收集后分发 | Montage 推进遇到事件时处理 |
+| 时序精度 | 相对较低 | 更高 |
+| 性能开销 | 相对较低 | 相对较高 |
+| 适合 | 音效、特效、普通事件 | 精确跳段、关键动作控制 |
+| 能否保证骨骼已经刷新 | 不能 | 不能 |
+
+官方枚举定义明确区分了排队处理和在推进过程中遇到事件即处理的方式。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/Engine/Animation/EMontageNotifyTickType__Type?application_version=5.5\&utm_source=chatgpt.com)
+
+### 最容易理解错误的地方
+
+Branching Point 提高的是 Montage 时间事件处理的精度。
+
+它无法保证当前时刻对应的最终骨骼姿势已经求值完毕。
+
+因此，不建议看到 Branching Point 就直接认为此时读取的刀尖位置一定是精确的当前动作位置。
+
+---
+
+## 8.7 动画中断时 NotifyEnd 一定可靠吗
+
+工程上不能把所有资源释放和战斗状态清理都依赖于 `NotifyEnd()`。
+
+需要考虑。
+
+- Montage 被停止。
+- 技能被取消。
+- Mesh 更换动画实例。
+- 角色死亡或销毁。
+- 动画更新被跳过。
+- Section 强制跳转。
+- 网络预测被拒绝。
+
+推荐提供统一的幂等清理接口。
+
+```cpp
+void UCombatComponent::EndAttack(
+    uint32 ExpectedAttackID)
+{
+    // 旧攻击的回调不能清理当前新攻击
+    if (!bAttackActive ||
+        CurrentAttackID != ExpectedAttackID)
+    {
+        return;
+    }
+
+    bAttackActive = false;
+
+    bHitWindowOpen = false;
+
+    bComboWindowOpen = false;
+
+    bCanCancelToDodge = false;
+
+    HitActors.Reset();
+
+    PreviousWeaponPoints.Reset();
+
+    ClearMotionWarpTarget();
+
+    RemoveAttackRootMotionSource();
+}
+```
+
+---
+
+# 九、Root Motion 根运动详解
+
+## 9.1 什么是根运动
+
+Root Motion 是从动画根骨骼中提取位移和旋转，并用于驱动角色运动的机制。
+
+假设美术制作了一段突进斩动画。
+
+| 动画时间 | Root 骨骼 X 坐标 |
+|---|---:|
+| 0.0 秒 | 0 cm |
+| 0.1 秒 | 20 cm |
+| 0.2 秒 | 80 cm |
+| 0.3 秒 | 180 cm |
+| 0.4 秒 | 250 cm |
+| 0.5 秒 | 300 cm |
+
+这段动画本身包含了 3 米位移。
+
+---
+
+## 9.2 原地动画和根运动动画
+
+| 对比项 | In-Place 原地动画 | Root Motion 根运动动画 |
+|---|---|---|
+| 位移来源 | 代码、移动组件 | 动画根骨骼 |
+| 动作距离调整 | 灵活 | 受动画轨迹影响 |
+| 脚步贴合 | 需要匹配速度 | 通常更自然 |
+| 逻辑控制 | 较方便 | 需要协调动画时间 |
+| 常用场景 | 跑步、普通移动 | 突进、翻滚、处决 |
+| 网络支持 | CMC 常规移动 | CMC 根运动路径 |
+
+假设一个攻击动画的 Mesh 向前移动了 300 cm，但胶囊体仍然停在原地。
+
+就可能出现以下问题。
+
+- 人物模型已经穿过敌人。
+- 实际碰撞体还在原地。
+- 攻击结束后角色模型突然回弹。
+- 网络位置和视觉位置不匹配。
+
+Root Motion 可以将动画根骨骼运动提取出来，并交给移动组件处理实际角色移动。
+
+---
+
+## 9.3 Root Motion 的四种模式
+
+在 AnimInstance 中可以配置。
+
+| 模式 | 中文说明 |
+|---|---|
+| No Root Motion Extraction | 不提取根运动，根骨骼保留动画运动 |
+| Ignore Root Motion | 提取根运动，但不用于驱动角色 |
+| Root Motion from Everything | 从参与混合且启用根运动的动画中提取 |
+| Root Motion from Montages Only | 主要从 Montage 提取根运动 |
+
+对于使用经典 CMC 网络移动的动作游戏，常见选择是。
+
+```cpp
+RootMotionMode =
+    ERootMotionMode::RootMotionFromMontagesOnly;
+```
+
+这样可以让普通移动主要由 CMC 控制，攻击、闪避等动作使用 Montage 根运动。
+
+Root Motion 的提取模式、移动模式以及多线程限制需要结合实际配置考虑。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/root-motion-in-unreal-engine?lang=en-US\&utm_source=chatgpt.com)
+
+---
+
+## 9.4 Root Motion 数学原理
+
+假设上一帧根骨骼位置和当前帧根骨骼位置分别为。
+
+```cpp
+PreviousRoot = FVector(100, 0, 0);
+
+CurrentRoot = FVector(120, 0, 0);
+```
+
+这一帧提取的位移为。
+
+\[
+\Delta P=120-100=20cm
+\]
+
+如果帧时间为。
+
+\[
+\Delta t=0.0167s
+\]
+
+对应速度约为。
+
+\[
+V=\frac{20}{0.0167}
+\approx1197.6cm/s
+\]
+
+实际引擎使用完整的 `FTransform` 提取相对变换，还包含旋转，以及动画局部空间到世界空间的转换。
+
+```cpp
+// 简化示意
+
+FTransform RootMotionDelta =
+    CurrentRootTransform.GetRelativeTransform(
+        PreviousRootTransform
+    );
+
+FVector Translation =
+    RootMotionDelta.GetTranslation();
+
+FVector Velocity =
+    Translation / DeltaSeconds;
+```
+
+---
+
+## 9.5 Root Motion 底层源码调用链
+
+这是一个非常重要的知识点。
+
+存在动画根运动时，角色移动组件可能主动推进动画姿势，以便在执行移动物理之前拿到根运动。
+
+```mermaid
+flowchart TD
+    A["CharacterMovementComponent::TickComponent"] --> B["PerformMovement"]
+    B --> C["TickCharacterPose"]
+    C --> D["SkeletalMeshComponent::TickPose"]
+    D --> E["AnimInstance 更新 Montage"]
+    E --> F["提取 Root Motion"]
+    F --> G["ConsumeRootMotion"]
+    G --> H["ConvertLocalRootMotionToWorld"]
+    H --> I["计算根运动速度"]
+    I --> J["StartNewPhysics"]
+    J --> K["PhysWalking / PhysFalling"]
+    K --> L["碰撞检测与移动胶囊体"]
+```
+
+关键源码入口。
+
+```cpp
+UCharacterMovementComponent::PerformMovement()
+
+UCharacterMovementComponent::TickCharacterPose()
+
+USkeletalMeshComponent::TickPose()
+
+USkeletalMeshComponent::ConsumeRootMotion()
+
+UCharacterMovementComponent::ConvertLocalRootMotionToWorld()
+
+UCharacterMovementComponent::CalcAnimRootMotionVelocity()
+
+UCharacterMovementComponent::ConstrainAnimRootMotionVelocity()
+
+UCharacterMovementComponent::StartNewPhysics()
+
+UCharacterMovementComponent::ApplyRootMotionToVelocity()
+```
+
+`TickCharacterPose()` 的职责包括推进角色动画姿势并累计根运动。网络角色在处理移动时也会涉及相应的动画推进逻辑。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/Engine/GameFramework/UCharacterMovementComponent/TickCharacterPose?application_version=5.5\&utm_source=chatgpt.com)
+
+---
+
+## 9.6 Root Motion 碰到墙会怎么样
+
+假设动画设计向前突进 300 cm。
+
+角色前方 100 cm 有一面墙。
+
+理论动画位移为。
+
+```cpp
+ExpectedMovement = 300.0f;
+```
+
+实际角色移动可能只有。
+
+```cpp
+ActualMovement = 100.0f;
+```
+
+因为根运动提供的是移动意图，CMC 仍然执行移动碰撞检测、滑动处理和移动模式相关逻辑。
+
+剩余动画可能仍然继续播放。
+
+因此会出现一种常见现象。
+
+- 角色被墙挡住了。
+- 挥剑动画仍在播放。
+- 动画中的脚步发生滑动。
+
+商业项目通常采用以下方式改善。
+
+- 突进之前预测障碍物。
+- 缩短运动目标距离。
+- 使用 Motion Warping。
+- 撞墙后切换专门的受阻动作。
+- 对攻击判定执行额外的遮挡检测。
+
+---
+
+## 9.7 Root Motion 的 Z 轴为什么有时无效
+
+这是 UE 动作开发中很常见的问题。
+
+当角色处于 Walking 或 Falling 等移动模式时，CMC 会对根运动速度进行相应约束。
+
+特别是 Falling 状态下，通常需要保留垂直速度和重力作用。
+
+因此，即使动画根骨骼存在向上位移，角色也不一定能够按照该轨迹飞起来。
+
+空中技能常见实现方式包括。
+
+```cpp
+MovementComponent->SetMovementMode(MOVE_Flying);
+```
+
+或者使用。
+
+- Root Motion Source。
+- 自定义 MovementMode。
+- 定制空中移动物理。
+- 受控的 LaunchCharacter。
+
+技能结束时还需要根据地面检测结果恢复正确的移动模式。
+
+---
+
+# 十、Root Motion Source 根运动源详解
+
+## 10.1 Root Motion Source 是什么
+
+Root Motion Source，简称 RMS。
+
+它允许开发者通过代码生成一段具有持续时间、优先级和运动规则的移动，并交给 CharacterMovementComponent 执行。
+
+例如一个技能要求。
+
+- 持续时间 0.3 秒。
+- 向前突进 500 cm。
+- 前半段加速。
+- 后半段减速。
+- 允许碰撞阻挡。
+- 支持网络预测和移动校正。
+
+这些需求可以通过 RMS 实现。
+
+---
+
+## 10.2 常见 Root Motion Source 类型
+
+| 类型 | 中文含义 | 使用场景 |
+|---|---|---|
+| `FRootMotionSource_ConstantForce` | 恒定方向运动 | 持续击退、冲刺 |
+| `FRootMotionSource_MoveToForce` | 移动到固定目标 | 固定距离突进 |
+| `FRootMotionSource_MoveToDynamicForce` | 移动到动态目标 | 追踪目标 |
+| `FRootMotionSource_JumpForce` | 跳跃运动 | 跃击、跳斩 |
+| `FRootMotionSource_RadialForce` | 径向运动 | 爆炸击退、吸附 |
+
+这些类型都建立在 `FRootMotionSource` 基础上，支持优先级和运动叠加规则。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/Engine/GameFramework/FRootMotionSource?application_version=5.5\&utm_source=chatgpt.com)
+
+---
+
+## 10.3 C++ 实现向前突进
+
+```cpp
+#include "GameFramework/RootMotionSource.h"
+#include "GameFramework/CharacterMovementComponent.h"
+```
+
+```cpp
+uint16 ACombatCharacter::StartDash()
+{
+    UCharacterMovementComponent* Move =
+        GetCharacterMovement();
+
+    // 创建移动到固定目标的根运动源
+    TSharedPtr<FRootMotionSource_MoveToForce> Source =
+        MakeShared<FRootMotionSource_MoveToForce>();
+
+    // 用于识别当前运动源
+    Source->InstanceName = TEXT("SkillDash");
+
+    // 运动优先级
+    Source->Priority = 500;
+
+    // 覆盖类型
+    Source->AccumulateMode =
+        ERootMotionAccumulateMode::Override;
+
+    // 起点
+    Source->StartLocation = GetActorLocation();
+
+    // 终点，向前移动 500 cm
+    Source->TargetLocation =
+        GetActorLocation()
+        + GetActorForwardVector() * 500.0f;
+
+    // 持续 0.3 秒
+    Source->Duration = 0.3f;
+
+    // 将根运动源交给移动组件
+    return Move->ApplyRootMotionSource(Source);
+}
+```
+
+取消运动。
+
+```cpp
+void ACombatCharacter::StopDash(uint16 SourceID)
+{
+    GetCharacterMovement()
+        ->RemoveRootMotionSourceByID(SourceID);
+}
+```
+
+实际项目应保存有效的 Source ID，并处理结束速度、技能取消、碰撞阻挡和网络端的来源对应关系。
+
+---
+
+## 10.4 RMS 底层调用链
+
+```cpp
+UCharacterMovementComponent::ApplyRootMotionSource()
+
+    -> FRootMotionSourceGroup::ApplyRootMotionSource()
+
+    -> 加入待处理根运动源
+```
+
+每次角色移动时。
+
+```cpp
+UCharacterMovementComponent::PerformMovement()
+
+    -> CurrentRootMotion.CleanUpInvalidRootMotion()
+
+    -> CurrentRootMotion.PrepareRootMotion()
+
+    -> 各个 RootMotionSource::PrepareRootMotion()
+
+    -> ApplyRootMotionToVelocity()
+
+    -> AccumulateOverrideRootMotionVelocity()
+
+    -> AccumulateAdditiveRootMotionVelocity()
+
+    -> 具体移动物理与碰撞处理
+```
+
+`FRootMotionSourceGroup` 负责组织多个来源、准备运动数据以及累积覆盖和附加速度。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/Engine/GameFramework/FRootMotionSourceGroup?application_version=5.5\&utm_source=chatgpt.com)
+
+---
+
+## 10.5 Override 和 Additive
+
+### Override 覆盖模式
+
+假设角色原始移动速度为。
+
+```cpp
+Velocity = FVector(300, 0, 0);
+```
+
+突进 RMS 输出。
+
+```cpp
+DashVelocity = FVector(1500, 0, 0);
+```
+
+简化后的最终速度为。
+
+```cpp
+FinalVelocity = FVector(1500, 0, 0);
+```
+
+### Additive 叠加模式
+
+假设角色向前奔跑。
+
+```cpp
+Velocity = FVector(300, 0, 0);
+```
+
+同时受到向右的风力。
+
+```cpp
+WindVelocity = FVector(0, 200, 0);
+```
+
+简化结果。
+
+```cpp
+FinalVelocity = FVector(300, 200, 0);
+```
+
+实际还受到根运动源优先级、动画根运动、移动模式和速度约束影响。
+
+特别是有效的动画根运动在经典 CMC 中存在优先处理路径，不能假设 RMS 的 Priority 足够高就一定可以覆盖所有动画根运动。
+
+---
+
+## 10.6 Root Motion Source 期间还播放动画吗
+
+**当然可以播放。**
+
+RMS 负责提供运动数据，动画可以独立播放。
+
+| 游戏动作 | 动画 | 运动来源 |
+|---|---|---|
+| 普通冲刺 | 原地奔跑动画 | RMS |
+| 突进斩 | 原地挥剑动画 | RMS |
+| 被击退 | 原地受击动画 | RMS |
+| 空中追击 | 空中攻击动画 | RMS |
+| 被吸附 | 挣扎动画 | RMS |
+
+例如。
+
+```cpp
+// 播放自身不提供有效根运动位移的动画
+PlayAnimMontage(DashAttackMontage);
+
+// 通过 RMS 驱动角色突进
+DashSourceID = StartDash();
+```
+
+这种组合在需要动态控制突进距离的技能中很实用。
+
+需要确保同时播放的 Montage 不会通过有效的动画根运动抢占原本设计给 RMS 的移动控制。
+
+---
+
+# 十一、Motion Warping 运动扭曲详解
+
+## 11.1 为什么需要 Motion Warping
+
+假设有一个处决动画。
+
+美术制作时角色和敌人的距离是 300 cm。
+
+但运行时敌人距离可能是。
+
+| 实际距离 | 直接播放动画的结果 |
+|---|---|
+| 100 cm | 角色可能冲过头 |
+| 200 cm | 角色可能穿进敌人身体 |
+| 300 cm | 基本符合预期 |
+| 400 cm | 攻击可能够不到敌人 |
+| 500 cm | 动作明显落空 |
+
+Motion Warping 可以在指定动画时间区间内调整提取出的根运动，使动作尽可能在预期时刻到达目标位置和朝向。
+
+---
+
+## 11.2 Motion Warping 工作原理
+
+```mermaid
+flowchart TD
+    A["原始攻击动画"] --> B["提取 Root Motion"]
+    B --> C["检查 Motion Warping 窗口"]
+    C --> D{"是否处于窗口内"}
+    D -->|否| E["使用原始根运动"]
+    D -->|是| F["获取目标位置和旋转"]
+    F --> G["计算剩余动画运动"]
+    G --> H["修正本帧位移和旋转"]
+    H --> I["CharacterMovementComponent"]
+    E --> I
+    I --> J["碰撞检测与实际移动"]
+```
+
+常见的修改器包括。
+
+| 类型 | 作用 |
+|---|---|
+| Scale | 对根运动进行缩放 |
+| Skew Warp | 将剩余根运动调整到目标位置和旋转 |
+
+Skew Warp 是对目标位置进行动作对齐时非常重要的功能。[Epic Developer Community](https://dev.epicgames.com/documentation/en-us/unreal-engine/motion-warping-in-unreal-engine?utm_source=chatgpt.com)
+
+---
+
+## 11.3 数学原理简化理解
+
+假设当前动画剩余原始位移为。
+
+\[
+D_{\text{anim}}=200cm
+\]
+
+角色距离期望目标位置还有。
+
+\[
+D_{\text{target}}=300cm
+\]
+
+简单的一维缩放系数为。
+
+\[
+S=\frac{300}{200}=1.5
+\]
+
+当前帧原始位移为 10 cm，那么修正后为。
+
+\[
+\Delta P'=10\times1.5=15cm
+\]
+
+实际的 Skew Warp 会进一步考虑运动方向、空间变换、旋转、剩余时间、偏移点及垂直轴等因素，不能简单等同于对每帧位移乘一个固定倍率。
+
+---
+
+## 11.4 UE 实际使用步骤
+
+### 第一步，开启插件
+
+启用 `Motion Warping` 插件。
+
+在模块依赖中添加。
+
+```cpp
+PublicDependencyModuleNames.AddRange(
+    new string[]
+    {
+        "Core",
+        "CoreUObject",
+        "Engine",
+        "MotionWarping"
+    }
+);
+```
+
+### 第二步，添加组件
+
+```cpp
+UPROPERTY(VisibleAnywhere, BlueprintReadOnly)
+TObjectPtr<UMotionWarpingComponent>
+    MotionWarpingComponent;
+```
+
+```cpp
+MotionWarpingComponent =
+    CreateDefaultSubobject<UMotionWarpingComponent>(
+        TEXT("MotionWarping")
+    );
+```
+
+### 第三步，设置 Montage 窗口
+
+在 Montage Notify 轨道中添加 Motion Warping Notify State。
+
+示例配置。
+
+| 属性 | 值 |
+|---|---|
+| Root Motion Modifier | Skew Warp |
+| Warp Target Name | AttackTarget |
+| Warp Translation | true |
+| Warp Rotation | true |
+| Ignore Z Axis | 按技能需求决定 |
+
+### 第四步，运行时设置目标
+
+```cpp
+void ACombatCharacter::SetAttackWarpTarget(
+    AActor* Target)
+{
+    if (!IsValid(Target))
+    {
+        return;
+    }
+
+    FVector Direction =
+        Target->GetActorLocation() - GetActorLocation();
+
+    // 示例只处理水平面突进
+    Direction.Z = 0.0f;
+
+    if (!Direction.Normalize())
+    {
+        return;
+    }
+
+    // 在敌人前方保留 120 cm 距离
+    FVector TargetLocation =
+        Target->GetActorLocation()
+        - Direction * 120.0f;
+
+    // 实际项目还需要地面投射与障碍物检测
+    TargetLocation.Z = GetActorLocation().Z;
+
+    FRotator TargetRotation = Direction.Rotation();
+
+    FTransform WarpTransform(
+        TargetRotation,
+        TargetLocation
+    );
+
+    MotionWarpingComponent
+        ->AddOrUpdateWarpTargetFromTransform(
+            TEXT("AttackTarget"),
+            WarpTransform
+        );
+}
+```
+
+技能执行时。
+
+```cpp
+SetAttackWarpTarget(LockedEnemy);
+
+PlayAnimMontage(AttackMontage);
+```
+
+技能结束时。
+
+```cpp
+MotionWarpingComponent->RemoveWarpTarget(
+    TEXT("AttackTarget")
+);
+```
+
+---
+
+## 11.5 Motion Warping 源码调用链
+
+重点源码目录。
+
+```cpp
+Engine/Plugins/Animation/MotionWarping/Source/
+MotionWarping/
+```
+
+重点类。
+
+```cpp
+UMotionWarpingComponent
+
+URootMotionModifier
+
+URootMotionModifier_Warp
+
+URootMotionModifier_SkewWarp
+
+UAnimNotifyState_MotionWarping
+```
+
+经典 CMC 接入路径可以理解为。
+
+```cpp
+CharacterMovementComponent::PerformMovement()
+
+    -> ConsumeRootMotion()
+
+    -> ConvertLocalRootMotionToWorld()
+
+    -> ProcessRootMotionPreConvertToWorld 委托
+
+    -> UMotionWarpingComponent 处理根运动
+
+    -> 更新有效 RootMotionModifier
+
+    -> URootMotionModifier_SkewWarp::ProcessRootMotion()
+
+    -> 返回修正后的根运动
+
+    -> 转换到世界空间并参与移动
+```
+
+CMC 提供了根运动从组件空间转为世界空间之前的修改委托。Motion Warping 利用相关处理入口修改根运动。[Epic Developer Community](https://dev.epicgames.com/documentation/en-us/unreal-engine/API/Runtime/Engine/GameFramework/UCharacterMovementComponent?application_version=5.5\&utm_source=chatgpt.com)
+
+---
+
+## 11.6 Root Motion、RMS、Motion Warping 对比
+
+这是面试非常容易连续追问的一组知识。
+
+| 对比项 | Root Motion | Root Motion Source | Motion Warping |
+|---|---|---|---|
+| 中文 | 根运动 | 根运动源 | 运动扭曲 |
+| 运动来源 | 动画根骨骼 | 程序计算 | 修改已有动画根运动 |
+| 是否需要含位移的动画 | 通常需要 | 不需要 | 主要配合根运动使用 |
+| 动态调整目标 | 相对有限 | 灵活 | 擅长目标对齐 |
+| 是否经过 CMC | 是 | 是 | 经典 Character 路径是 |
+| 碰撞约束 | 支持 | 支持 | 修正后仍受碰撞限制 |
+| 典型用途 | 翻滚、攻击 | 击退、可控突进 | 处决、攀爬、吸附攻击 |
+
+### 鸣潮类游戏中的选型建议
+
+| 技能 | 推荐方案 |
+|---|---|
+| 普通奔跑 | CMC + In-Place |
+| 固定动作翻滚 | Root Motion |
+| 可调整距离的冲刺 | RMS |
+| 突进锁敌攻击 | Root Motion + Motion Warping |
+| 击退 | RMS |
+| 空中追击 | RMS + 空中动画 |
+| 双人处决 | Motion Warping + 配对动画 |
+| 翻越障碍物 | Motion Warping |
+
+---
+
+# 十二、武器轨迹扫掠与攻击检测
+
+这一章是动作游戏客户端开发非常核心的内容。
+
+## 12.1 常见攻击检测方案
+
+| 方案 | 优点 | 缺点 |
+|---|---|---|
+| 武器碰撞体 Overlap | 实现简单 | 高速移动可能漏判 |
+| Line Trace 射线 | 便宜、精确 | 无厚度 |
+| Sphere Sweep 球体扫掠 | 有体积、适合近战 | 需要合理采样 |
+| Capsule Sweep 胶囊扫掠 | 适合长条形区域 | 旋转轨迹处理复杂 |
+| Box Sweep 盒体扫掠 | 适合范围斩击 | 高速旋转仍需处理 |
+| 扇形数学检测 | 性能较好 | 与真实武器动作可能不完全吻合 |
+| 离线烘焙轨迹 | 可控、适合服务器 | 需要额外工具链 |
+
+大型项目通常会根据技能类型组合使用。
+
+---
+
+## 12.2 为什么武器直接挂碰撞体会漏判
+
+假设武器刀尖速度为。
+
+\[
+V=3000cm/s
+\]
+
+也就是每秒移动 30 米。
+
+在 60 FPS 时。
+
+\[
+D=\frac{3000}{60}=50cm
+\]
+
+在 30 FPS 时。
+
+\[
+D=\frac{3000}{30}=100cm
+\]
+
+在 15 FPS 时。
+
+\[
+D=\frac{3000}{15}=200cm
+\]
+
+| 帧率 | 每帧刀尖移动距离 |
+|---|---:|
+| 120 FPS | 25 cm |
+| 60 FPS | 50 cm |
+| 30 FPS | 100 cm |
+| 15 FPS | 200 cm |
+
+假设敌人的受击区域宽度只有 40 cm。
+
+上一帧刀尖在敌人左侧，下一帧已经到了敌人右侧。
+
+如果仅查询两帧当前时刻是否重叠，中间经过敌人的过程就可能被遗漏。
+
+这就是离散检测导致的穿透问题。
+
+---
+
+## 12.3 使用 Sweep 解决高速穿透
+
+上一帧记录刀尖位置。
+
+```cpp
+PreviousPosition
+```
+
+当前帧获取刀尖位置。
+
+```cpp
+CurrentPosition
+```
+
+使用球形扫掠查询两点之间的空间。
+
+```cpp
+TArray<FHitResult> Hits;
+
+FCollisionQueryParams Params;
+
+Params.AddIgnoredActor(GetOwner());
+
+GetWorld()->SweepMultiByChannel(
+    Hits,
+
+    // 上一帧位置
+    PreviousPosition,
+
+    // 当前帧位置
+    CurrentPosition,
+
+    // 球体不需要旋转
+    FQuat::Identity,
+
+    // 自定义攻击检测通道
+    ECC_GameTraceChannel1,
+
+    // 半径 6 cm
+    FCollisionShape::MakeSphere(6.0f),
+
+    Params
+);
+```
+
+球体连续沿一条线段移动所覆盖的体积，可以理解为一个胶囊状区域。
+
+---
+
+## 12.4 为什么只检测刀尖仍然会漏判
+
+真实武器有长度。
+
+假设一把剑的有效攻击范围为距离握柄 20～120 cm。
+
+敌人距离握柄只有 70 cm。
+
+此时刀身可以砍到敌人，但刀尖沿着半径 120 cm 的圆弧移动，完全可能从敌人外侧划过。
+
+因此需要沿武器长度布置多个采样点。
+
+例如。
+
+| 采样点 | 距离旋转支点 |
+|---|---:|
+| P0 | 20 cm |
+| P1 | 40 cm |
+| P2 | 60 cm |
+| P3 | 80 cm |
+| P4 | 100 cm |
+| P5 | 120 cm |
+
+可以只设置两个 Socket。
+
+```cpp
+Sword_Base     // 刀刃起点
+
+Sword_Tip      // 刀刃终点
+```
+
+中间点通过插值获取。
+
+\[
+P_i=A+\frac{i}{N-1}(B-A)
+\]
+
+```cpp
+for (int32 i = 0; i < SampleCount; ++i)
+{
+    float Alpha =
+        static_cast<float>(i) / (SampleCount - 1);
+
+    FVector Point = FMath::Lerp(
+        BladeBase,
+        BladeTip,
+        Alpha
+    );
+}
+```
+
+对于平直刀刃，如果希望相邻球体在同一时刻的覆盖范围没有空隙，一般应满足。
+
+\[
+Spacing\leq2R
+\]
+
+例如有效刀长 100 cm，球半径为 5 cm，至少需要。
+
+\[
+N=\left\lceil\frac{100}{10}\right\rceil+1=11
+\]
+
+个采样点。
+
+这解决的是刀身方向上的采样间隔问题。
+
+---
+
+## 12.5 完整的多点武器扫掠示例
+
+### 成员变量
+
+```cpp
+// 上一次有效采样得到的武器点
+TArray<FVector> PreviousPoints;
+
+// 当前伤害段中已经命中的目标
+TSet<TWeakObjectPtr<AActor>> HitActors;
+
+// 采样点数量
+int32 SampleCount = 11;
+
+// 球形扫掠半径
+float TraceRadius = 5.0f;
+
+// 当前是否开启攻击判定
+bool bTracing = false;
+```
+
+### 获取当前武器采样点
+
+```cpp
+bool UHitDetectionComponent::GetWeaponPoints(
+    TArray<FVector>& OutPoints) const
+{
+    OutPoints.Reset();
+
+    if (!IsValid(WeaponMesh) || SampleCount < 2)
+    {
+        return false;
+    }
+
+    static const FName BaseName(TEXT("Sword_Base"));
+    static const FName TipName(TEXT("Sword_Tip"));
+
+    if (!WeaponMesh->DoesSocketExist(BaseName) ||
+        !WeaponMesh->DoesSocketExist(TipName))
+    {
+        return false;
+    }
+
+    FVector Base =
+        WeaponMesh->GetSocketLocation(BaseName);
+
+    FVector Tip =
+        WeaponMesh->GetSocketLocation(TipName);
+
+    OutPoints.Reserve(SampleCount);
+
+    for (int32 i = 0; i < SampleCount; ++i)
+    {
+        float Alpha =
+            static_cast<float>(i) / (SampleCount - 1);
+
+        OutPoints.Add(
+            FMath::Lerp(Base, Tip, Alpha)
+        );
+    }
+
+    return true;
+}
+```
+
+### 开启攻击检测
+
+```cpp
+void UHitDetectionComponent::BeginTrace()
+{
+    HitActors.Reset();
+
+    PreviousPoints.Reset();
+
+    // 建立当前攻击的第一份有效采样
+    bTracing = GetWeaponPoints(PreviousPoints);
+}
+```
+
+### 持续执行扫掠
+
+```cpp
+void UHitDetectionComponent::UpdateTrace()
+{
+    if (!bTracing)
+    {
+        return;
+    }
+
+    TArray<FVector> CurrentPoints;
+
+    if (!GetWeaponPoints(CurrentPoints))
+    {
+        PreviousPoints.Reset();
+        return;
+    }
+
+    if (CurrentPoints.Num() != PreviousPoints.Num())
+    {
+        // 武器变化或历史采样失效
+        PreviousPoints = MoveTemp(CurrentPoints);
+        return;
+    }
+
+    FCollisionQueryParams Params;
+
+    Params.AddIgnoredActor(GetOwner());
+
+    if (AActor* WeaponOwner = WeaponMesh->GetOwner())
+    {
+        Params.AddIgnoredActor(WeaponOwner);
+    }
+
+    TArray<FHitResult> Hits;
+
+    for (int32 i = 0; i < CurrentPoints.Num(); ++i)
+    {
+        Hits.Reset();
+
+        GetWorld()->SweepMultiByChannel(
+            Hits,
+            PreviousPoints[i],
+            CurrentPoints[i],
+            FQuat::Identity,
+            ECC_GameTraceChannel1,
+            FCollisionShape::MakeSphere(TraceRadius),
+            Params
+        );
+
+        for (const FHitResult& Hit : Hits)
+        {
+            AActor* Target = Hit.GetActor();
+
+            if (!IsValid(Target))
+            {
+                continue;
+            }
+
+            TWeakObjectPtr<AActor> TargetKey(Target);
+
+            // 同一个伤害段只允许命中一次
+            if (HitActors.Contains(TargetKey))
+            {
+                continue;
+            }
+
+            // 检查阵营、目标有效性等
+            if (!CanHitTarget(Target))
+            {
+                continue;
+            }
+
+            // 先记录，防止回调重入导致重复结算
+            HitActors.Add(TargetKey);
+
+            ProcessHit(Hit);
+        }
+    }
+
+    PreviousPoints = MoveTemp(CurrentPoints);
+}
+```
+
+### 关闭攻击检测
+
+```cpp
+void UHitDetectionComponent::EndTrace()
+{
+    bTracing = false;
+
+    PreviousPoints.Reset();
+
+    HitActors.Reset();
+}
+```
+
+这是一套基础实现。正式工程还要处理攻击实例 ID、扫掠期间技能被取消、窗口边界插值、初始重叠、首个命中部位排序等问题。
+
+---
+
+## 12.6 SweepMultiByChannel 的一个重要陷阱
+
+假设一刀可以砍到三个敌人。
+
+如果敌人对攻击通道全部设置为 `Block`，一次 SweepMulti 查询通常只会返回沿途重叠结果和最近的阻挡结果，后面的敌人可能不会被继续检测。
+
+更适合穿透式近战的配置可以是。
+
+| 碰撞对象 | AttackTrace 响应 |
+|---|---|
+| 自己 | Ignore |
+| 武器自身 | Ignore |
+| 敌人受击体 | Overlap |
+| 允许穿过的对象 | Ignore |
+| 实体墙壁 | Block |
+
+还有一个容易写错的地方。
+
+```cpp
+// 容易遗漏只有 Overlap 的命中结果
+if (GetWorld()->SweepMultiByChannel(/* ... */))
+{
+    ProcessHits(Hits);
+}
+```
+
+`SweepMultiByChannel()` 的布尔返回值表示是否包含阻挡命中。
+
+如果只有 Overlap，`Hits` 中仍然可能存在有效结果。
+
+因此应当根据实际返回数组处理命中。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/Engine/Engine/UWorld/SweepMultiByChannel?application_version=5.5\&utm_source=chatgpt.com)
+
+---
+
+# 十三、高速挥刀为什么使用 Sweep 仍然会漏判
+
+这是中高级动作游戏面试很值得掌握的知识。
+
+## 13.1 直线扫掠无法完全覆盖旋转轨迹
+
+假设一把剑绕角色手腕旋转。
+
+刀尖实际移动轨迹是圆弧。
+
+但是我们执行的 Sweep 是上一帧刀尖位置到当前帧刀尖位置之间的直线。
+
+圆弧和直线之间存在误差，这个误差可以通过弦高计算。
+
+\[
+e=R\left(1-\cos\frac{\theta}{2}\right)
+\]
+
+其中。
+
+- \(R\) 是刀尖旋转半径。
+- \(\theta\) 是两次采样之间的旋转角度。
+- \(e\) 是圆弧与直线之间的最大距离。
+
+假设刀尖半径为 120 cm。
+
+| 两帧旋转角度 | 最大弦高误差 |
+|---|---:|
+| 10° | 0.46 cm |
+| 30° | 4.09 cm |
+| 60° | 16.08 cm |
+| 90° | 35.15 cm |
+| 120° | 60 cm |
+| 180° | 120 cm |
+
+当角色高速旋转攻击时，即使进行了 Sweep，也可能漏掉圆弧外侧的敌人。
+
+同样可能误伤直线经过、实际刀刃未经过的目标。
+
+---
+
+## 13.2 时间子步采样
+
+解决方案是增加时间维度上的采样。
+
+例如两帧间旋转了 120°。
+
+如果分成四个真实角度子段。
+
+\[
+\theta_{\text{sub}}=30^\circ
+\]
+
+弦高误差会由 60 cm 降低到约 4.09 cm。
+
+### 子步数量计算
+
+如果允许的最大误差为 \(\varepsilon\)。
+
+可以得到最大单次旋转角度。
+
+\[
+\theta_{\max}
+=2\arccos\left(1-\frac{\varepsilon}{R}\right)
+\]
+
+所需子步数量。
+
+\[
+N=\max\left(1,
+\left\lceil\frac{|\theta|}{\theta_{\max}}\right\rceil
+\right)
+\]
+
+---
+
+## 13.3 一个非常容易犯的错误
+
+下面的代码看起来做了子步扫掠。
+
+```cpp
+for (int32 i = 0; i < 4; ++i)
+{
+    FVector Start = FMath::Lerp(
+        PreviousTip,
+        CurrentTip,
+        i / 4.0f
+    );
+
+    FVector End = FMath::Lerp(
+        PreviousTip,
+        CurrentTip,
+        (i + 1) / 4.0f
+    );
+
+    Sweep(Start, End);
+}
+```
+
+但四个子段仍然位于同一条直线上。
+
+**把一条直线拆成四条直线，无法恢复原来的圆弧轨迹。**
+
+需要重新采样中间时间对应的旋转、骨骼姿势或离线轨迹。
+
+例如刚性武器绕支点运动时，可以近似使用旋转插值。
+
+```cpp
+FQuat Rotation = FQuat::Slerp(
+    PreviousRotation,
+    CurrentRotation,
+    Alpha
+);
+
+FVector Pivot = FMath::Lerp(
+    PreviousPivot,
+    CurrentPivot,
+    Alpha
+);
+
+FVector TipPosition =
+    Pivot + Rotation.RotateVector(LocalBladeTip);
+```
+
+这种方式适用于一定范围内的刚性旋转近似。
+
+如果骨骼运动复杂，或者两次采样之间可能旋转超过 180°，仅依赖端点旋转仍然无法正确还原动画，需要更多真实轨迹数据。
+
+---
+
+## 13.4 商业项目方案，离线烘焙武器轨迹
+
+可以在编辑器工具中预先采样攻击动画。
+
+例如将一段 0.8 秒的攻击动画，按照 120 Hz 采样。
+
+```cpp
+struct FWeaponTrajectorySample
+{
+    // 动画时间
+    float Time;
+
+    // 相对于选定参考空间的位置
+    FVector BladeBase;
+
+    FVector BladeTip;
+
+    // 武器朝向
+    FQuat BladeRotation;
+};
+```
+
+运行时只需要查询对应动作时间的轨迹数据。
+
+```cpp
+FWeaponTrajectorySample Sample =
+    TrajectoryAsset->SampleAtTime(ActionTime);
+```
+
+再转换到世界空间。
+
+```cpp
+FVector WorldTip =
+    ReferenceTransform.TransformPosition(
+        Sample.BladeTip
+    );
+```
+
+关键是烘焙空间和运行时参考空间要保持一致。
+
+如果运行时角色已经通过 Root Motion 移动，轨迹中又重复包含相同的根位移，就会产生双重位移。
+
+### 优缺点
+
+| 优点 | 缺点 |
+|---|---|
+| 不依赖每帧完整骨骼刷新 | 需要离线工具 |
+| 可以按任意时间重新采样 | 动画修改后需要重新烘焙 |
+| 服务器成本低 | 动态 IK 需要单独处理 |
+| 容易进行历史回溯 | 动态混合需要额外策略 |
+| 有利于客户端与服务器统一 | 武器、骨架变化需维护 |
+
+对于大型多人动作游戏，这是一种非常值得考虑的方案。
+
+---
+
+# 十四、攻击窗口与低帧率跨窗问题
+
+## 14.1 为什么 Notify 窗口可能导致攻击漏判
+
+假设一次攻击判定窗口为。
+
+```cpp
+StartTime = 0.160f;
+
+EndTime = 0.280f;
+```
+
+由于卡顿，动画从上一帧的 0.14 秒直接推进到 0.31 秒。
+
+| 时刻 | 是否处于窗口 |
+|---|---|
+| 上一帧 0.14 | 否 |
+| 当前帧 0.31 | 否 |
+
+如果只判断。
+
+```cpp
+if (CurrentTime >= StartTime &&
+    CurrentTime < EndTime)
+{
+    DoAttackTrace();
+}
+```
+
+那么这一帧会完全漏掉攻击。
+
+即使 Notify 系统发现跨过了开始和结束事件，如果最终检测只依赖一个布尔值，也可能在战斗组件检查之前就已经开窗又关窗。
+
+---
+
+## 14.2 正确方案，判断时间区间是否相交
+
+上一帧到当前帧的时间区间为。
+
+\[
+[0.14,0.31]
+\]
+
+攻击窗口为。
+
+\[
+[0.16,0.28)
+\]
+
+交集为。
+
+\[
+[0.16,0.28)
+\]
+
+C++ 实现。
+
+```cpp
+void UCombatComponent::ProcessAttackInterval(
+    float PreviousTime,
+    float CurrentTime)
+{
+    const float WindowStart = 0.160f;
+    const float WindowEnd = 0.280f;
+
+    // 计算本次动画推进与伤害窗口的交集
+    float Start = FMath::Max(
+        PreviousTime,
+        WindowStart
+    );
+
+    float End = FMath::Min(
+        CurrentTime,
+        WindowEnd
+    );
+
+    if (Start >= End)
+    {
+        return;
+    }
+
+    // 重建交集区间中的武器轨迹
+    TraceWeaponBetweenTimes(Start, End);
+}
+```
+
+这里的 `TraceWeaponBetweenTimes()` 需要使用能够重建指定时间姿势的方案，例如离线轨迹。
+
+如果仅保存了当前帧和上一帧两个 Socket 坐标，就无法保证精确还原中间所有运动。
+
+此外，Section 跳转、循环播放和反向播放需要分别拆分时间区间，不能直接套用单调递增的公式。
+
+---
+
+# 十五、连招窗口与输入缓存
+
+## 15.1 为什么需要输入缓存
+
+假设第一段攻击有以下时间配置。
+
+```cpp
+连招窗口开始 = 240 ms
+
+连招窗口结束 = 420 ms
+```
+
+玩家在 205 ms 时按下第二次攻击。
+
+如果只判断当前窗口。
+
+```cpp
+if (bComboWindowOpen)
+{
+    StartNextAttack();
+}
+```
+
+由于玩家提前了 35 ms，输入就会被丢弃。
+
+动作游戏会显得很不跟手。
+
+可以将输入短暂缓存。
+
+```cpp
+InputBufferDuration = 120 ms
+```
+
+那么这一条输入在 240 ms 时依然有效。
+
+---
+
+## 15.2 输入缓存结构
+
+```cpp
+USTRUCT()
+struct FBufferedCombatInput
+{
+    GENERATED_BODY()
+
+    // 输入类型
+    FGameplayTag InputTag;
+
+    // 输入发生时间
+    double PressTime = 0.0;
+
+    // 最大缓存时间
+    float BufferDuration = 0.12f;
+
+    // 是否已经消费
+    bool bConsumed = false;
+
+    bool IsValid(double CurrentTime) const
+    {
+        return !bConsumed
+            && CurrentTime >= PressTime
+            && CurrentTime - PressTime
+                < BufferDuration;
+    }
+};
+```
+
+### 接收攻击输入
+
+```cpp
+void UCombatComponent::OnAttackPressed()
+{
+    BufferedInput.InputTag = AttackInputTag;
+
+    BufferedInput.PressTime =
+        GetWorld()->GetTimeSeconds();
+
+    BufferedInput.BufferDuration = 0.12f;
+
+    BufferedInput.bConsumed = false;
+
+    // 如果当前窗口已经打开，立即尝试消费
+    TryConsumeComboInput();
+}
+```
+
+### 开启连招窗口
+
+```cpp
+void UCombatComponent::OpenComboWindow()
+{
+    bComboWindowOpen = true;
+
+    // 玩家可能已经提前按下攻击
+    TryConsumeComboInput();
+}
+```
+
+### 消费输入
+
+```cpp
+void UCombatComponent::TryConsumeComboInput()
+{
+    if (!bComboWindowOpen || bNextAttackQueued)
+    {
+        return;
+    }
+
+    double Now = GetWorld()->GetTimeSeconds();
+
+    if (!BufferedInput.IsValid(Now))
+    {
+        return;
+    }
+
+    if (BufferedInput.InputTag != AttackInputTag)
+    {
+        return;
+    }
+
+    if (!CanEnterNextAttack())
+    {
+        return;
+    }
+
+    // 消费输入，避免重复触发
+    BufferedInput.bConsumed = true;
+
+    bNextAttackQueued = true;
+
+    AnimInstance->Montage_SetNextSection(
+        TEXT("Attack_1"),
+        TEXT("Attack_2"),
+        AttackMontage
+    );
+}
+```
+
+上面的基础实现使用世界游戏时间维护缓存。
+
+如果项目存在顿帧、局部时间缩放、暂停或动画倍率变化，需要明确输入缓存使用真实时间、世界游戏时间还是动作时间，并做好时间转换。
+
+---
+
+## 15.3 连招窗口和连招执行时间的区别
+
+非常容易混淆。
+
+| 概念 | 含义 |
+|---|---|
+| 输入缓存 | 允许提前记录玩家输入 |
+| 连招窗口 | 允许选择下一段动作 |
+| 连招执行点 | 真正切换到下一段动作的位置 |
+| 取消窗口 | 允许中断当前动作进入其他动作 |
+
+在本例中。
+
+- 205 ms 收到输入。
+- 240 ms 消费输入。
+- 460 ms 真正进入第二段。
+
+玩家提前按键，角色仍然能够完整执行第一段攻击的有效动作。
+
+---
+
+## 15.4 商业项目中的连招图
+
+简单三段攻击可以通过 Montage Section 完成。
+
+复杂动作游戏更适合使用独立的连招图。
+
+```mermaid
+flowchart TD
+    A["待机"] --> B["普攻一段"]
+    B -->|短按攻击| C["普攻二段"]
+    B -->|长按攻击| D["重击"]
+    B -->|闪避| E["闪避"]
+
+    C -->|短按攻击| F["普攻三段"]
+    C -->|长按攻击| G["上挑"]
+
+    G --> H["空中攻击"]
+    H --> I["下落攻击"]
+
+    E -->|完美闪避成功| J["闪避反击"]
+    D --> K["重击派生"]
+```
+
+### 数据结构设计
+
+```cpp
+USTRUCT(BlueprintType)
+struct FComboTransition
+{
+    GENERATED_BODY()
+
+    // 需要的输入
+    UPROPERTY(EditAnywhere)
+    FGameplayTag InputTag;
+
+    // 下一段动作
+    UPROPERTY(EditAnywhere)
+    FGameplayTag NextAction;
+
+    // 需要拥有的状态
+    UPROPERTY(EditAnywhere)
+    FGameplayTagContainer RequiredTags;
+
+    // 禁止进入的状态
+    UPROPERTY(EditAnywhere)
+    FGameplayTagContainer BlockedTags;
+
+    // 开始时间
+    UPROPERTY(EditAnywhere)
+    float StartTime = 0.0f;
+
+    // 结束时间
+    UPROPERTY(EditAnywhere)
+    float EndTime = 0.0f;
+
+    // 分支优先级
+    UPROPERTY(EditAnywhere)
+    int32 Priority = 0;
+
+    // 是否必须命中敌人
+    UPROPERTY(EditAnywhere)
+    bool bRequireHit = false;
+};
+```
+
+这样策划就可以配置。
+
+- 普攻命中后才能进入特殊派生。
+- 空中只能进入空中连招。
+- 长按攻击进入重击。
+- 完美闪避之后才能使用闪避反击。
+- 特定 Buff 下替换下一段技能。
+
+---
+
+# 十六、取消窗口与技能打断
+
+## 16.1 什么是取消窗口
+
+例如一次攻击动画长度为 0.8 秒。
+
+实际攻击在 0.35 秒结束。
+
+如果要求玩家等待整个动画结束才能闪避，就可能造成操作迟钝。
+
+因此可以设计如下规则。
+
+| 时间区间 | 动作阶段 | 允许操作 |
+|---|---|---|
+| 0～0.15 秒 | 前摇 | 视设计允许特殊取消 |
+| 0.15～0.35 秒 | 出招 | 通常限制取消 |
+| 0.35～0.50 秒 | 后摇前段 | 允许闪避 |
+| 0.50～0.65 秒 | 后摇中段 | 允许技能和普攻 |
+| 0.65～0.80 秒 | 收招 | 允许移动 |
+
+动作游戏中的操作手感，很大程度取决于这些窗口的设计。
+
+---
+
+## 16.2 常见取消类型
+
+| 取消类型 | 举例 |
+|---|---|
+| Dodge Cancel | 闪避取消普攻 |
+| Skill Cancel | 技能取消普攻 |
+| Jump Cancel | 跳跃取消 |
+| Move Cancel | 移动取消收招 |
+| Hit Cancel | 命中后才能取消 |
+| Switch Cancel | 切换角色取消 |
+| Forced Interrupt | 受击、死亡强制打断 |
+
+### 取消判断示例
+
+```cpp
+bool UCombatComponent::CanCancelToDodge() const
+{
+    if (!bAttackActive)
+    {
+        return false;
+    }
+
+    if (!bCanCancelToDodge)
+    {
+        return false;
+    }
+
+    if (ASC->HasMatchingGameplayTag(StunnedTag))
+    {
+        return false;
+    }
+
+    if (!HasEnoughStamina())
+    {
+        return false;
+    }
+
+    return true;
+}
+```
+
+### 执行取消
+
+```cpp
+void UCombatComponent::TryCancelToDodge()
+{
+    if (!CanCancelToDodge())
+    {
+        return;
+    }
+
+    // 实际工程中应由技能系统协调
+    // 闪避激活检查、旧技能取消及资源消耗
+
+    RequestDodgeAbility();
+}
+```
+
+---
+
+## 16.3 为什么只调用 Montage_Stop 不够
+
+下面这段代码只能负责停止动画播放。
+
+```cpp
+AnimInstance->Montage_Stop(
+    0.1f,
+    AttackMontage
+);
+```
+
+但可能还需要处理。
+
+- 关闭伤害判定。
+- 清除连招预定。
+- 移除攻击状态标签。
+- 停止 Root Motion Source。
+- 清除 Motion Warping 目标。
+- 停止刀光特效。
+- 恢复角色旋转策略。
+- 恢复移动模式。
+- 解除输入限制。
+- 结束对应 GameplayAbility。
+- 处理预测状态。
+
+推荐通过技能生命周期统一完成这些操作。
+
+```mermaid
+flowchart TD
+    A["玩家请求闪避"] --> B{"窗口和资源检查"}
+    B -->|失败| C["保留当前攻击"]
+    B -->|成功| D["技能系统协调取消"]
+    D --> E["关闭攻击判定"]
+    E --> F["清理标签与连招"]
+    F --> G["移除运动源与对齐目标"]
+    G --> H["停止攻击动画"]
+    H --> I["进入闪避技能"]
+```
+
+对于正式项目，应避免先彻底取消攻击、随后发现闪避技能无法激活，导致角色进入无效状态。
+
+---
+
+# 十七、受击动画、霸体、击飞与顿帧
+
+## 17.1 完整受击流程
+
+```mermaid
+flowchart TD
+    A["武器命中目标"] --> B{"是否有效目标"}
+    B -->|否| C["忽略"]
+    B -->|是| D{"是否处于防御状态"}
+    D -->|无敌| E["免疫伤害"]
+    D -->|弹反| F["触发反击"]
+    D -->|格挡| G["格挡结算"]
+    D -->|普通命中| H["伤害与削韧计算"]
+
+    H --> I{"是否触发硬直"}
+    I -->|否| J["霸体或轻微反馈"]
+    I -->|是| K["取消可打断技能"]
+    K --> L["播放受击动画"]
+    L --> M["击退 / 击飞 / 倒地"]
+```
+
+图中防御规则的优先级属于项目设计，不同技能可以使用不同优先级。
+
+---
+
+## 17.2 如何判断前后左右受击
+
+假设敌人受到攻击，需要根据攻击者所在方向播放受击动画。
+
+首先获取方向。
+
+```cpp
+FVector ToAttacker =
+    Attacker->GetActorLocation()
+    - Victim->GetActorLocation();
+
+ToAttacker.Z = 0.0f;
+
+ToAttacker.Normalize();
+```
+
+获取受击者朝向。
+
+```cpp
+FVector Forward =
+    Victim->GetActorForwardVector();
+
+FVector Right =
+    Victim->GetActorRightVector();
+```
+
+计算点积。
+
+```cpp
+float ForwardDot =
+    FVector::DotProduct(Forward, ToAttacker);
+
+float RightDot =
+    FVector::DotProduct(Right, ToAttacker);
+```
+
+点积公式。
+
+\[
+A\cdot B=|A||B|\cos\theta
+\]
+
+当两个向量归一化后。
+
+\[
+A\cdot B=\cos\theta
+\]
+
+### 八方向中的基础四方向判断
+
+```cpp
+if (FMath::Abs(ForwardDot) >= FMath::Abs(RightDot))
+{
+    if (ForwardDot >= 0.0f)
+    {
+        // 攻击者位于受击者前方
+        PlayHitFront();
+    }
+    else
+    {
+        PlayHitBack();
+    }
+}
+else
+{
+    if (RightDot >= 0.0f)
+    {
+        PlayHitRight();
+    }
+    else
+    {
+        PlayHitLeft();
+    }
+}
+```
+
+这里采用攻击者位置判断来袭方向。
+
+如果需要表现刀刃从左向右挥砍的实际冲击方向，应进一步使用武器运动方向、技能配置方向或可靠的冲击数据。
+
+---
+
+## 17.3 受击动画有哪些实现方式
+
+| 方案 | 优点 | 用途 |
+|---|---|---|
+| 全身受击 Montage | 表现稳定 | 中重度受击 |
+| 上半身受击 Montage | 可保留移动 | 轻度受击 |
+| Additive 叠加动画 | 可以叠加到当前动作 | 霸体反馈、轻微冲击 |
+| Physical Animation | 局部物理感强 | 大型怪物受击 |
+| Ragdoll | 物理表现自然 | 死亡、特殊击飞 |
+| 程序化骨骼偏移 | 动态性好 | 根据命中位置产生反馈 |
+
+---
+
+## 17.4 霸体和韧性的区别
+
+### 霸体 Super Armor
+
+通常用于控制角色是否允许被打断。
+
+例如。
+
+```cpp
+State.SuperArmor
+```
+
+角色处于霸体时，可以继续承受伤害，但普通攻击无法打断当前技能。
+
+### 韧性 Poise
+
+是一种可计算的属性资源。
+
+```cpp
+CurrentPoise = 100;
+
+IncomingPoiseDamage = 35;
+```
+
+连续受到三次攻击。
+
+| 次数 | 剩余韧性 |
+|---|---:|
+| 第一次 | 65 |
+| 第二次 | 30 |
+| 第三次 | 0 |
+
+此时可能触发破韧。
+
+```cpp
+void UCombatComponent::ApplyPoiseDamage(
+    float Damage)
+{
+    CurrentPoise = FMath::Max(
+        0.0f,
+        CurrentPoise - Damage
+    );
+
+    if (CurrentPoise <= 0.0f)
+    {
+        TriggerPoiseBreak();
+    }
+}
+```
+
+商业动作游戏还可以增加。
+
+- 攻击打断等级。
+- 技能抗打断等级。
+- Boss 特殊霸体阶段。
+- 韧性恢复延迟。
+- 破韧保护时间。
+- 空中受击保护。
+
+---
+
+## 17.5 击退与击飞
+
+### 击退
+
+可以使用 RMS 实现。
+
+```cpp
+FVector KnockbackDirection =
+    Victim->GetActorLocation()
+    - Attacker->GetActorLocation();
+
+KnockbackDirection.Z = 0.0f;
+
+KnockbackDirection.Normalize();
+```
+
+```cpp
+Source->StartLocation =
+    Victim->GetActorLocation();
+
+Source->TargetLocation =
+    Source->StartLocation
+    + KnockbackDirection * 300.0f;
+
+Source->Duration = 0.25f;
+```
+
+### 击飞
+
+可以使用。
+
+```cpp
+FVector LaunchVelocity =
+    KnockbackDirection * 500.0f
+    + FVector::UpVector * 850.0f;
+
+Victim->LaunchCharacter(
+    LaunchVelocity,
+    true,
+    true
+);
+```
+
+或者使用 JumpForce 类型的 RMS、自定义空中运动模式。
+
+如果当前受击 Montage 同时拥有根运动，需要明确谁负责位移，防止运动来源相互干扰。
+
+---
+
+## 17.6 顿帧 Hit Stop
+
+顿帧是增强打击感非常重要的表现方式。
+
+例如。
+
+| 攻击类型 | 示例顿帧时间 |
+|---|---:|
+| 轻攻击 | 20～40 ms |
+| 重攻击 | 50～90 ms |
+| 完美弹反 | 80～120 ms |
+| 终结攻击 | 100～150 ms |
+
+这些是示例调参范围，具体效果需要根据动作节奏调整。
+
+### 常见实现方式
+
+| 方案 | 影响范围 |
+|---|---|
+| Global Time Dilation | 整个世界 |
+| Custom Time Dilation | 指定 Actor 的时间推进 |
+| Montage PlayRate | 指定 Montage |
+| Montage Pause | 暂停指定 Montage |
+| 自定义动作时间系统 | 精确控制战斗时间 |
+
+最简单的表现层方案。
+
+```cpp
+AnimInstance->Montage_Pause(AttackMontage);
+```
+
+随后恢复。
+
+```cpp
+AnimInstance->Montage_Resume(AttackMontage);
+```
+
+需要注意恢复计时器必须使用仍在推进的时间来源。
+
+多人游戏中还应区分。
+
+- 客户端纯视觉顿帧。
+- 服务器认可的动作暂停。
+- 攻击判定时间。
+- 根运动推进。
+- 输入缓存时间。
+- 技能冷却时间。
+
+如果根运动动画被暂停，而服务器仍按照原有动作时钟推进，就会出现移动和判定偏差。
+
+---
+
+# 十八、服务器骨骼判定与网络同步
+
+这是中高级 UE 动作游戏面试的重点和难点。
+
+## 18.1 专用服务器需要播放动画吗
+
+取决于攻击判定和移动设计。
+
+Dedicated Server 没有正常的画面渲染需求，但以下功能可能仍然依赖动画。
+
+- Montage 时间。
+- Root Motion。
+- 动画 Notify。
+- 武器 Socket。
+- 头部、身体等受击骨骼。
+- Physics Asset 碰撞体位置。
+
+因此，不能因为服务器没有渲染画面就直接关闭所有动画更新。
+
+---
+
+## 18.2 为什么服务器获取的 Socket 坐标不正确
+
+假设客户端角色正在挥剑。
+
+```cpp
+WeaponMesh->GetSocketLocation(TEXT("Sword_Tip"));
+```
+
+客户端得到。
+
+```cpp
+FVector(1200, 300, 150);
+```
+
+服务器却连续多帧获得接近不变的位置。
+
+可能存在以下原因。
+
+- 服务器没有进行完整动画求值。
+- 服务器只推进了 Montage。
+- 没有刷新骨骼变换。
+- 当前读取发生在动画任务完成之前。
+- 武器附着组件还没有更新世界变换。
+- 动画更新频率被降低。
+- 骨骼被 LOD 裁剪。
+- 服务器使用的动作、装备或动画参数与客户端不同。
+
+---
+
+## 18.3 VisibilityBasedAnimTickOption
+
+这是服务器动画判定中必须掌握的配置。
+
+```cpp
+GetMesh()->VisibilityBasedAnimTickOption =
+    EVisibilityBasedAnimTickOption::
+        AlwaysTickPoseAndRefreshBones;
+```
+
+### 各模式对比
+
+| 模式 | 未被渲染时的行为 | 适合精确服务器骨骼判定 |
+|---|---|---|
+| AlwaysTickPoseAndRefreshBones | 持续更新动画并刷新骨骼 | 适合 |
+| AlwaysTickPose | 更新姿势相关逻辑，但未渲染时不持续刷新骨骼变换 | 通常不适合 |
+| OnlyTickMontagesAndRefreshBonesWhenPlayingMontages | 播放 Montage 时进行相关骨骼刷新 | 视具体需求 |
+| OnlyTickMontagesWhenNotRendered | 未渲染时主要更新 Montage | 不适合依赖完整骨骼位置 |
+| OnlyTickPoseWhenRendered | 仅渲染时正常更新姿势 | 通常不适合 |
+
+这是 Epic 在 UE5.5 中定义的骨骼网格可见性动画更新策略。[Epic Developer Community](https://dev.epicgames.com/documentation/en-us/unreal-engine/API/Runtime/Engine/Components/EVisibilityBasedAnimTickOption?application_version=5.5\&utm_source=chatgpt.com)
+
+### 常见面试题
+
+**服务器 Montage 正常播放，Notify 也能触发，为什么武器位置不动？**
+
+因为 Montage 的时间推进、Notify 分发和骨骼变换刷新是不同的处理过程。
+
+服务器可能仅推进了 Montage，没有执行完整的动画求值与骨骼刷新。
+
+---
+
+## 18.4 Notify 在服务器不触发怎么办
+
+需要检查动画通知中的相关属性。
+
+```cpp
+Trigger on Dedicated Server
+```
+
+以及以下因素。
+
+- Trigger Weight Threshold。
+- Notify Filter Type。
+- LOD 过滤。
+- Trigger Chance。
+- Montage 是否在服务器真正播放。
+- 服务器是否执行了动画更新。
+- Notify 所在动画分支是否有效。
+
+Epic 文档明确提供了专用服务器通知触发选项以及动画权重等过滤条件。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/animation-notifies-in-unreal-engine?utm_source=chatgpt.com)
+
+不要在专用服务器执行无意义的视觉特效和音效逻辑。
+
+---
+
+## 18.5 骨骼坐标应该在什么时候读取
+
+错误示例。
+
+```cpp
+void ACombatCharacter::Tick(float DeltaSeconds)
+{
+    Super::Tick(DeltaSeconds);
+
+    // 当前 Actor Tick 并不天然保证骨骼求值已结束
+    FVector Tip =
+        GetMesh()->GetSocketLocation(
+            TEXT("Sword_Tip")
+        );
+}
+```
+
+此时读取到的可能是上一轮已经完成的骨骼数据。
+
+### 推荐执行顺序
+
+```mermaid
+flowchart TD
+    A["角色移动与根运动处理"] --> B["动画 Update"]
+    B --> C["动画 Evaluate"]
+    C --> D["骨骼变换刷新"]
+    D --> E["必要的物理混合与附着更新"]
+    E --> F["获取有效武器位置"]
+    F --> G["执行攻击 Sweep"]
+    G --> H["服务器命中结算"]
+```
+
+这是推荐的逻辑依赖关系。具体 Tick Group 和动画任务执行顺序需要根据角色组件配置确定。
+
+### 方案一，设置 Tick 依赖
+
+```cpp
+// 攻击检测组件需要等待角色骨骼组件
+HitDetectionComponent
+    ->AddTickPrerequisiteComponent(GetMesh());
+```
+
+如果武器是独立的骨骼组件，还需要确认其动画和附着变换已经更新。
+
+### 方案二，在骨骼刷新完成后采集
+
+重点查看。
+
+```cpp
+USkeletalMeshComponent::FinalizeBoneTransform()
+
+RegisterOnBoneTransformsFinalizedDelegate()
+```
+
+可以通过骨骼刷新完成相关回调采集姿势结果，再由统一战斗阶段消费。[Epic Developer Community](https://dev.epicgames.com/documentation/en-us/unreal-engine/API/Runtime/Engine/Components/USkeletalMeshComponent?application_version=5.5\&utm_source=chatgpt.com)
+
+如果目标的物理碰撞体还依赖后续物理更新，则要进一步协调查询阶段。
+
+不建议在每个攻击 Notify 中强制调用完整的 `RefreshBoneTransforms()`，这可能破坏原有任务调度并制造额外的同步等待。
+
+---
+
+## 18.6 如何判定打中了头部还是身体
+
+UE 的 Physics Asset 可以为骨骼网格配置一组跟随骨骼的物理刚体和碰撞形状。
+
+例如。
+
+| 骨骼 | 受击体 | 伤害倍率示例 |
+|---|---|---:|
+| head | Sphere | 1.5 |
+| spine_03 | Capsule | 1.0 |
+| pelvis | Capsule | 1.0 |
+| upperarm_l | Capsule | 0.8 |
+| thigh_l | Capsule | 0.9 |
+
+命中 Skeletal Mesh 对应的骨骼碰撞形状时，可以从 `FHitResult` 中读取 `BoneName`。[Epic Developer Community](https://dev.epicgames.com/documentation/en-us/unreal-engine/physics-asset-editor-in-unreal-engine?utm_source=chatgpt.com)
+
+```cpp
+void UCombatComponent::ProcessHit(
+    const FHitResult& Hit)
+{
+    FName HitBone = Hit.BoneName;
+
+    float DamageMultiplier = 1.0f;
+
+    if (HitBone == TEXT("head"))
+    {
+        DamageMultiplier = 1.5f;
+    }
+    else if (HitBone == TEXT("upperarm_l"))
+    {
+        DamageMultiplier = 0.8f;
+    }
+
+    float FinalDamage =
+        BaseDamage * DamageMultiplier;
+
+    ApplyCombatDamage(
+        Hit.GetActor(),
+        FinalDamage
+    );
+}
+```
+
+### 为什么有时 BoneName 是 None
+
+可能因为实际碰撞命中的是角色胶囊体。
+
+建议针对攻击通道配置。
+
+| 组件 | AttackTrace 响应 |
+|---|---|
+| Character Capsule | Ignore 或用于粗筛 |
+| Skeletal Mesh Physics Asset | Overlap 或 Block |
+| 独立 HurtBox | 根据设计配置 |
+
+同时确保 Physics Asset、查询碰撞、骨骼位置和通道设置都有效。
+
+如果多根骨骼同时被命中，需要明确选择优先部位、最早接触部位还是最高伤害部位。
+
+---
+
+# 十九、服务器攻击判定的四种方案
+
+## 19.1 方案一，服务器完整骨骼求值
+
+服务器播放动画、刷新骨骼、获取武器 Socket，并执行 Sweep。
+
+```mermaid
+flowchart TD
+    A["服务器激活技能"] --> B["播放 Montage"]
+    B --> C["完整动画求值"]
+    C --> D["获取武器 Socket"]
+    D --> E["轨迹扫掠"]
+    E --> F["服务器结算伤害"]
+```
+
+优点。
+
+- 可以直接使用实际动画姿势。
+- 武器轨迹与动作联系紧密。
+- 支持动态混合和部分程序化姿势。
+
+缺点。
+
+- 服务器 CPU 成本较高。
+- 依赖动画更新频率。
+- 客户端与服务器姿势未必完全一致。
+
+适合少量重要角色、精确近战或特殊 Boss 技能。
+
+---
+
+## 19.2 方案二，服务器使用简化攻击形状
+
+例如攻击配置。
+
+```cpp
+struct FAttackShape
+{
+    FVector LocalOffset;
+
+    float Radius;
+
+    float HalfAngle;
+
+    float AttackDistance;
+};
+```
+
+通过距离、高度、朝向判断是否命中。
+
+```cpp
+FVector ToTarget =
+    TargetLocation - AttackerLocation;
+
+float DistanceSquared =
+    ToTarget.SizeSquared2D();
+
+if (DistanceSquared > FMath::Square(AttackRange))
+{
+    return false;
+}
+
+FVector Direction = ToTarget.GetSafeNormal2D();
+
+float Dot = FVector::DotProduct(
+    AttackerForward.GetSafeNormal2D(),
+    Direction
+);
+
+float Threshold = FMath::Cos(
+    FMath::DegreesToRadians(HalfAngle)
+);
+
+return Dot >= Threshold;
+```
+
+正式项目还应增加高度范围、目标碰撞半径和墙体遮挡检查。
+
+优点是性能高、容易维护。
+
+缺点是可能出现武器画面没有真正接触敌人，但逻辑判定已经命中的情况。
+
+---
+
+## 19.3 方案三，服务器使用离线烘焙武器轨迹
+
+服务器维护。
+
+```cpp
+AttackID
+
+ActionStartTime
+
+ActionPlayRate
+
+CharacterTransform
+
+TrajectoryAsset
+```
+
+根据当前动作时间计算武器位置。
+
+```cpp
+LocalWeaponPose =
+    TrajectoryAsset->Sample(ActionTime);
+
+WorldWeaponPose =
+    LocalWeaponPose * CharacterTransform;
+```
+
+然后执行扫掠查询。
+
+可以显著降低服务器对完整 AnimGraph 和骨骼求值的依赖。
+
+---
+
+## 19.4 方案四，客户端预测命中，服务器验证
+
+```mermaid
+sequenceDiagram
+    participant C as 本地客户端
+    participant S as 服务器
+    participant O as 其他客户端
+
+    C->>C: 预测播放攻击动作
+    C->>S: 请求激活攻击技能
+    S->>S: 验证技能状态与资源
+    C->>C: 本地武器扫掠
+    C->>C: 预测命中特效
+    C->>S: 提交候选目标与攻击时间
+    S->>S: 重建攻击与目标状态
+    S->>S: 校验命中并结算伤害
+    S-->>C: 返回权威结果
+    S-->>O: 同步血量和受击表现
+```
+
+服务器需要校验。
+
+- 攻击实例是否存在。
+- 当前技能是否允许攻击。
+- 是否处于有效攻击窗口。
+- 目标是否有效。
+- 距离和角度是否合理。
+- 是否存在障碍物。
+- 是否已经结算过该命中。
+- 目标是否处于无敌或弹反状态。
+- 客户端提交的时间是否在允许范围内。
+
+客户端不能直接决定最终伤害。
+
+---
+
+## 19.5 四种方案对比
+
+| 方案 | 精确度 | 服务器成本 | 适合场景 |
+|---|---|---|---|
+| 服务器完整骨骼 | 较高 | 高 | 精细近战、重要角色 |
+| 简化形状 | 中等 | 低 | 大量普通怪物 |
+| 烘焙武器轨迹 | 较高 | 中低 | 大量标准化攻击 |
+| 客户端预测加服务器验证 | 取决于验证方案 | 可调 | 联机动作游戏 |
+
+### 推荐的混合架构
+
+| 对象 | 推荐方案 |
+|---|---|
+| 本地玩家 | 完整动画 + 本地预测 Sweep |
+| 远程玩家 | 网络平滑 + 表现动画 |
+| 服务器玩家攻击 | 烘焙轨迹或关键骨骼验证 |
+| 普通小怪 | 简化碰撞形状 |
+| 精英怪 | 烘焙轨迹 + 特殊技能形状 |
+| Boss | 独立受击区域 + 关键骨骼 |
+| 大范围技能 | 数学范围检测 + 碰撞查询 |
+
+---
+
+# 二十、网络延迟下的骨骼判定与历史回溯
+
+## 20.1 客户端看到命中，服务器为什么判定没中
+
+假设客户端与服务器往返延迟为 120 ms。
+
+客户端看到敌人在位置 A。
+
+玩家挥剑命中。
+
+但服务器收到攻击信息时，敌人可能已经移动到了位置 B。
+
+如果服务器直接使用收到消息时的当前位置判断，就会出现客户端认为命中，服务器认为未命中的情况。
+
+---
+
+## 20.2 历史碰撞回溯
+
+服务器可以保存短时间内的历史碰撞状态。
+
+```cpp
+struct FHistoricalHitBox
+{
+    FName BoneName;
+
+    FTransform WorldTransform;
+
+    FVector Extent;
+};
+```
+
+```cpp
+struct FCharacterHistoryFrame
+{
+    double ServerTime;
+
+    FTransform ActorTransform;
+
+    TArray<FHistoricalHitBox> HitBoxes;
+
+    bool bInvincible;
+
+    bool bParrying;
+};
+```
+
+服务器收到攻击请求后。
+
+1. 将客户端攻击时间映射到服务器时间。
+2. 校验时间范围。
+3. 查找对应的历史记录。
+4. 重建攻击者与受击者需要的历史碰撞信息。
+5. 重建当时的攻击轨迹。
+6. 判断当时是否命中。
+7. 根据项目规则检查历史防御状态。
+8. 执行服务器结算。
+
+可以优先在独立查询场景或历史碰撞代理上完成检测，减少直接修改当前游戏世界碰撞体带来的副作用。
+
+---
+
+## 20.3 逻辑位置和视觉位置不一致，用哪个攻击判定
+
+结合你之前关注的网络预测修正问题。
+
+假设角色位置如下。
+
+```cpp
+客户端预测逻辑位置 = 10.0
+
+服务器权威位置 = 9.5
+
+客户端视觉位置 = 10.0
+```
+
+服务器修正到达后。
+
+| 对象 | 位置 |
+|---|---:|
+| 客户端逻辑胶囊体 | 9.5 或从修正状态重放后的新位置 |
+| 客户端视觉 Mesh | 逐渐消除原有视觉偏差 |
+| 服务器碰撞体 | 服务器权威模拟位置 |
+
+在真实 CMC 预测中，客户端通常还会重放服务器尚未确认的移动，所以最终客户端逻辑位置不一定就停留在 9.5。
+
+### 推荐处理方式
+
+| 功能 | 使用的数据 |
+|---|---|
+| 服务器最终伤害判定 | 权威逻辑位置或经过校验的历史位置 |
+| 客户端预测攻击 | 本地预测逻辑状态 |
+| 武器刀光 | 视觉 Socket |
+| 命中火花 | 预测视觉命中或服务器确认点 |
+| 角色碰撞 | 逻辑碰撞体 |
+| 网络平滑 | 视觉 Mesh 偏移 |
+
+尤其需要注意，客户端从视觉 Mesh 上直接读取的世界空间 Socket，可能已经包含网络平滑偏移。
+
+如果需要将这个姿势用于逻辑预测，可以在一致的参考空间下重建位置。
+
+```cpp
+// 获取 Socket 相对于 Mesh 的组件空间变换
+FTransform SocketCS =
+    Mesh->GetSocketTransform(
+        SocketName,
+        RTS_Component
+    );
+
+// 使用逻辑角色变换和正确的 Mesh 基础偏移
+// 构造没有额外视觉平滑偏移的参考变换
+FTransform LogicalSocketWorld =
+    SocketCS * LogicalMeshTransform;
+```
+
+最终仍应由服务器按统一的判定规则确认结果。
+
+---
+
+# 二十一、GAS 与动画战斗系统结合
+
+## 21.1 一次攻击技能的 GAS 调用链
+
+```mermaid
+flowchart TD
+    A["Enhanced Input"] --> B["ASC::TryActivateAbility"]
+    B --> C["InternalTryActivateAbility"]
+    C --> D["CanActivateAbility"]
+    D --> E["ActivateAbility"]
+    E --> F["CommitAbility"]
+    F --> G["PlayMontageAndWait"]
+    G --> H["ASC::PlayMontage"]
+    H --> I["AnimInstance::Montage_Play"]
+    I --> J["通知或动作时间轴"]
+    J --> K["攻击检测"]
+    K --> L["GameplayEffect 结算"]
+    L --> M["技能结束或连招"]
+```
+
+这里的 `CommitAbility()` 时机可以根据技能设计调整，例如蓄力技能可能在真正释放时才消耗资源。
+
+---
+
+## 21.2 为什么 GAS 中推荐使用 PlayMontageAndWait
+
+直接调用。
+
+```cpp
+Character->PlayAnimMontage(AttackMontage);
+```
+
+可以实现基础动画播放。
+
+但 GAS 中还需要处理。
+
+- 技能取消。
+- Montage 中断。
+- 动画播放完成。
+- Blend Out。
+- 网络预测。
+- 动画播放复制。
+- 技能结束时是否停止 Montage。
+
+`UAbilityTask_PlayMontageAndWait` 提供了相关生命周期回调，ASC 的 `PlayMontage()` 也负责结合技能激活信息处理复制和预测。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/API/Plugins/GameplayAbilities/Abilities/Tasks/UAbilityTask_PlayMontageAndWait?application_version=5.5\&utm_source=chatgpt.com)
+
+---
+
+## 21.3 GAS 播放攻击动画示例
+
+```cpp
+#include "Abilities/Tasks/AbilityTask_PlayMontageAndWait.h"
+```
+
+```cpp
+void UGA_NormalAttack::ActivateAbility(
+    const FGameplayAbilitySpecHandle Handle,
+    const FGameplayAbilityActorInfo* ActorInfo,
+    const FGameplayAbilityActivationInfo ActivationInfo,
+    const FGameplayEventData* TriggerEventData)
+{
+    if (!AttackMontage)
+    {
+        EndAbility(
+            Handle,
+            ActorInfo,
+            ActivationInfo,
+            true,
+            true
+        );
+        return;
+    }
+
+    // 提交消耗与冷却
+    if (!CommitAbility(Handle, ActorInfo, ActivationInfo))
+    {
+        EndAbility(
+            Handle,
+            ActorInfo,
+            ActivationInfo,
+            true,
+            true
+        );
+        return;
+    }
+
+    UAbilityTask_PlayMontageAndWait* Task =
+        UAbilityTask_PlayMontageAndWait::
+        CreatePlayMontageAndWaitProxy(
+            this,
+            NAME_None,
+            AttackMontage,
+            1.0f,
+            TEXT("Attack_1"),
+            true
+        );
+
+    if (!Task)
+    {
+        EndAbility(
+            Handle,
+            ActorInfo,
+            ActivationInfo,
+            true,
+            true
+        );
+        return;
+    }
+
+    // 正常播放结束
+    Task->OnCompleted.AddDynamic(
+        this,
+        &UGA_NormalAttack::OnAttackCompleted
+    );
+
+    // 被其他 Montage 打断
+    Task->OnInterrupted.AddDynamic(
+        this,
+        &UGA_NormalAttack::OnAttackInterrupted
+    );
+
+    // 技能任务被取消
+    Task->OnCancelled.AddDynamic(
+        this,
+        &UGA_NormalAttack::OnAttackInterrupted
+    );
+
+    // 启动任务
+    Task->ReadyForActivation();
+}
+```
+
+相关回调需要在头文件中使用 `UFUNCTION()` 声明。
+
+### 正常结束
+
+```cpp
+void UGA_NormalAttack::OnAttackCompleted()
+{
+    EndAbility(
+        CurrentSpecHandle,
+        CurrentActorInfo,
+        CurrentActivationInfo,
+        true,
+        false
+    );
+}
+```
+
+### 被打断
+
+```cpp
+void UGA_NormalAttack::OnAttackInterrupted()
+{
+    EndAbility(
+        CurrentSpecHandle,
+        CurrentActorInfo,
+        CurrentActivationInfo,
+        true,
+        true
+    );
+}
+```
+
+### 统一清理
+
+```cpp
+void UGA_NormalAttack::EndAbility(
+    const FGameplayAbilitySpecHandle Handle,
+    const FGameplayAbilityActorInfo* ActorInfo,
+    const FGameplayAbilityActivationInfo ActivationInfo,
+    bool bReplicateEndAbility,
+    bool bWasCancelled)
+{
+    if (CombatComponent.IsValid())
+    {
+        // 关闭本次攻击的所有运行状态
+        CombatComponent->EndAttack(AttackInstanceID);
+    }
+
+    Super::EndAbility(
+        Handle,
+        ActorInfo,
+        ActivationInfo,
+        bReplicateEndAbility,
+        bWasCancelled
+    );
+}
+```
+
+这个例子默认使用支持该类运行状态的实例化 GameplayAbility。
+
+生产环境还要考虑技能重复结束保护、预测拒绝、播放失败后的消耗策略和回调重入。
+
+---
+
+## 21.4 GAS 连招如何同步 Montage Section
+
+如果 Montage 是通过 ASC 管理的，连招跳段时应该同时考虑 ASC 持有的 Montage 信息。
+
+```cpp
+AbilitySystemComponent
+    ->CurrentMontageSetNextSectionName(
+        TEXT("Attack_1"),
+        TEXT("Attack_2")
+    );
+```
+
+相关入口包括。
+
+```cpp
+UAbilitySystemComponent::
+    CurrentMontageSetNextSectionName()
+
+UAbilitySystemComponent::
+    ServerCurrentMontageSetNextSectionName()
+```
+
+这些接口用于 ASC 当前 Montage 的 Section 控制。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/API/Plugins/GameplayAbilities/UAbilitySystemComponent/CurrentMontageSe-?lang=en-US\&utm_source=chatgpt.com)
+
+服务器仍然需要验证玩家是否满足连招条件。
+
+---
+
+## 21.5 GAS 如何实现攻击命中伤害
+
+推荐让武器判定组件产生 `FHitResult`，再由 GAS 根据命中数据构建 GameplayEffectSpec。
+
+```cpp
+FGameplayEffectContextHandle Context =
+    SourceASC->MakeEffectContext();
+
+// 把命中位置、骨骼等信息写入上下文
+Context.AddHitResult(HitResult);
+
+FGameplayEffectSpecHandle Spec =
+    SourceASC->MakeOutgoingSpec(
+        DamageEffectClass,
+        AbilityLevel,
+        Context
+    );
+
+if (Spec.IsValid())
+{
+    Spec.Data->SetSetByCallerMagnitude(
+        DamageTag,
+        DamageValue
+    );
+
+    SourceASC->ApplyGameplayEffectSpecToTarget(
+        *Spec.Data.Get(),
+        TargetASC
+    );
+}
+```
+
+最终伤害应当在服务器权威逻辑中结算。
+
+可以通过以下模块进一步扩展。
+
+| 模块 | 职责 |
+|---|---|
+| GameplayEffect | 伤害、Buff、Debuff |
+| ExecutionCalculation | 复杂伤害计算 |
+| AttributeSet | 属性变化 |
+| GameplayTag | 状态控制 |
+| GameplayCue | 特效、音效、受击表现 |
+| GameplayEvent | 通知和技能事件传递 |
+| PredictionKey | GAS 预测行为关联 |
+
+---
+
+# 二十二、完整商业项目战斗数据设计
+
+## 22.1 动作配置资产
+
+```cpp
+UCLASS(BlueprintType)
+class UCombatActionData : public UPrimaryDataAsset
+{
+    GENERATED_BODY()
+
+public:
+
+    // 动作唯一标识
+    UPROPERTY(EditAnywhere)
+    FGameplayTag ActionTag;
+
+    // 软引用，避免加载配置时加载所有动画
+    UPROPERTY(EditAnywhere)
+    TSoftObjectPtr<UAnimMontage> Montage;
+
+    // 初始段落
+    UPROPERTY(EditAnywhere)
+    FName StartSection;
+
+    // 播放速度
+    UPROPERTY(EditAnywhere)
+    float PlayRate = 1.0f;
+
+    // 基础伤害倍率
+    UPROPERTY(EditAnywhere)
+    float DamageRate = 1.0f;
+
+    // 削韧
+    UPROPERTY(EditAnywhere)
+    float PoiseDamage = 10.0f;
+
+    // 判定配置
+    UPROPERTY(EditAnywhere)
+    TArray<FAttackWindowConfig> AttackWindows;
+
+    // 连招分支
+    UPROPERTY(EditAnywhere)
+    TArray<FComboTransition> ComboTransitions;
+
+    // 取消规则
+    UPROPERTY(EditAnywhere)
+    TArray<FCancelWindowConfig> CancelWindows;
+};
+```
+
+## 22.2 攻击窗口配置
+
+```cpp
+USTRUCT(BlueprintType)
+struct FAttackWindowConfig
+{
+    GENERATED_BODY()
+
+    // 伤害段编号
+    UPROPERTY(EditAnywhere)
+    int32 WindowID = 0;
+
+    // 开始时间
+    UPROPERTY(EditAnywhere)
+    float StartTime = 0.0f;
+
+    // 结束时间
+    UPROPERTY(EditAnywhere)
+    float EndTime = 0.0f;
+
+    // 武器起点
+    UPROPERTY(EditAnywhere)
+    FName StartSocket;
+
+    // 武器终点
+    UPROPERTY(EditAnywhere)
+    FName EndSocket;
+
+    // 扫掠半径
+    UPROPERTY(EditAnywhere)
+    float Radius = 5.0f;
+
+    // 采样数量
+    UPROPERTY(EditAnywhere)
+    int32 SampleCount = 11;
+
+    // 是否允许多次命中同一个目标
+    UPROPERTY(EditAnywhere)
+    bool bAllowMultiHit = false;
+
+    // 多次命中的间隔
+    UPROPERTY(EditAnywhere)
+    float MultiHitInterval = 0.1f;
+};
+```
+
+## 22.3 动作运行时数据
+
+```cpp
+struct FCombatActionRuntime
+{
+    // 技能配置
+    TWeakObjectPtr<UCombatActionData> ActionData;
+
+    // 本次攻击的唯一编号
+    uint32 AttackInstanceID = 0;
+
+    // 当前动作时间
+    float CurrentTime = 0.0f;
+
+    // 上次动作时间
+    float PreviousTime = 0.0f;
+
+    // 当前伤害段
+    int32 ActiveHitWindowID = INDEX_NONE;
+
+    // 是否已经命中
+    bool bHasHit = false;
+
+    // 是否已经预定下一段
+    bool bNextActionQueued = false;
+
+    // 当前运动源 ID
+    uint16 RootMotionSourceID = 0;
+
+    // 当前伤害段已命中的目标
+    TSet<TWeakObjectPtr<AActor>> HitActors;
+
+    // 上一次武器采样点
+    TArray<FVector> PreviousWeaponPoints;
+};
+```
+
+最重要的是区分。
+
+- 动作配置数据可以被多个角色共享。
+- 动作运行时数据属于当前攻击实例。
+- GAS 的 AbilitySpec 表示授予的技能及其相关状态。
+- MontageInstance 表示具体动画播放实例。
+- AttackInstanceID 用于识别当前项目定义的一次攻击。
+
+它们并不是同一个概念。
+
+另外，Notify 时间和配置资产时间不应由策划手动维护两套互相独立的数据。可以将其中一方作为权威配置，通过编辑器工具导出或生成另一方，并在资源校验阶段检测不一致。
+
+---
+
+# 二十三、动画与战斗系统性能优化
+
+## 23.1 常见性能瓶颈
+
+| 模块 | 常见瓶颈 | 优化方式 |
+|---|---|---|
+| AnimInstance | 大量蓝图逻辑 | Property Access、线程安全更新 |
+| 动画状态机 | 重复分支计算 | Cached Pose |
+| Montage | 大量同时混合 | 控制有效播放数量 |
+| IK | 每帧射线检测与骨骼解算 | LOD、距离降级 |
+| Control Rig | 复杂骨骼运算 | 远距离关闭 |
+| 骨骼求值 | 骨骼数量大 | Skeleton LOD |
+| 武器判定 | 每角色大量 Sweep | 只在攻击窗口执行 |
+| 服务器 | 完整动画刷新成本 | 烘焙轨迹、简化受击体 |
+| 网络 | 骨骼同步数据过大 | 同步动作状态与必要参数 |
+
+---
+
+## 23.2 Animation Update Rate Optimization
+
+简称 URO，动画更新频率优化。
+
+可以降低远距离角色的动画更新和求值频率，并使用插值改善表现。
+
+```cpp
+GetMesh()->bEnableUpdateRateOptimizations = true;
+```
+
+示例策略。
+
+| 角色类型 | 动画更新策略 |
+|---|---|
+| 本地玩家 | 全频率 |
+| 近距离战斗 Boss | 高优先级 |
+| 正在攻击的敌人 | 保证关键姿势或独立判定轨迹 |
+| 中距离敌人 | 降低更新频率 |
+| 远距离敌人 | 大幅降低频率 |
+| 不可见普通敌人 | 按需求停止求值 |
+
+关键问题是，不能让动画降频直接造成攻击判定空间和时间采样丢失。
+
+---
+
+## 23.3 武器检测性能计算
+
+假设。
+
+- 同时攻击的敌人数量为 50。
+- 每把武器有 11 个采样点。
+- 每帧执行 4 个子步。
+- 每秒 60 帧。
+
+每秒查询次数为。
+
+\[
+50\times11\times4\times60
+=132000
+\]
+
+即每秒 13.2 万次 Sweep。
+
+这还没有计算范围攻击、地面检测和其他物理查询。
+
+### 推荐优化顺序
+
+1. 只在有效伤害窗口执行检测。
+2. 先做距离、阵营和范围粗筛。
+3. 根据运动角度动态决定子步数。
+4. 使用简单碰撞体。
+5. 减少不必要的复杂碰撞查询。
+6. 对普通怪物使用扇形或胶囊体近似。
+7. 对关键角色使用精细轨迹。
+8. 对服务器使用离线烘焙数据。
+9. 复用查询数组和运行时缓存。
+10. 使用 Unreal Insights 分析实际开销。
+
+---
+
+## 23.4 常用调试工具
+
+```cpp
+stat anim
+
+stat game
+
+stat unit
+
+stat collision
+```
+
+动画相关调试。
+
+```cpp
+ShowDebug Animation
+
+ShowDebug AbilitySystem
+```
+
+武器轨迹可以通过以下方式绘制。
+
+```cpp
+DrawDebugLine(
+    GetWorld(),
+    PreviousPoint,
+    CurrentPoint,
+    FColor::Green,
+    false,
+    0.5f,
+    0,
+    2.0f
+);
+
+DrawDebugSphere(
+    GetWorld(),
+    CurrentPoint,
+    TraceRadius,
+    12,
+    FColor::Red,
+    false,
+    0.5f
+);
+```
+
+建议记录以下调试数据。
+
+```cpp
+AttackInstanceID
+
+MontagePosition
+
+CurrentSection
+
+PreviousActionTime
+
+CurrentActionTime
+
+HitWindowID
+
+PreviousSocketPosition
+
+CurrentSocketPosition
+
+ServerTime
+
+PredictionKey
+```
+
+排查问题时，尽量同时绘制客户端和服务器的逻辑判定轨迹。
+
+---
+
+# 二十四、高频面试题及详细答案
+
+下面这些是面向中高级 UE 动作游戏客户端岗位，建议优先掌握的 25 道题。
+
+---
+
+## 面试题 1　动画 Update 和 Evaluate 有什么区别？
+
+**参考回答**
+
+Update 主要负责动画状态更新，包括状态机判断、播放时间推进、混合权重计算及资产播放器更新。
+
+Evaluate 根据这些状态执行动画采样、姿势混合和骨骼姿势计算。
+
+两者可以分别受到任务调度和动画降频策略控制，因此动画时间推进并不代表当前骨骼位置已经刷新。
+
+---
+
+## 面试题 2　AnimInstanceProxy 为什么存在？
+
+**参考回答**
+
+动画更新和求值可能运行在工作线程，而角色、移动组件和其他 UObject 通常由游戏线程管理。
+
+AnimInstanceProxy 封装动画图所需的数据和处理逻辑，通过 PreUpdate、PostUpdate 等阶段交换数据，减少工作线程直接访问外部游戏对象所产生的线程安全问题。
+
+---
+
+## 面试题 3　开启多线程动画后，所有动画都会并行吗？
+
+**参考回答**
+
+不会。
+
+引擎会根据项目配置、动画实例配置、根运动需求以及立即更新条件决定是否并行。
+
+需要立即提供给 CharacterMovementComponent 的根运动更新可能在游戏线程完成。动画图更新和骨骼求值也需要分别考虑。
+
+---
+
+## 面试题 4　Montage 和动画状态机有什么区别？
+
+**参考回答**
+
+动画状态机适合待机、移动、跳跃等持续状态，主要通过条件进行状态切换。
+
+Montage 适合技能、攻击、闪避和受击等可主动控制的动作，可以动态播放、修改 Section 连接关系、控制播放速度以及处理动画事件。
+
+动作游戏中一般使用状态机提供基础姿势，通过 Slot 将 Montage 混合到基础姿势中。
+
+---
+
+## 面试题 5　Montage 播放成功，为什么角色没有动作？
+
+**参考回答**
+
+首先检查 AnimGraph 是否存在匹配的 Slot。
+
+然后检查 Slot 是否位于有效输出分支、节点混合权重是否有效、动画是否被其他 Montage 打断、骨架是否兼容以及最终输出是否被后续动画覆盖。
+
+---
+
+## 面试题 6　Slot 如何实现上半身攻击？
+
+**参考回答**
+
+Slot 提供 Montage 姿势。
+
+通过 Cached Pose 缓存基础移动动画，再使用 Layered Blend Per Bone 从脊柱开始将攻击姿势混入基础移动姿势。
+
+真正控制骨骼影响范围的是分层混合节点和骨骼遮罩。
+
+---
+
+## 面试题 7　Montage_SetNextSection 和 JumpToSection 有什么区别？
+
+**参考回答**
+
+SetNextSection 修改当前段落结束后的连接关系。
+
+JumpToSection 立即跳转到目标 Section。
+
+普通连招优先使用 SetNextSection。需要立即取消或强制派生时可以使用 JumpToSection，同时处理被跳过的逻辑事件和历史攻击轨迹。
+
+---
+
+## 面试题 8　Notify 和 NotifyState 有什么区别？
+
+**参考回答**
+
+Notify 对应单次触发事件，例如播放音效。
+
+NotifyState 对应持续时间区间，具有 Begin、Tick、End 等处理阶段，适合刀光、攻击窗口和特殊动作状态。
+
+对于关键战斗状态，还需要技能结束时的统一清理和时间区间校验。
+
+---
+
+## 面试题 9　为什么不能在 NotifyState 中保存上一帧武器位置？
+
+**参考回答**
+
+NotifyState 通常属于动画资产，可能被多个角色或多个播放实例共享。
+
+如果直接保存上一帧刀尖位置和已命中目标集合，多个角色可能互相覆盖运行数据。
+
+应该将这些数据存储在角色的攻击判定组件或独立的攻击实例中。
+
+---
+
+## 面试题 10　Branching Point 为什么更精确？
+
+**参考回答**
+
+Queued Notify 会先进入通知队列，随后统一分发。
+
+Branching Point 在 Montage 推进遇到对应时间节点时处理，因此更适合需要立即影响动画推进和分支选择的逻辑。
+
+它的处理成本也更高，而且无法保证最终骨骼已经刷新。
+
+---
+
+## 面试题 11　Root Motion 如何驱动角色移动？
+
+**参考回答**
+
+动画系统提取当前动画时间区间内根骨骼的相对位移和旋转。
+
+CharacterMovementComponent 消费这些根运动，将其转换到世界空间，计算相应的根运动速度，再进入具体的移动物理和碰撞处理，最终改变角色胶囊体位置。
+
+---
+
+## 面试题 12　Root Motion 会不会穿墙？
+
+**参考回答**
+
+通过正常 CMC 根运动路径执行时，角色移动仍然受到碰撞约束。
+
+当根运动试图穿过墙壁时，实际位移可能被阻挡或发生滑动。但动画仍可能继续播放，因此需要额外处理动作受阻、剩余位移以及攻击遮挡问题。
+
+---
+
+## 面试题 13　Root Motion 和 Root Motion Source 有什么区别？
+
+**参考回答**
+
+Root Motion 从动画根骨骼提取位移。
+
+Root Motion Source 通过程序生成具有持续时间、优先级和运动规则的移动数据。
+
+两者都可以交给 CharacterMovementComponent 处理。RMS 更适合动态突进、吸附、击退和空中特殊移动。
+
+---
+
+## 面试题 14　使用 Root Motion Source 时还需要播放动画吗？
+
+**参考回答**
+
+可以同时播放动画。
+
+例如播放原地突进攻击动画，由 RMS 控制角色实际位移。
+
+需要明确动画根运动和 RMS 的控制关系，避免两个运动来源发生冲突。
+
+---
+
+## 面试题 15　Motion Warping 的实现原理是什么？
+
+**参考回答**
+
+在指定动画时间窗口内，根据角色当前位置、目标变换及剩余根运动，动态调整后续根运动的平移和旋转，使角色尽可能在窗口结束时对齐目标。
+
+经典 Character 路径可以通过 CMC 根运动转换前的处理委托接入。
+
+实际位移仍受移动碰撞和移动模式约束。
+
+---
+
+## 面试题 16　高速武器为什么容易漏判？
+
+**参考回答**
+
+离散检测只检查每帧特定时刻的武器位置。
+
+当一帧内武器移动距离大于目标受击区域时，武器可能直接跨过目标。
+
+可以通过保存上一帧武器位置，并执行 Sphere Sweep 等连续空间查询减少漏判。
+
+---
+
+## 面试题 17　为什么已经使用 Sweep 仍然漏判？
+
+**参考回答**
+
+主要有两种原因。
+
+第一，只检查刀尖，遗漏刀身经过的区域。
+
+第二，真实挥刀轨迹是圆弧，帧间 Sweep 使用直线，圆弧与直线之间存在弦高误差。
+
+可以沿刀身布置多个采样点，并按旋转角度或真实动画时间增加轨迹子步采样。
+
+---
+
+## 面试题 18　如何避免一次攻击重复造成伤害？
+
+**参考回答**
+
+为每次攻击实例和每个独立伤害段维护已命中目标集合。
+
+命中目标后先查询集合，未命中时记录并执行结算。
+
+对于多段攻击，可以为每个伤害段分别维护集合，或者使用目标最近一次命中时间控制重复伤害间隔。
+
+推荐使用以下组合标识。
+
+```cpp
+AttackInstanceID
++ HitWindowID
++ TargetID
+```
+
+---
+
+## 面试题 19　低帧率直接跨过整个伤害窗口怎么办？
+
+**参考回答**
+
+不能只判断当前时间是否位于窗口内。
+
+应该计算上一帧到当前帧的时间区间与伤害窗口的交集，对交集范围进行攻击轨迹重建和检测。
+
+对于跳转、循环和反向播放，需要拆分真实经过的动画区间。
+
+---
+
+## 面试题 20　如何实现手感好的连招系统？
+
+**参考回答**
+
+需要区分输入缓存、连招选择窗口和连招执行点。
+
+玩家提前按键时缓存输入，进入允许连招的窗口后检查角色状态、资源和派生规则，消费输入并预定下一段。
+
+到达实际动作分支点时再进入下一段攻击。
+
+复杂连招可以使用数据驱动的连招图管理。
+
+---
+
+## 面试题 21　技能被闪避取消时需要清理哪些内容？
+
+**参考回答**
+
+包括攻击判定窗口、命中缓存、技能标签、连招预定、Root Motion Source、Motion Warping 目标、动画、特效、移动限制及技能任务。
+
+建议通过当前攻击实例 ID 实现统一幂等清理，避免旧技能回调误清理新技能。
+
+---
+
+## 面试题 22　Dedicated Server 为什么读取不到正确骨骼位置？
+
+**参考回答**
+
+专用服务器不进行正常画面渲染，骨骼网格可能受到基于可见性的动画更新策略影响。
+
+即使 Montage 时间正常推进，也可能没有执行完整骨骼求值。
+
+如果确实需要服务器实时骨骼位置，可以使用 `AlwaysTickPoseAndRefreshBones`，同时检查 URO、LOD、动画任务完成时机以及武器附着更新。
+
+---
+
+## 面试题 23　为什么不把客户端所有骨骼同步到服务器？
+
+**参考回答**
+
+骨骼数量较多，每根骨骼包含平移、旋转以及可能的缩放数据。
+
+假设有 100 根骨骼，每根只传输 3 个位置浮点和 4 个四元数浮点，按未压缩的 32 位浮点估算。
+
+\[
+100\times7\times4=2800\text{ Bytes}
+\]
+
+如果每秒同步 30 次。
+
+\[
+2800\times30=84000\text{ Bytes/s}
+\]
+
+单个角色就需要约 84 KB/s，还没有计算网络协议开销和多角色复制。
+
+因此通常同步角色移动、动作 ID、播放位置、播放倍率以及必要的目标参数，由各端重建动画表现。服务器按需求维护关键碰撞位置。
+
+---
+
+## 面试题 24　服务器完整骨骼判定性能太差怎么办？
+
+**参考回答**
+
+可以根据角色重要程度进行分级。
+
+普通怪物使用扇形、胶囊或盒体检测。
+
+关键技能使用离线烘焙轨迹。
+
+重要 Boss 和精细受击区域保留必要的骨骼及碰撞刷新。
+
+同时使用空间粗筛、攻击窗口限制、动态子步和简化 Physics Asset 降低碰撞查询成本。
+
+---
+
+## 面试题 25　如果让你设计一套鸣潮类动作游戏战斗系统，你会怎么设计？
+
+**推荐面试回答**
+
+> 我会将整个战斗系统划分为输入、技能、动画、移动、攻击检测、伤害结算和网络同步几个模块。
+>
+> 输入层使用 Enhanced Input 和输入缓存，解决提前输入与动作衔接问题。
+>
+> 技能层使用 GAS 管理技能生命周期、状态标签、消耗、冷却和预测。
+>
+> 动画层使用 AnimInstance 状态机提供基础移动姿势，使用 Montage、Slot 和分层骨骼混合实现攻击、闪避及受击表现。
+>
+> 移动层根据动作需求选择 Root Motion、Root Motion Source 和 Motion Warping，并统一交给 CharacterMovementComponent 处理碰撞和网络移动。
+>
+> 战斗判定层使用独立攻击实例管理伤害窗口，通过武器多点扫掠、时间子步和离线轨迹解决高速挥刀漏判问题，通过攻击实例与伤害段进行命中去重。
+>
+> 伤害结算层由服务器判断无敌、弹反、格挡、霸体和削韧，并通过 GameplayEffect 更新属性。
+>
+> 网络层使用本地预测提高响应速度，服务器负责权威验证，必要时使用历史碰撞回溯。
+>
+> 性能方面，根据角色重要程度使用完整骨骼、烘焙轨迹或简化碰撞形状，避免所有角色每帧进行完整的动画求值和大量碰撞查询。
+
+---
+
+# 二十五、最后总结，最需要掌握的底层关系
+
+整个 UE 动画战斗系统，可以归纳为下面五条核心数据链。
+
+| 数据链 | 核心过程 |
+|---|---|
+| 动画链 | AnimInstance → Proxy → Update → Evaluate → 骨骼刷新 |
+| 播放链 | GameplayAbility → MontageInstance → Section → Slot → 最终姿势 |
+| 移动链 | 动画根运动或 RMS → CMC → 移动物理 → 胶囊体 |
+| 判定链 | 攻击时间窗口 → 武器轨迹 → Sweep → 命中筛选 → 伤害 |
+| 网络链 | 客户端预测 → 服务器校验 → 权威结算 → 状态同步 |
+
+**最值得深入理解的六个问题是。**
+
+1. 动画时间已经推进，为什么骨骼坐标可能还没更新？
+2. Montage 可以正常播放，为什么最终动画姿势没有发生变化？
+3. Root Motion、Root Motion Source、Motion Warping 分别在哪里参与移动计算？
+4. 武器已经使用 Sweep，为什么高速旋转时仍然会漏判？
+5. 动画被强制打断后，如何保证战斗状态和攻击窗口正确清理？
+6. 专用服务器没有渲染画面，如何低成本实现可靠的攻击判定？
+
+能够从源码调用链、数学原理、线程调度、网络同步和性能成本几个角度回答这六个问题，就基本掌握了 UE5 动画与动作战斗系统结合的核心技术。
