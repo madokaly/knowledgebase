@@ -1,0 +1,6589 @@
+# UE5 性能优化与引擎底层详解
+
+本文面向 **中高级 UE5 游戏客户端开发岗位**，以《鸣潮》这类开放世界、多人战斗、高速移动、大量角色动画和技能特效的动作游戏为背景，深入分析 UE5 的性能优化原理。
+
+重点围绕以下几个方面展开。
+
+- **引擎底层原理**：引擎内部如何组织和执行代码。
+- **源码调用链**：从什么函数进入，经过哪些核心数据结构。
+- **性能瓶颈**：CPU、GPU、内存、磁盘为什么会出现性能问题。
+- **商业项目实践**：如何设计能够落地的优化方案。
+- **C++ 示例**：多用中文注释解释实现细节。
+- **高频面试题**：包含面试官可能继续追问的内容。
+
+源码以 UE5.5～5.8 常见实现为主要参考。不同版本、平台及商业项目的定制分支可能存在差异。文中的源码简化示例用于解释实现机制，未在具体 UE 工程中编译验证。商业游戏案例会区分公开技术资料和假设场景。
+
+---
+
+# 一、UE5 性能优化整体知识体系
+
+建议按照下面的顺序学习。
+
+| 模块 | 核心知识 | 面试重要程度 |
+|---|---|---|
+| 帧执行流程 | EngineLoop、World Tick、帧流水线 | ★★★★★ |
+| Game Thread | 游戏逻辑线程 | ★★★★★ |
+| Render Thread | 渲染线程 | ★★★★★ |
+| RHI Thread | 图形接口线程 | ★★★★★ |
+| TaskGraph | 任务依赖与调度 | ★★★★★ |
+| UE Tasks | UE5 任务系统 | ★★★★★ |
+| 线程同步 | 锁、原子操作、Fence、死锁 | ★★★★★ |
+| Tick 系统 | TickGroup、依赖、并行 Tick | ★★★★★ |
+| UObject | 对象创建与生命周期 | ★★★★★ |
+| 反射系统 | UHT、UClass、FProperty、ProcessEvent | ★★★★★ |
+| GC | 可达性分析、增量回收、对象簇 | ★★★★★ |
+| 内存管理 | FMalloc、内存池、碎片、缓存 | ★★★★★ |
+| 对象池 | Actor、特效、投射物复用 | ★★★★★ |
+| 异步加载 | SoftObjectPtr、StreamableManager | ★★★★★ |
+| AssetManager | 主资源、资源分组、生命周期 | ★★★★★ |
+| 动画优化 | 并行更新、并行求值、URO | ★★★★★ |
+| 渲染优化 | DrawCall、Overdraw、RDG、LOD | ★★★★★ |
+| PSO | 首次释放技能卡顿、预缓存 | ★★★★★ |
+| Unreal Insights | 性能分析与瓶颈定位 | ★★★★★ |
+| 性能工程 | 压测、预算、性能回归 | ★★★★★ |
+
+## 1.1 UE5 整体运行架构
+
+```mermaid
+flowchart TD
+    A["FEngineLoop::Tick<br/>引擎主循环"]
+    B["Game Thread<br/>游戏线程"]
+    C["TaskGraph / UE Tasks<br/>任务调度系统"]
+    D["Render Thread<br/>渲染线程"]
+    E["RHI Thread<br/>图形接口线程"]
+    F["GPU<br/>图形处理器"]
+    G["Worker Threads<br/>工作线程"]
+    H["Async Loading<br/>异步资源加载"]
+    I["IO System<br/>文件读取"]
+    J["UObject / GC<br/>对象与内存管理"]
+
+    A --> B
+    B --> C
+    C --> G
+    G --> B
+    B --> D
+    D --> E
+    E --> F
+    B --> H
+    H --> I
+    H --> C
+    B --> J
+    D --> C
+```
+
+一个大型 UE5 游戏运行时，通常存在以下几类线程。
+
+| 线程 | 中文名称 | 主要工作 |
+|---|---|---|
+| Game Thread | 游戏线程 | Actor、技能、AI、角色移动、游戏逻辑 |
+| Render Thread | 渲染线程 | 可见性、渲染数据组织、渲染命令生成 |
+| RHI Thread | 图形接口线程 | 图形命令翻译与提交 |
+| Worker Threads | 工作线程 | 动画、物理及各种并行计算 |
+| Async Loading Thread | 异步加载线程 | 资源包加载、对象反序列化等 |
+| IO 相关线程 | 输入输出线程 | 文件读取、数据请求处理 |
+| Audio Thread | 音频线程 | 声音相关逻辑 |
+| GPU | 图形处理器 | 顶点、像素、计算着色器等 |
+
+具体线程数量和执行分配受引擎版本、平台和运行配置影响。
+
+---
+
+# 二、性能优化的基础：帧时间与性能预算
+
+这是所有性能优化的起点。
+
+## 2.1 FPS 与帧时间的关系
+
+公式：
+
+\[
+FPS=\frac{1000}{FrameTime(ms)}
+\]
+
+| 目标帧率 | 每帧最大耗时 |
+|---|---:|
+| 30 FPS | 33.33 ms |
+| 45 FPS | 22.22 ms |
+| 60 FPS | 16.67 ms |
+| 90 FPS | 11.11 ms |
+| 120 FPS | 8.33 ms |
+| 144 FPS | 6.94 ms |
+
+为什么专业性能分析通常使用毫秒？
+
+因为 FPS 与实际耗时呈非线性关系。
+
+| 优化前 | 优化后 | 节省时间 |
+|---|---|---:|
+| 30 FPS | 40 FPS | 8.33 ms |
+| 60 FPS | 70 FPS | 2.38 ms |
+| 100 FPS | 110 FPS | 0.91 ms |
+
+同样提升 10 FPS，实际优化收益存在很大差异。
+
+因此，商业项目通常按照 **毫秒预算** 管理性能。
+
+---
+
+## 2.2 Game Thread、Render Thread、GPU 的耗时是否直接相加？
+
+这是非常高频的面试题。
+
+假设：
+
+| 执行模块 | 耗时 |
+|---|---:|
+| Game Thread | 10 ms |
+| Render Thread | 8 ms |
+| RHI Thread | 5 ms |
+| GPU | 12 ms |
+
+实际帧时间是否为：
+
+\[
+10+8+5+12=35ms
+\]
+
+通常不会，因为 UE 使用流水线并行执行。
+
+### 帧流水线示意图
+
+以下时间线为简化模型，展示不同帧之间的重叠执行。
+
+```mermaid
+gantt
+    title UE 多线程帧流水线示意
+    dateFormat X
+    axisFormat %S
+    section 游戏线程
+    第1帧游戏逻辑 :a1, 0, 10s
+    第2帧游戏逻辑 :a2, 12, 10s
+    第3帧游戏逻辑 :a3, 24, 10s
+    第4帧游戏逻辑 :a4, 36, 10s
+    section 渲染线程
+    第1帧渲染准备 :b1, 10, 8s
+    第2帧渲染准备 :b2, 22, 8s
+    第3帧渲染准备 :b3, 34, 8s
+    section RHI线程
+    第1帧命令提交 :c1, 18, 5s
+    第2帧命令提交 :c2, 30, 5s
+    第3帧命令提交 :c3, 42, 5s
+    section GPU
+    第1帧GPU绘制 :d1, 23, 12s
+    第2帧GPU绘制 :d2, 35, 12s
+    第3帧GPU绘制 :d3, 47, 12s
+```
+
+图中的每个时间单位代表实际耗时中的 1 ms。
+
+当流水线充分重叠、没有额外同步等待时，稳态帧间隔近似为：
+
+\[
+T_{Frame}\approx \max(T_{GT},T_{RT},T_{RHI},T_{GPU})
+\]
+
+因此：
+
+\[
+T_{Frame}\approx 12ms
+\]
+
+理论帧率：
+
+\[
+FPS\approx83.3
+\]
+
+但实际项目还需要考虑：
+
+- 线程同步等待。
+- GPU 队列阻塞。
+- 垂直同步 VSync。
+- 帧率限制。
+- CPU 核心争用。
+- 任务依赖。
+- 数据上传和回读。
+- Present 等待。
+- 操作系统调度。
+
+**最大耗时公式用于初步判断稳态吞吐量，准确分析还需要查看关键路径。**
+
+### 帧吞吐量与输入延迟
+
+上面的例子中，第一帧从开始计算到 GPU 绘制结束用了约 35 ms。
+
+后续每隔约 12 ms 就能够完成一帧。
+
+这意味着：
+
+- 帧率可以达到约 83 FPS。
+- 单帧经过整个流水线的时间仍可能达到 35 ms。
+- 玩家实际输入到画面显示的延迟还可能更长。
+
+对于动作游戏，攻击、闪避、弹反等操作尤其需要关注输入延迟。
+
+---
+
+## 2.3 商业动作游戏性能预算示例
+
+假设目标平台为中高端 PC，目标帧率为 60 FPS。
+
+以下是一个教学用预算方案。
+
+### Game Thread 预算
+
+| 模块 | 预算 |
+|---|---:|
+| 角色移动与碰撞 | 1.5 ms |
+| AI 与行为树 | 1.5 ms |
+| GAS 与战斗逻辑 | 1.5 ms |
+| 动画主线程部分 | 2.0 ms |
+| UI | 1.0 ms |
+| 网络同步 | 0.8 ms |
+| 物理相关主线程工作 | 1.2 ms |
+| 其他系统 | 1.5 ms |
+| 合计 | 11.0 ms |
+
+### GPU 预算
+
+| 模块 | 预算 |
+|---|---:|
+| Depth Prepass | 1.0 ms |
+| Base Pass | 2.5 ms |
+| 阴影 | 2.5 ms |
+| 光照 | 2.0 ms |
+| 全局光照与反射 | 2.0 ms |
+| 半透明与技能特效 | 2.0 ms |
+| 后处理与抗锯齿 | 1.5 ms |
+| UI 与其他 | 0.5 ms |
+| 合计 | 14.0 ms |
+
+预留剩余时间，用于处理战斗爆发、资源加载、线程调度波动等情况。
+
+---
+
+# 三、Game Thread 游戏线程底层源码
+
+## 3.1 游戏线程是什么
+
+Game Thread，简称 GT，是 UE 游戏逻辑的核心线程。
+
+主要负责：
+
+- Actor 和 Component 的生命周期。
+- 玩家输入。
+- 角色移动。
+- 技能释放。
+- GAS 系统。
+- 部分动画逻辑。
+- AI 决策。
+- 网络数据处理。
+- 大部分 UObject 操作。
+- UI 游戏逻辑。
+- 向渲染线程提交数据。
+
+---
+
+## 3.2 游戏主循环源码调用链
+
+主要源码文件：
+
+```text
+Engine/Source/Runtime/
+
+Launch/Private/LaunchEngineLoop.cpp
+
+Engine/Private/GameEngine.cpp
+
+Engine/Private/LevelTick.cpp
+
+Engine/Private/TickTaskManager.cpp
+
+Engine/Private/Actor.cpp
+
+Engine/Private/Components/ActorComponent.cpp
+```
+
+核心调用关系：
+
+```mermaid
+flowchart TD
+    A["FEngineLoop::Tick"]
+    B["UGameEngine::Tick"]
+    C["UWorld::Tick"]
+    D["网络与世界状态更新"]
+    E["FTickTaskManager"]
+    F["FActorTickFunction::ExecuteTick"]
+    G["FActorComponentTickFunction::ExecuteTick"]
+    H["AActor::Tick"]
+    I["UActorComponent::TickComponent"]
+    J["Timer / Latent / Camera"]
+    K["视口绘制与渲染提交"]
+
+    A --> B
+    B --> C
+    C --> D
+    C --> E
+    E --> F
+    E --> G
+    F --> H
+    G --> I
+    C --> J
+    B --> K
+```
+
+`FEngineLoop` 是引擎主循环的核心实现，世界和 Tick 系统进一步组织游戏对象的每帧更新。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/Launch/FEngineLoop?lang=en-US\&utm_source=chatgpt.com)
+
+### 第一层：FEngineLoop::Tick
+
+简化源码：
+
+```cpp
+void FEngineLoop::Tick()
+{
+    // 1. 更新当前帧的时间
+    UpdateTimeAndHandleMaxTickRate();
+
+    // 2. 处理操作系统消息和平台事件
+    ProcessPlatformEvents();
+
+    // 3. 执行引擎层面的每帧逻辑
+    GEngine->Tick(
+        FApp::GetDeltaTime(),
+        false
+    );
+
+    // 4. 执行本帧结束阶段的相关处理
+    ProcessEndFrame();
+
+    // 5. 根据配置限制游戏线程领先渲染流水线的程度
+    FrameEndSync.Sync(...);
+}
+```
+
+这里是解释调用关系的伪代码，省略了 Slate、帧统计、异步任务等大量实现。
+
+### 第二层：UGameEngine::Tick
+
+```cpp
+void UGameEngine::Tick(
+    float DeltaSeconds,
+    bool bIdleMode)
+{
+    // 遍历当前引擎管理的世界
+    for (FWorldContext& Context : WorldList)
+    {
+        UWorld* World = Context.World();
+
+        if (World)
+        {
+            // 更新游戏世界
+            World->Tick(LEVELTICK_All, DeltaSeconds);
+        }
+    }
+
+    // 更新视口并触发绘制
+    RedrawViewports();
+}
+```
+
+### 第三层：UWorld::Tick
+
+这是游戏逻辑性能分析中最重要的入口之一。
+
+```cpp
+void UWorld::Tick(
+    ELevelTick TickType,
+    float DeltaSeconds)
+{
+    // 接收并处理网络消息
+    ProcessNetwork();
+
+    // 初始化本帧 Tick 任务
+    StartFrame();
+
+    // 物理模拟前更新
+    RunTickGroup(TG_PrePhysics);
+
+    // 启动物理模拟
+    RunTickGroup(TG_StartPhysics);
+
+    // 物理模拟期间的更新
+    RunTickGroup(TG_DuringPhysics);
+
+    // 等待物理模拟结束
+    RunTickGroup(TG_EndPhysics);
+
+    // 使用本帧物理结果
+    RunTickGroup(TG_PostPhysics);
+
+    // 定时器、潜在动作等
+    GetTimerManager().Tick(DeltaSeconds);
+
+    // 后期更新
+    RunTickGroup(TG_PostUpdateWork);
+
+    // 完成本帧 Tick
+    EndFrame();
+}
+```
+
+实际源码中存在更多条件、TickGroup 和并行调度细节。
+
+---
+
+## 3.3 Game Thread 常见性能瓶颈
+
+假设一场 Boss 战中有：
+
+- 4 个玩家。
+- 100 个怪物。
+- 300 个技能效果。
+- 200 个投射物。
+- 100 个伤害飘字。
+- 大量碰撞查询。
+
+如果所有对象每帧独立更新，成本会迅速增加。
+
+例如：
+
+| 类型 | 数量 | 单次耗时 | 总耗时 |
+|---|---:|---:|---:|
+| 怪物 AI | 100 | 30 μs | 3 ms |
+| 技能效果 | 300 | 10 μs | 3 ms |
+| 投射物 | 200 | 8 μs | 1.6 ms |
+| 伤害飘字 | 100 | 5 μs | 0.5 ms |
+| 合计 | | | 8.1 ms |
+
+这还没有包含角色移动、动画、网络、物理等系统。
+
+以上为演算数据。
+
+### 高频瓶颈
+
+| 问题 | 常见表现 | 优化方式 |
+|---|---|---|
+| 大量 Tick | GT 持续过高 | 事件驱动、分帧、集中管理 |
+| 蓝图复杂循环 | Script 执行时间高 | 热点逻辑移到 C++ |
+| 高频碰撞查询 | Chaos 查询耗时高 | 空间筛选、降低频率 |
+| 大量 SpawnActor | 战斗爆发时卡顿 | 对象池、分帧创建 |
+| 同步加载 | 偶发长帧 | 异步加载、预加载 |
+| GC | 周期性尖峰 | 降低对象数量和引用复杂度 |
+| 大量组件注册 | 进入场景卡顿 | 分批注册和激活 |
+| 等待工作线程 | GT 出现明显 Wait | 调整任务依赖和数据消费时间 |
+
+---
+
+# 四、Render Thread 渲染线程底层原理
+
+## 4.1 为什么需要独立的渲染线程
+
+假设游戏线程需要完成：
+
+1. 更新玩家位置。
+2. 更新怪物位置。
+3. 更新骨骼动画。
+4. 计算相机。
+5. 收集所有可见物体。
+6. 排序渲染命令。
+7. 提交 GPU 绘制。
+
+如果全部串行执行，游戏逻辑和渲染准备无法充分重叠。
+
+因此 UE 将渲染工作拆分到独立的渲染线程及相关工作线程。
+
+Render Thread，简称 RT，主要负责：
+
+- 管理渲染场景数据。
+- 可见性计算。
+- 视锥剔除。
+- 遮挡剔除相关处理。
+- Mesh 绘制命令组织。
+- 材质和渲染状态选择。
+- 构建 RDG 渲染图。
+- 生成 RHI 命令。
+
+---
+
+## 4.2 Game Thread 和 Render Thread 如何传递数据
+
+这是非常重要的底层知识。
+
+例如一个角色：
+
+```cpp
+USkeletalMeshComponent* MeshComponent;
+```
+
+游戏线程需要修改：
+
+- 位置。
+- 旋转。
+- 动画。
+- 材质。
+- 可见性。
+
+渲染线程也需要使用这些信息。
+
+如果两个线程直接同时读写同一个组件，就可能发生数据竞争。
+
+UE 使用渲染代理进行隔离。
+
+### 核心数据结构
+
+| 游戏线程对象 | 渲染侧对象 | 作用 |
+|---|---|---|
+| UPrimitiveComponent | FPrimitiveSceneProxy | 图元渲染代理 |
+| UStaticMeshComponent | FStaticMeshSceneProxy | 静态网格渲染代理 |
+| USkeletalMeshComponent | FSkeletalMeshSceneProxy | 骨骼网格渲染代理 |
+| ULightComponent | FLightSceneProxy | 灯光渲染代理 |
+| UWorld | FScene | 对应世界的渲染场景 |
+| UMaterialInterface | FMaterialRenderProxy | 材质渲染代理 |
+
+```mermaid
+flowchart TD
+    subgraph GT["Game Thread 游戏线程"]
+        A["ACharacter"]
+        B["USkeletalMeshComponent"]
+        C["位置、骨骼、材质数据"]
+    end
+
+    subgraph Queue["渲染命令队列"]
+        D["复制或转移本次需要的数据"]
+        E["ENQUEUE_RENDER_COMMAND"]
+    end
+
+    subgraph RT["Render Thread 渲染线程"]
+        F["FSkeletalMeshSceneProxy"]
+        G["FScene"]
+        H["生成绘制命令"]
+    end
+
+    A --> B
+    B --> C
+    C --> D
+    D --> E
+    E --> F
+    F --> G
+    G --> H
+```
+
+核心思想是让渲染线程拥有自己可以安全访问的数据。
+
+---
+
+## 4.3 ENQUEUE_RENDER_COMMAND 原理
+
+UE 常用以下宏向渲染线程提交工作。
+
+```cpp
+ENQUEUE_RENDER_COMMAND(UpdateCombatData)(
+    [](FRHICommandListImmediate& RHICmdList)
+    {
+        // 这里通常在渲染线程执行
+    }
+);
+```
+
+### 错误示例
+
+```cpp
+void ACombatActor::UpdateRenderData()
+{
+    ENQUEUE_RENDER_COMMAND(UpdateCombatData)(
+        [this](FRHICommandListImmediate& RHICmdList)
+        {
+            // 危险：
+            // 1. Actor 可能已经被销毁
+            // 2. 游戏线程可能正在修改该 Actor
+            // 3. UObject 的成员通常没有跨线程访问保证
+
+            FVector Location = GetActorLocation();
+        }
+    );
+}
+```
+
+### 推荐写法
+
+```cpp
+void ACombatActor::UpdateRenderData()
+{
+    // 在游戏线程提前读取需要的数据
+    const FVector Location = GetActorLocation();
+
+    const float CurrentIntensity = SkillIntensity;
+
+    ENQUEUE_RENDER_COMMAND(UpdateCombatData)(
+        [Location, CurrentIntensity](
+            FRHICommandListImmediate& RHICmdList)
+        {
+            // 捕获的是独立的数据副本
+            // 不需要访问游戏线程上的 Actor
+
+            // 使用 Location 和 CurrentIntensity
+            // 更新具有正确渲染线程生命周期的资源
+        }
+    );
+}
+```
+
+如果传递的是指针、数组或资源对象，还需要确保内部数据的生命周期正确。
+
+仅仅按值捕获一个裸指针，无法保证指针指向的对象继续有效。
+
+---
+
+## 4.4 修改 Actor 位置后，渲染线程如何感知
+
+典型调用关系：
+
+```mermaid
+flowchart TD
+    A["SetActorLocation"]
+    B["USceneComponent 移动"]
+    C["UpdateComponentToWorld"]
+    D["MarkRenderTransformDirty"]
+    E["帧末组件更新"]
+    F["SendRenderTransform_Concurrent"]
+    G["FScene 更新图元变换"]
+    H["更新 SceneProxy 与渲染数据"]
+
+    A --> B --> C --> D
+    D --> E --> F --> G --> H
+```
+
+UE 通常会将部分渲染状态更新延迟、合并到合适的阶段。
+
+### 三种重要的 Dirty 标记
+
+| 方法 | 作用 | 常见开销 |
+|---|---|---|
+| MarkRenderTransformDirty | 更新位置、旋转、缩放 | 相对较低 |
+| MarkRenderDynamicDataDirty | 更新动态渲染数据 | 取决于数据量 |
+| MarkRenderStateDirty | 重建渲染状态 | 通常更高 |
+
+例如，频繁执行：
+
+```cpp
+MeshComponent->MarkRenderStateDirty();
+```
+
+可能导致渲染代理被移除和重新创建，并带来额外场景管理、绘制命令更新等成本。
+
+**面试重点：能更新动态参数时，尽量避免频繁重建整个渲染状态。**
+
+---
+
+# 五、RHI Thread 图形接口线程
+
+## 5.1 RHI 是什么
+
+RHI 全称：
+
+**Render Hardware Interface，渲染硬件接口。**
+
+它是 UE 对底层图形 API 的抽象层。
+
+| 平台 | 常见图形 API |
+|---|---|
+| Windows | DirectX 12、DirectX 11 |
+| Android | Vulkan、OpenGL ES |
+| iOS | Metal |
+| Linux | Vulkan |
+| 游戏主机 | 对应平台图形接口 |
+
+UE 的上层渲染代码可以通过统一接口组织渲染操作。
+
+---
+
+## 5.2 Render Thread 和 RHI Thread 的区别
+
+| 对比项 | Render Thread | RHI Thread |
+|---|---|---|
+| 中文 | 渲染线程 | 图形接口线程 |
+| 工作层级 | 渲染逻辑 | 图形 API 后端 |
+| 可见性计算 | 组织执行 | 通常不负责 |
+| 渲染 Pass 组织 | 负责 | 执行相应命令 |
+| 绘制命令生成 | 主要负责 | 翻译和提交 |
+| 图形 API 调用 | 通过 RHI 抽象 | 后端执行 |
+| GPU 命令提交 | 组织 | 主要负责 |
+
+UE 还可以并行生成、翻译部分命令列表，具体行为由 RHI 后端和运行配置决定。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/parallel-rendering-overview-for-unreal-engine?utm_source=chatgpt.com)
+
+---
+
+## 5.3 RHI 命令列表底层原理
+
+主要源码：
+
+```text
+Runtime/RHI/Public/RHICommandList.h
+
+Runtime/RHI/Private/RHICommandList.cpp
+
+Runtime/RHI/Public/RHIResources.h
+
+Runtime/D3D12RHI/
+
+Runtime/VulkanRHI/
+```
+
+关键数据结构：
+
+| 类型 | 作用 |
+|---|---|
+| FRHICommandList | RHI 命令列表 |
+| FRHICommandListImmediate | 即时命令列表接口 |
+| FRHICommandListExecutor | 命令列表执行管理 |
+| FRHICommand | 具体命令的相关模板 |
+| FRHITexture | GPU 纹理资源 |
+| FRHIBuffer | GPU 缓冲资源 |
+| FRHIGPUFence | GPU 完成状态同步 |
+
+假设需要绘制一个模型。
+
+```cpp
+RHICmdList.DrawIndexedPrimitive(
+    IndexBuffer,
+    BaseVertexIndex,
+    FirstInstance,
+    NumVertices,
+    StartIndex,
+    NumPrimitives,
+    NumInstances
+);
+```
+
+内部可以理解为以下命令模式。
+
+```cpp
+// 原理简化，省略真实接口参数
+struct FDrawCommand
+{
+    uint32 NumPrimitives;
+
+    void Execute(FRHICommandListBase& CmdList)
+    {
+        // 调用对应图形后端执行绘制
+        CmdList.GetContext().RHIDrawPrimitive(
+            0,
+            NumPrimitives,
+            1
+        );
+    }
+};
+```
+
+执行流程：
+
+```mermaid
+flowchart TD
+    A["Render Thread"]
+    B["记录 FRHICommandList"]
+    C["命令翻译任务"]
+    D["RHI 提交"]
+    E["D3D12 / Vulkan / Metal"]
+    F["GPU Command Queue"]
+    G["GPU 执行"]
+
+    A --> B
+    B --> C
+    C --> D
+    D --> E
+    E --> F
+    F --> G
+```
+
+---
+
+## 5.4 RHI Thread 为什么会成为瓶颈
+
+常见原因：
+
+- DrawCall 数量过多。
+- 频繁切换 PSO。
+- 大量动态 GPU 资源创建。
+- 大量纹理和 Buffer 上传。
+- 图形驱动处理成本。
+- 命令列表翻译开销。
+- GPU 处理过慢造成提交端等待。
+- CPU 读取 GPU 数据造成同步。
+
+### 示例：GPU 数据回读
+
+```cpp
+// 示意代码
+RenderTargetResource->ReadPixels(Pixels);
+```
+
+执行这种同步读取时，CPU 可能需要等待：
+
+1. 游戏线程提交请求。
+2. 渲染线程执行相关命令。
+3. RHI 提交 GPU 工作。
+4. GPU 完成绘制。
+5. GPU 数据复制到 CPU 可访问区域。
+6. CPU 获取结果。
+
+对于拍照系统、战斗截图、动态纹理分析等功能，频繁同步回读非常危险。
+
+可以考虑：
+
+- FRHIGPUTextureReadback。
+- FRHIGPUBufferReadback。
+- 多帧延迟读取。
+- 异步检测 GPU 结果是否已经准备完成。
+
+---
+
+# 六、UE 多线程同步机制
+
+这是面试中区分初级和中高级开发的重要模块。
+
+## 6.1 常用线程同步机制
+
+| 类型 | UE 对应实现 | 主要用途 |
+|---|---|---|
+| 互斥锁 | FCriticalSection | 保护共享数据 |
+| 作用域锁 | FScopeLock | 自动加锁和解锁 |
+| 读写锁 | FRWLock | 多读少写 |
+| 原子操作 | std::atomic、TAtomic | 简单共享状态 |
+| 事件 | FEvent | 等待其他线程通知 |
+| 渲染栅栏 | FRenderCommandFence | 跟踪渲染流水线进度 |
+| GPU 栅栏 | FRHIGPUFence | 跟踪 GPU 执行完成 |
+| 任务依赖 | FGraphEventRef、FTask | 控制任务执行顺序 |
+
+---
+
+## 6.2 互斥锁 FCriticalSection
+
+假设多个线程同时写入伤害结果数组。
+
+### 错误写法
+
+```cpp
+TArray<float> DamageResults;
+
+// 多个工作线程同时执行
+DamageResults.Add(Damage);
+```
+
+可能出现：
+
+- 数组扩容冲突。
+- Num 数值错误。
+- 数据覆盖。
+- 访问已经释放的内存。
+- 程序崩溃。
+
+### 正确写法
+
+```cpp
+#include "HAL/CriticalSection.h"
+#include "Misc/ScopeLock.h"
+
+class FDamageCollector
+{
+private:
+
+    // 保护共享数组
+    FCriticalSection Mutex;
+
+    TArray<float> DamageResults;
+
+public:
+
+    void AddDamage(float Damage)
+    {
+        // 构造时加锁
+        FScopeLock Lock(&Mutex);
+
+        DamageResults.Add(Damage);
+
+        // 函数结束时自动解锁
+    }
+};
+```
+
+### 性能问题
+
+即使线程安全，也不代表高性能。
+
+假设 8 个线程同时计算伤害，每计算一次就竞争一次锁，会导致频繁等待。
+
+更好的方案是预分配结果数组，让每个线程写入独立位置。
+
+```cpp
+#include "Async/ParallelFor.h"
+
+// 提前确定结果数量
+TArray<float> DamageResults;
+DamageResults.SetNumUninitialized(EnemyCount);
+
+// 每个任务只写自己的数组元素
+ParallelFor(EnemyCount, [&](int32 Index)
+{
+    const float Attack = AttackValues[Index];
+    const float Defense = DefenseValues[Index];
+
+    DamageResults[Index] =
+        FMath::Max(0.0f, Attack - Defense);
+});
+```
+
+这里要求：
+
+- 输入数组在并行期间保持不变。
+- 结果数组提前分配完成。
+- 并行期间禁止结构性修改数组。
+- 不同任务写入不同元素。
+- 单个任务的工作量足以抵消调度成本。
+
+`ParallelFor` 调用完成时，相关计算已经结束，因此调用线程可能需要等待。
+
+---
+
+## 6.3 原子操作 Atomic
+
+普通的自增操作：
+
+```cpp
+Count++;
+```
+
+逻辑上包含：
+
+1. 读取 Count。
+2. Count 加一。
+3. 写回 Count。
+
+多个线程同时执行可能造成更新丢失。
+
+```cpp
+#include <atomic>
+
+// 原子计数器
+std::atomic<int32> FinishedCount{0};
+
+void OnTaskFinished()
+{
+    // 单纯统计完成数量
+    FinishedCount.fetch_add(
+        1,
+        std::memory_order_relaxed
+    );
+}
+```
+
+`memory_order_relaxed` 适合这个独立计数的例子。
+
+如果需要通过计数器发布其他线程准备好的数据，就还要考虑内存顺序、数据可见性以及任务依赖。
+
+### 原子操作一定比锁快吗？
+
+不一定。
+
+多个核心频繁修改同一个原子变量时，会产生缓存一致性开销。
+
+高竞争场景中，可以使用：
+
+- 每线程局部计数。
+- 分批聚合。
+- 每个任务生成独立结果。
+- 最终归并。
+
+---
+
+## 6.4 伪共享 False Sharing
+
+这是中高级岗位很喜欢追问的知识点。
+
+假设：
+
+```cpp
+struct FThreadCounter
+{
+    int32 CountA;
+    int32 CountB;
+};
+```
+
+线程 A 修改 CountA，线程 B 修改 CountB。
+
+逻辑上两个变量没有读写冲突。
+
+但是现代 CPU 的缓存一致性通常按照 Cache Line（缓存行）维护，常见平台缓存行为 64 字节。
+
+两个变量可能位于相同缓存行中。
+
+```mermaid
+flowchart TD
+    A["CPU 核心 A"]
+    B["CPU 核心 B"]
+    C["同一缓存行"]
+    D["CountA"]
+    E["CountB"]
+    F["频繁缓存失效与一致性通信"]
+
+    A --> D
+    B --> E
+    D --> C
+    E --> C
+    C --> F
+```
+
+可以考虑让高频独立写入的数据分离。
+
+```cpp
+// 以目标平台缓存行大小为准
+struct alignas(PLATFORM_CACHE_LINE_SIZE) FCounter
+{
+    int32 Value = 0;
+};
+
+FCounter Counters[8];
+```
+
+注意，过度添加对齐会增大内存占用，应该针对经过性能分析确认的热点使用。
+
+---
+
+## 6.5 Fence 栅栏同步
+
+### FRenderCommandFence
+
+用于跟踪渲染流水线中指定位置之前的工作进度。
+
+```cpp
+FRenderCommandFence RenderFence;
+
+// 插入栅栏
+RenderFence.BeginFence();
+
+// 后续帧查询
+if (RenderFence.IsFenceComplete())
+{
+    // 对应同步深度的工作已经完成
+}
+```
+
+也可以阻塞等待：
+
+```cpp
+RenderFence.Wait();
+```
+
+但是等待会直接影响当前线程性能。
+
+### FRenderCommandFence 与 FRHIGPUFence 区别
+
+| 对比项 | FRenderCommandFence | FRHIGPUFence |
+|---|---|---|
+| 跟踪对象 | 渲染线程或指定渲染同步阶段 | GPU 命令执行 |
+| 常见用途 | 渲染资源生命周期 | GPU 数据回读 |
+| 是否保证 GPU 完成 | 取决于具体同步语义，普通渲染线程同步不保证 | 对应 GPU 栅栏前的工作完成 |
+| 性能优化 | 可以轮询状态 | 可以轮询状态 |
+
+较新 UE5 版本提供不同的渲染同步深度，需要根据具体 API 选择。[Epic Developer Community](https://dev.epicgames.com/documentation/en-us/unreal-engine/API/Runtime/RenderCore/FRenderCommandFence/ESyncDepth?utm_source=chatgpt.com)
+
+---
+
+## 6.6 为什么不能随便调用 FlushRenderingCommands
+
+```cpp
+FlushRenderingCommands();
+```
+
+它会阻塞游戏线程，等待之前提交的渲染工作推进到相应完成位置。
+
+常见问题：
+
+- 破坏 GT 与 RT 的并行流水线。
+- 导致游戏线程出现长时间等待。
+- 间接受到 RHI 和 GPU 积压的影响。
+- 在错误的线程依赖下可能造成死锁。
+
+适合的场景包括：
+
+- 部分编辑器操作。
+- 特殊资源销毁与重建。
+- 必须同步保证渲染状态完成的低频操作。
+
+游戏战斗逻辑中应尽量减少使用。
+
+---
+
+# 七、TaskGraph 任务图系统
+
+## 7.1 为什么需要 TaskGraph
+
+假设每帧存在以下工作：
+
+- 100 个怪物的 AI 计算。
+- 100 个怪物的动画求值。
+- 1000 个投射物的运动计算。
+- 伤害候选目标筛选。
+- 场景可见性计算。
+
+一个直接的想法是每个任务创建一个线程。
+
+```cpp
+// 不推荐高频使用这种思路
+CreateThreadForEnemy(Enemy);
+```
+
+线程创建和销毁有较高成本，还可能导致 CPU 调度压力、上下文切换和栈内存开销。
+
+UE 使用线程池和任务调度系统复用工作线程。
+
+---
+
+## 7.2 TaskGraph 核心数据结构
+
+主要源码：
+
+```text
+Runtime/Core/Public/Async/TaskGraphInterfaces.h
+
+Runtime/Core/Private/Async/TaskGraph.cpp
+
+Runtime/Core/Public/Async/ParallelFor.h
+```
+
+| 类型 | 作用 |
+|---|---|
+| FTaskGraphInterface | 任务图调度接口 |
+| TGraphTask | 对具体任务进行封装 |
+| FGraphEvent | 任务完成与依赖事件 |
+| FGraphEventRef | 对完成事件的引用 |
+| FFunctionGraphTask | Lambda 函数形式的任务 |
+| ENamedThreads | 指定任务期望执行线程 |
+
+---
+
+## 7.3 任务图 DAG 原理
+
+DAG 全称：
+
+**Directed Acyclic Graph，有向无环图。**
+
+假设战斗系统包含以下任务。
+
+```mermaid
+flowchart TD
+    A["采集战斗数据"]
+    B["计算距离"]
+    C["计算仇恨值"]
+    D["计算朝向"]
+    E["筛选攻击目标"]
+    F["计算技能伤害"]
+    G["游戏线程应用伤害"]
+
+    A --> B
+    A --> C
+    A --> D
+    B --> E
+    C --> E
+    D --> E
+    E --> F
+    F --> G
+```
+
+其中：
+
+- 计算距离、仇恨、朝向可以并行。
+- 目标筛选需要等待三个前置任务完成。
+- 伤害计算需要等待目标筛选。
+- 最终在游戏线程修改角色状态。
+
+### 底层调度原理
+
+可以抽象为以下结构：
+
+```cpp
+// 原理伪代码
+struct FSimpleTask
+{
+    // 尚未完成的前置任务数量
+    std::atomic<int32> RemainingPrerequisites;
+
+    // 当前任务结束后可能被唤醒的任务
+    TArray<FSimpleTask*> SubsequentTasks;
+
+    // 当前任务实际执行的逻辑
+    TFunction<void()> Work;
+};
+```
+
+任务完成后：
+
+```cpp
+// 原理伪代码
+void FinishTask(FSimpleTask* Task)
+{
+    for (FSimpleTask* Next : Task->SubsequentTasks)
+    {
+        // 原子减少剩余依赖数量
+        if (Next->RemainingPrerequisites.fetch_sub(1) == 1)
+        {
+            // 所有依赖已经结束
+            // 可以放入可执行任务队列
+            EnqueueTask(Next);
+        }
+    }
+}
+```
+
+实际引擎还需要处理任务生命周期、并发注册依赖、优先级、队列竞争和内存顺序。
+
+---
+
+## 7.4 TaskGraph C++ 示例
+
+```cpp
+#include "Async/TaskGraphInterfaces.h"
+
+// 创建距离计算任务
+FGraphEventRef DistanceTask =
+    FFunctionGraphTask::CreateAndDispatchWhenReady(
+        []()
+        {
+            // 在工作线程执行独立计算
+            CalculateDistanceData();
+        },
+        TStatId(),
+        nullptr,
+        ENamedThreads::AnyBackgroundThreadNormalTask
+    );
+
+// 创建仇恨计算任务
+FGraphEventRef HateTask =
+    FFunctionGraphTask::CreateAndDispatchWhenReady(
+        []()
+        {
+            CalculateHateData();
+        },
+        TStatId(),
+        nullptr,
+        ENamedThreads::AnyBackgroundThreadNormalTask
+    );
+
+// 建立依赖关系
+FGraphEventArray Prerequisites;
+Prerequisites.Add(DistanceTask);
+Prerequisites.Add(HateTask);
+
+// 等待两个前置任务都完成后
+// 再调度最终任务
+FGraphEventRef ApplyTask =
+    FFunctionGraphTask::CreateAndDispatchWhenReady(
+        []()
+        {
+            // 回到游戏线程处理最终结果
+            ApplyCombatResults();
+        },
+        TStatId(),
+        &Prerequisites,
+        ENamedThreads::GameThread
+    );
+```
+
+这里的业务函数为项目自定义函数，两个计算任务需要使用各自安全的输入和输出缓冲区。
+
+### 为什么推荐任务依赖
+
+因为等待前置任务完成期间，调度器仍可以安排其他可运行的工作。
+
+下面这种方式可能直接阻塞调用线程：
+
+```cpp
+FTaskGraphInterface::Get().WaitUntilTaskCompletes(
+    DistanceTask
+);
+```
+
+如果任务结果暂时不需要使用，就应该尽量延后消费结果。
+
+---
+
+# 八、UE Tasks 新任务系统
+
+## 8.1 UE Tasks 与 TaskGraph 的关系
+
+UE5 引入了更加现代的任务编程接口。
+
+```cpp
+#include "Tasks/Task.h"
+```
+
+命名空间：
+
+```cpp
+UE::Tasks
+```
+
+UE Tasks 和 TaskGraph 共用底层调度器与工作线程。UE Tasks 提供了更方便的依赖表达、返回值处理和任务组合方式。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/tasks-systems-in-unreal-engine?lang=en-US\&utm_source=chatgpt.com)
+
+| 对比 | TaskGraph | UE Tasks |
+|---|---|---|
+| 核心类型 | FGraphEventRef | FTask、TTask |
+| 创建任务 | CreateAndDispatchWhenReady | Launch |
+| 返回值 | 通常自行管理结果 | TTask<T> |
+| 任务依赖 | FGraphEventArray | Prerequisites |
+| 指定游戏线程 | 支持 NamedThreads | 常结合 AsyncTask 切回 |
+| 新项目业务逻辑 | 可以使用 | 通常更方便 |
+
+---
+
+## 8.2 UE Tasks 底层调度结构
+
+源码入口：
+
+```text
+Runtime/Core/Public/Tasks/Task.h
+
+Runtime/Core/Public/Tasks/TaskPrivate.h
+
+Runtime/Core/Public/Async/Fundamental/Task.h
+
+Runtime/Core/Public/Async/Fundamental/Scheduler.h
+
+Runtime/Core/Private/Async/Fundamental/Scheduler.cpp
+```
+
+大致架构：
+
+```mermaid
+flowchart TD
+    A["UE::Tasks::Launch"]
+    B["创建任务及其依赖"]
+    C{"前置任务已完成？"}
+    D["等待依赖完成通知"]
+    E["LowLevelTasks Scheduler"]
+    F["可执行任务队列"]
+    G["Worker 1"]
+    H["Worker 2"]
+    I["Worker 3"]
+    J["任务完成并释放后续依赖"]
+
+    A --> B --> C
+    C -->|否| D
+    D --> E
+    C -->|是| E
+    E --> F
+    F --> G
+    F --> H
+    F --> I
+    G --> J
+    H --> J
+    I --> J
+```
+
+### Work Stealing 工作窃取
+
+多线程任务调度中常用的负载均衡方式。
+
+假设：
+
+| 工作线程 | 待执行任务 |
+|---|---:|
+| Worker 1 | 20 |
+| Worker 2 | 10 |
+| Worker 3 | 0 |
+| Worker 4 | 0 |
+
+空闲工作线程可以从其他任务队列中获取可执行任务，提高 CPU 利用率。
+
+需要注意以下几点：
+
+- 并非所有任务都允许任意线程执行。
+- 任务存在优先级。
+- 指定线程的任务需要遵守线程约束。
+- 存在前置依赖的任务需要先满足依赖条件。
+
+---
+
+## 8.3 UE Tasks 依赖示例
+
+```cpp
+#include "Tasks/Task.h"
+
+using namespace UE::Tasks;
+
+// 任务 A
+FTask TaskA = Launch(
+    UE_SOURCE_LOCATION,
+    []()
+    {
+        CalculateDistanceData();
+    }
+);
+
+// 任务 B
+FTask TaskB = Launch(
+    UE_SOURCE_LOCATION,
+    []()
+    {
+        CalculateHateData();
+    }
+);
+
+// 任务 C 依赖 A 和 B
+FTask TaskC = Launch(
+    UE_SOURCE_LOCATION,
+    []()
+    {
+        SelectBestTarget();
+    },
+    Prerequisites(TaskA, TaskB)
+);
+```
+
+### 带返回值的任务
+
+```cpp
+UE::Tasks::TTask<float> DamageTask =
+    UE::Tasks::Launch(
+        UE_SOURCE_LOCATION,
+        []()
+        {
+            const float Attack = 100.0f;
+            const float Defense = 30.0f;
+
+            return Attack - Defense;
+        }
+    );
+
+// 如果任务尚未完成，这里可能发生等待
+float Damage = DamageTask.GetResult();
+```
+
+后面立即调用 `GetResult()`，会压缩任务与其他逻辑能够并行执行的时间。
+
+---
+
+## 8.4 商业项目示例：异步计算怪物目标优先级
+
+假设场景中有 1000 个怪物。
+
+我们需要计算：
+
+- 玩家距离。
+- 朝向。
+- 血量。
+- 仇恨值。
+- 攻击优先级。
+
+推荐采用三阶段架构：
+
+```mermaid
+flowchart TD
+    A["游戏线程收集数据"]
+    B["生成只读数据快照"]
+    C["工作线程执行计算"]
+    D["生成目标选择结果"]
+    E["游戏线程校验结果"]
+    F{"请求是否仍然有效？"}
+    G["应用结果"]
+    H["丢弃过期结果"]
+
+    A --> B --> C --> D --> E --> F
+    F -->|是| G
+    F -->|否| H
+```
+
+### 数据快照
+
+```cpp
+// 只包含计算需要的普通数据
+// 不需要在工作线程访问 Actor
+struct FEnemySnapshot
+{
+    int32 EnemyId = INDEX_NONE;
+
+    FVector Position = FVector::ZeroVector;
+
+    float Hate = 0.0f;
+
+    float Health = 0.0f;
+};
+```
+
+### 任务实现
+
+```cpp
+#include "Tasks/Task.h"
+#include "Async/Async.h"
+
+void UCombatManager::RequestTargetSelection()
+{
+    check(IsInGameThread());
+
+    // 构建当前帧的战斗数据快照
+    TArray<FEnemySnapshot> Snapshot =
+        BuildEnemySnapshot();
+
+    const FVector PlayerPosition =
+        GetPlayerPosition();
+
+    // 防止旧任务覆盖新任务结果
+    const uint64 RequestId = ++LatestRequestId;
+
+    // 弱引用避免管理器销毁后访问悬空对象
+    TWeakObjectPtr<UCombatManager> WeakThis(this);
+
+    UE::Tasks::Launch(
+        UE_SOURCE_LOCATION,
+
+        [Data = MoveTemp(Snapshot),
+         PlayerPosition,
+         RequestId,
+         WeakThis]()
+        {
+            int32 BestEnemyId = INDEX_NONE;
+
+            double BestScore =
+                -TNumericLimits<double>::Max();
+
+            for (const FEnemySnapshot& Enemy : Data)
+            {
+                if (Enemy.Health <= 0.0f)
+                {
+                    continue;
+                }
+
+                // 使用距离平方，避免不必要的开平方
+                const double DistanceSq =
+                    FVector::DistSquared(
+                        PlayerPosition,
+                        Enemy.Position
+                    );
+
+                // 示例评分公式
+                const double Score =
+                    Enemy.Hate - DistanceSq * 0.00001;
+
+                if (Score > BestScore)
+                {
+                    BestScore = Score;
+                    BestEnemyId = Enemy.EnemyId;
+                }
+            }
+
+            // 回到游戏线程应用结果
+            AsyncTask(
+                ENamedThreads::GameThread,
+
+                [WeakThis, RequestId, BestEnemyId]()
+                {
+                    UCombatManager* Manager =
+                        WeakThis.Get();
+
+                    if (!Manager)
+                    {
+                        return;
+                    }
+
+                    // 如果已经产生了更新的请求
+                    // 当前结果直接丢弃
+                    if (Manager->LatestRequestId != RequestId)
+                    {
+                        return;
+                    }
+
+                    // 内部仍需检查目标是否存活、ID 是否有效
+                    Manager->TryApplyTarget(BestEnemyId);
+                }
+            );
+        }
+    );
+}
+```
+
+### 为什么需要 RequestId
+
+假设：
+
+| 时间 | 操作 |
+|---|---|
+| 第 1 帧 | 提交任务 A |
+| 第 2 帧 | 提交任务 B |
+| 第 3 帧 | 任务 B 完成 |
+| 第 4 帧 | 任务 A 完成 |
+
+如果直接使用最后返回的结果，旧任务 A 会覆盖更新的 B。
+
+商业项目中常见以下保护：
+
+- 请求序号。
+- 对象生命周期校验。
+- 世界切换校验。
+- 对象池复用代数。
+- 任务取消标记。
+- 结果有效期。
+- 最大在途任务数量。
+
+如果每帧都提交任务，而任务需要多帧才能完成，还需要避免所有结果一直被判定过期。可以限制同一时间只运行一个任务，同时合并后续请求。
+
+---
+
+## 8.5 多线程一定可以提高性能吗？
+
+不一定。
+
+### Amdahl 定律
+
+假设原始逻辑中能够并行的比例为 \(P\)，使用 \(N\) 个核心。
+
+理论加速比：
+
+\[
+S(N)=\frac{1}{(1-P)+\frac{P}{N}}
+\]
+
+假设 80% 的工作可以并行，使用 8 核：
+
+\[
+S(8)=\frac{1}{0.2+0.8/8}=3.33
+\]
+
+即使有 8 个核心，理论加速上限也只有约 3.33 倍。
+
+实际还会受到：
+
+- 任务创建成本。
+- 数据快照成本。
+- 线程同步。
+- 内存带宽。
+- CPU 缓存。
+- 核心竞争。
+- 任务粒度。
+- 负载不均衡。
+
+### 常见错误
+
+```cpp
+// 只有十几个非常简单的计算
+ParallelFor(10, [](int32 Index)
+{
+    // 几次加法
+});
+```
+
+这类计算的调度成本可能超过业务计算本身。
+
+---
+
+# 九、Tick 系统与调度优化
+
+## 9.1 Tick 底层结构
+
+UE 的 Tick 系统围绕 `FTickFunction` 构建。
+
+```cpp
+// 原理简化
+struct FTickFunction
+{
+    // 最早可以在哪个 TickGroup 执行
+    ETickingGroup TickGroup;
+
+    // 最晚需要在哪个 TickGroup 完成
+    ETickingGroup EndTickGroup;
+
+    // 执行间隔
+    float TickInterval;
+
+    // 是否允许 Tick
+    bool bCanEverTick;
+
+    // 初始是否开启
+    bool bStartWithTickEnabled;
+
+    // 是否允许工作线程执行
+    bool bRunOnAnyThread;
+
+    // 是否高优先级
+    bool bHighPriority;
+
+    // 前置依赖任务
+    TArray<FTickPrerequisite> Prerequisites;
+};
+```
+
+常见派生类型：
+
+| 类型 | 作用 |
+|---|---|
+| FActorTickFunction | Actor 更新 |
+| FActorComponentTickFunction | Component 更新 |
+| FTickFunction 自定义派生类 | 自定义更新任务 |
+| 骨骼网格相关 TickFunction | 动画、布料、物理等更新 |
+
+一个 Actor 可以拥有多个 TickFunction，它的组件也可能分别拥有自己的 Tick。
+
+---
+
+## 9.2 TickGroup 执行阶段
+
+| TickGroup | 中文解释 | 常见应用 |
+|---|---|---|
+| TG_PrePhysics | 物理模拟前 | 角色移动、设置物理输入 |
+| TG_StartPhysics | 启动物理模拟 | 引擎内部物理调度 |
+| TG_DuringPhysics | 物理模拟期间 | 不依赖当前物理结果的逻辑 |
+| TG_EndPhysics | 结束物理模拟 | 引擎内部物理同步 |
+| TG_PostPhysics | 物理模拟后 | 使用当前物理结果的检测 |
+| TG_PostUpdateWork | 后期更新 | 依赖相机等后期数据的逻辑 |
+
+官方 Tick 系统允许通过 TickGroup 和 Tick 依赖控制 Actor 及组件的执行关系。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/actor-ticking-in-unreal-engine?lang=en-US\&utm_source=chatgpt.com)
+
+### 动作游戏中如何选择 TickGroup
+
+| 模块 | 推荐考虑的阶段 |
+|---|---|
+| 角色移动 | PrePhysics |
+| AI 移动意图 | 移动执行前 |
+| 物理环境检测 | PostPhysics |
+| 武器轨迹检测 | 骨骼数据完成后 |
+| 锁定相机 | 角色移动和必要骨骼更新后 |
+| 部分屏幕特效 | PostUpdateWork |
+| 伤害飘字 | 低频或集中更新 |
+
+具体仍由数据依赖决定。
+
+---
+
+## 9.3 Tick 调度源码调用链
+
+```mermaid
+flowchart TD
+    A["UWorld::Tick"]
+    B["FTickTaskManager::StartFrame"]
+    C["收集本帧需要执行的 Tick"]
+    D["计算前置任务依赖"]
+    E["建立 Tick 任务"]
+    F["RunTickGroup"]
+    G["执行 TickFunction"]
+    H["Actor::Tick"]
+    I["Component::TickComponent"]
+    J["等待当前阶段必须完成的任务"]
+    K["进入下一个 TickGroup"]
+
+    A --> B --> C --> D --> E --> F
+    F --> G
+    G --> H
+    G --> I
+    H --> J
+    I --> J
+    J --> K
+```
+
+重点源码文件：
+
+```text
+Engine/Private/TickTaskManager.cpp
+
+Engine/Classes/Engine/EngineBaseTypes.h
+
+Engine/Private/LevelTick.cpp
+```
+
+可以重点搜索以下函数：
+
+```cpp
+FTickTaskManager::StartFrame
+
+FTickTaskManager::RunTickGroup
+
+FTickFunction::QueueTickFunction
+
+FTickFunction::AddPrerequisite
+
+FActorTickFunction::ExecuteTick
+
+FActorComponentTickFunction::ExecuteTick
+```
+
+具体函数名称和内部实现可能随 UE5 小版本调整。
+
+---
+
+## 9.4 Tick 依赖
+
+假设战斗系统中：
+
+1. 角色先移动。
+2. 骨骼动画更新。
+3. 武器轨迹检测。
+4. 根据攻击结果更新表现。
+
+如果执行顺序错误，就可能产生攻击检测滞后一帧的问题。
+
+### C++ 示例
+
+```cpp
+// 武器组件应在角色 Mesh 的主 Tick 之后执行
+WeaponComponent->AddTickPrerequisiteComponent(
+    CharacterMesh
+);
+```
+
+或者：
+
+```cpp
+PrimaryComponentTick.AddPrerequisite(
+    CharacterMesh,
+    CharacterMesh->PrimaryComponentTick
+);
+```
+
+需要特别注意：
+
+**依赖 Mesh 的主 Tick 完成，不一定等于需要的全部最终骨骼数据已经完成。**
+
+还要考虑：
+
+- 动画并行求值。
+- 骨骼刷新阶段。
+- 物理骨骼混合。
+- 布料模拟。
+- 动画更新频率优化。
+- 组件额外注册的 TickFunction。
+
+对于武器 Socket 判定，必须确认读取的是本次判定所需要的最终姿态。
+
+---
+
+## 9.5 Tick 优化方案一：关闭不必要的 Tick
+
+```cpp
+AMyEffectActor::AMyEffectActor()
+{
+    // 对象完全不需要每帧更新
+    PrimaryActorTick.bCanEverTick = false;
+}
+```
+
+如果对象只有激活时需要更新：
+
+```cpp
+AMyEffectActor::AMyEffectActor()
+{
+    PrimaryActorTick.bCanEverTick = true;
+
+    // 创建时默认关闭
+    PrimaryActorTick.bStartWithTickEnabled = false;
+}
+
+void AMyEffectActor::ActivateEffect()
+{
+    SetActorTickEnabled(true);
+}
+
+void AMyEffectActor::DeactivateEffect()
+{
+    SetActorTickEnabled(false);
+}
+```
+
+注意：
+
+```cpp
+SetActorTickEnabled(false);
+```
+
+不会自动关闭所有组件自己的 Tick。
+
+对象池回收时经常需要额外处理：
+
+```cpp
+MovementComponent->SetComponentTickEnabled(false);
+
+EffectComponent->SetComponentTickEnabled(false);
+```
+
+---
+
+## 9.6 Tick 优化方案二：降低更新频率
+
+```cpp
+PrimaryActorTick.TickInterval = 0.2f;
+```
+
+表示目标更新间隔为 0.2 秒，即约 5 Hz。
+
+假设存在 1000 个怪物：
+
+| 更新频率 | 每秒 Tick 次数 |
+|---|---:|
+| 60 Hz | 60000 |
+| 30 Hz | 30000 |
+| 10 Hz | 10000 |
+| 5 Hz | 5000 |
+
+### 商业动作游戏分级方案
+
+| 对象 | AI 决策频率示例 |
+|---|---:|
+| 主控角色 | 输入与核心战斗每帧处理 |
+| 当前锁定 Boss | 30～60 Hz |
+| 正在攻击的近距离怪物 | 20～30 Hz |
+| 周围普通怪物 | 5～15 Hz |
+| 远处怪物 | 1～5 Hz |
+| 无交互需求的远景对象 | 按事件唤醒 |
+
+这里的频率主要针对 AI 决策等允许降频的工作。
+
+移动模拟、网络预测、攻击窗口、关键碰撞等需要独立制定更新策略。
+
+---
+
+## 9.7 Tick 优化方案三：分帧处理
+
+假设每帧需要更新 1000 个怪物的非关键感知数据。
+
+每个怪物耗时 10 μs：
+
+\[
+1000\times10μs=10ms
+\]
+
+将其拆分为 10 帧：
+
+\[
+100\times10μs=1ms
+\]
+
+### C++ 示例
+
+```cpp
+void UEnemyManager::Tick(float DeltaTime)
+{
+    const int32 EnemyNum = Enemies.Num();
+
+    if (EnemyNum == 0)
+    {
+        CurrentIndex = 0;
+        return;
+    }
+
+    // 每帧最多处理 100 个
+    const int32 BatchSize =
+        FMath::Min(100, EnemyNum);
+
+    CurrentIndex %= EnemyNum;
+
+    for (int32 i = 0; i < BatchSize; ++i)
+    {
+        const int32 Index =
+            (CurrentIndex + i) % EnemyNum;
+
+        if (AEnemy* Enemy = Enemies[Index].Get())
+        {
+            // 更新允许延迟的感知业务
+            Enemy->UpdatePerception();
+        }
+    }
+
+    // 记录下一帧开始的位置
+    CurrentIndex =
+        (CurrentIndex + BatchSize) % EnemyNum;
+}
+```
+
+实际项目中还应考虑：
+
+- 遍历期间延迟增删容器元素。
+- 每个对象真实经过的时间。
+- 高优先级对象插队。
+- 时间预算与数量预算结合。
+- 帧率下降后的更新延迟。
+
+在 60 FPS 下，10 帧约等于 166.7 ms。
+
+如果 Boss 发动攻击的前摇只有 100 ms，这种降频就可能错过关键事件。
+
+---
+
+## 9.8 Tick 优化方案四：集中式管理
+
+传统方案：
+
+```cpp
+1000 个 Actor
+    各自注册 Tick
+```
+
+集中式管理：
+
+```cpp
+1 个 Manager
+    遍历 1000 条战斗数据
+```
+
+```cpp
+struct FProjectileData
+{
+    FVector Position;
+    FVector Velocity;
+    float RemainingLife;
+};
+
+TArray<FProjectileData> Projectiles;
+```
+
+```cpp
+void UProjectileManager::Tick(float DeltaTime)
+{
+    for (int32 i = Projectiles.Num() - 1; i >= 0; --i)
+    {
+        FProjectileData& Data = Projectiles[i];
+
+        // 连续内存访问
+        Data.Position += Data.Velocity * DeltaTime;
+
+        Data.RemainingLife -= DeltaTime;
+
+        if (Data.RemainingLife <= 0.0f)
+        {
+            // 使用末尾元素填补空位
+            // 避免搬移后续全部元素
+            Projectiles.RemoveAtSwap(
+                i,
+                EAllowShrinking::No
+            );
+        }
+    }
+}
+```
+
+集中管理的优势：
+
+- 减少 Tick 调度成本。
+- 提高缓存命中率。
+- 容易进行批处理。
+- 容易进行分帧。
+- 容易使用 ParallelFor。
+- 减少 UObject 数量。
+
+对于上万只怪物、弹幕、战斗特效等系统，可以进一步考虑 ECS、MassEntity 和数据导向设计。
+
+---
+
+# 十、UObject 底层源码与创建成本
+
+## 10.1 UObject 为什么比普通 C++ 对象重
+
+普通结构体：
+
+```cpp
+struct FDamageData
+{
+    float Damage;
+    float CriticalRate;
+};
+```
+
+UObject：
+
+```cpp
+UCLASS()
+class UDamageData : public UObject
+{
+    GENERATED_BODY()
+
+public:
+
+    UPROPERTY()
+    float Damage;
+
+    UPROPERTY()
+    float CriticalRate;
+};
+```
+
+UObject 额外提供：
+
+- 类型信息。
+- 对象名称。
+- Outer 层级。
+- 对象标记。
+- 全局对象注册。
+- 反射访问。
+- 序列化支持。
+- GC 管理。
+- 蓝图支持。
+
+这些能力需要额外的内存和生命周期管理成本。
+
+---
+
+## 10.2 UObject 数据结构
+
+继承关系：
+
+```mermaid
+flowchart TD
+    A["UObjectBase"]
+    B["UObjectBaseUtility"]
+    C["UObject"]
+    D["AActor"]
+    E["UActorComponent"]
+    F["UDataAsset"]
+    G["UAnimInstance"]
+    H["ACharacter"]
+
+    A --> B --> C
+    C --> D
+    C --> E
+    C --> F
+    C --> G
+    D --> H
+```
+
+简化理解：
+
+```cpp
+// 原理示意
+class UObjectBase
+{
+    // 对象标记
+    EObjectFlags ObjectFlags;
+
+    // 在全局对象管理结构中的索引
+    int32 InternalIndex;
+
+    // 当前实例所属的类
+    UClass* ClassPrivate;
+
+    // 对象名称
+    FName NamePrivate;
+
+    // 外部所属对象
+    UObject* OuterPrivate;
+};
+```
+
+具体字段类型、排列和大小会受版本及构建配置影响。
+
+---
+
+## 10.3 GUObjectArray 全局对象数组
+
+UE 使用全局对象管理结构跟踪 UObject。
+
+核心类型：
+
+```cpp
+FUObjectArray
+FUObjectItem
+FChunkedFixedUObjectArray
+```
+
+概念模型：
+
+| Index | Object | SerialNumber | 状态 |
+|---:|---|---:|---|
+| 0 | UObject 类对象 | 1 | 有效 |
+| 1 | UWorld | 2 | 有效 |
+| 2 | PlayerCharacter | 8 | 有效 |
+| 3 | EnemyActor | 12 | 有效 |
+| 4 | 空闲槽位 | — | 可复用 |
+
+对象管理项和实际 UObject 内存是不同的结构。
+
+### 为什么 TWeakObjectPtr 可以判断对象已经被销毁
+
+弱引用的核心机制可以简化理解为：
+
+```cpp
+struct FSimpleWeakObjectPtr
+{
+    int32 ObjectIndex;
+
+    int32 ObjectSerialNumber;
+};
+```
+
+假设对象 A：
+
+```text
+Index = 100
+SerialNumber = 10
+```
+
+A 被销毁后，对象 B 复用了相同索引。
+
+```text
+Index = 100
+SerialNumber = 11
+```
+
+旧弱引用仍然保存：
+
+```text
+Index = 100
+SerialNumber = 10
+```
+
+校验时发现序列号不同，因此不会将 B 当成 A。
+
+实际实现还会检查对象状态等信息。
+
+---
+
+## 10.4 NewObject 底层调用链
+
+主要源码：
+
+```text
+CoreUObject/Public/UObject/UObjectGlobals.h
+
+CoreUObject/Private/UObject/UObjectGlobals.cpp
+
+CoreUObject/Private/UObject/UObjectBase.cpp
+
+CoreUObject/Private/UObject/UObjectArray.cpp
+```
+
+```cpp
+UCombatData* Data =
+    NewObject<UCombatData>(this);
+```
+
+简化调用链：
+
+```mermaid
+flowchart TD
+    A["NewObject"]
+    B["StaticConstructObject_Internal"]
+    C["StaticAllocateObject"]
+    D["分配或处理对象内存"]
+    E["初始化 UObjectBase 与对象注册"]
+    F["调用 UClass 的构造入口"]
+    G["执行 C++ 构造函数"]
+    H["FObjectInitializer 后续初始化"]
+    I["默认属性与子对象初始化"]
+    J["PostInitProperties"]
+
+    A --> B --> C --> D --> E
+    E --> F --> G --> H --> I --> J
+```
+
+`StaticAllocateObject` 负责底层对象分配相关处理，`StaticConstructObject_Internal` 还负责后续类构造过程。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/CoreUObject/StaticConstructObject_Internal?lang=en-US\&utm_source=chatgpt.com)
+
+### CDO 的作用
+
+CDO：
+
+**Class Default Object，类默认对象。**
+
+每个 UClass 都有相应的默认对象，用来保存类默认状态，并参与实例属性初始化。
+
+例如：
+
+```cpp
+AMyEnemy::AMyEnemy()
+{
+    MaxHealth = 100.0f;
+}
+```
+
+蓝图派生类修改：
+
+```text
+MaxHealth = 200
+```
+
+创建蓝图实例时，相应的默认属性初始化会采用蓝图类的默认数据。
+
+需要注意：
+
+- 创建实例通常仍会执行本地 C++ 构造函数。
+- 默认值初始化与复制受到属性类型、对象标记和模板等条件影响。
+- 构造函数中的默认值可能随后被蓝图默认值或序列化数据覆盖。
+
+官方对象系统文档也将 CDO 作为类的默认模板进行说明。[Epic Developer Community](https://dev.epicgames.com/documentation/en-us/unreal-engine/objects-in-unreal-engine?utm_source=chatgpt.com)
+
+---
+
+## 10.5 为什么 SpawnActor 更贵
+
+```cpp
+AEnemy* Enemy =
+    GetWorld()->SpawnActor<AEnemy>(
+        EnemyClass,
+        SpawnTransform
+    );
+```
+
+除了 UObject 创建，Actor 还涉及：
+
+- 关联 UWorld 和 Level。
+- Actor 创建初始化。
+- 创建默认组件。
+- Construction Script。
+- Component 注册。
+- 创建物理状态。
+- 创建渲染状态。
+- 初始化 Tick。
+- 初始化网络相关状态。
+- BeginPlay。
+
+典型调用关系：
+
+```mermaid
+flowchart TD
+    A["UWorld::SpawnActor"]
+    B["NewObject / 对象构造"]
+    C["PostSpawnInitialize"]
+    D["PostActorCreated"]
+    E["FinishSpawning"]
+    F["ExecuteConstruction"]
+    G["组件注册与初始化"]
+    H["PostInitializeComponents"]
+    I["条件满足后 BeginPlay"]
+
+    A --> B --> C --> D --> E
+    E --> F --> G --> H --> I
+```
+
+不同生成方式和组件类型会影响具体顺序。
+
+### 面试问题
+
+为什么 1000 个纯数据对象应该优先使用结构体？
+
+因为如果数据：
+
+- 不需要蓝图继承。
+- 不需要独立 UObject 生命周期。
+- 不需要世界组件注册。
+- 只用于数值计算。
+
+直接使用 `USTRUCT` 或普通 C++ 结构体通常可以获得更好的内存局部性，并降低 GC 和对象注册成本。
+
+---
+
+# 十一、UE 反射系统与性能
+
+## 11.1 什么是反射
+
+反射允许程序在运行时获取和操作类型信息。
+
+例如：
+
+```cpp
+UClass* Class = Actor->GetClass();
+
+FProperty* Property =
+    Class->FindPropertyByName(TEXT("Health"));
+```
+
+可以在不知道具体 C++ 成员声明位置的情况下查找属性。
+
+---
+
+## 11.2 UHT 底层原理
+
+UHT：
+
+**Unreal Header Tool，虚幻头文件工具。**
+
+它在 C++ 编译前处理 UE 反射声明，生成相应注册代码。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/unreal-header-tool-for-unreal-engine?lang=de\&utm_source=chatgpt.com)
+
+```mermaid
+flowchart TD
+    A["包含 UCLASS 等宏的头文件"]
+    B["Unreal Header Tool"]
+    C["generated.h"]
+    D["gen.cpp"]
+    E["C++ 编译器"]
+    F["运行时类型注册"]
+    G["UClass"]
+    H["FProperty"]
+    I["UFunction"]
+
+    A --> B
+    B --> C
+    B --> D
+    C --> E
+    D --> E
+    E --> F
+    F --> G
+    G --> H
+    G --> I
+```
+
+---
+
+## 11.3 UClass、FProperty、UFunction
+
+| 类型 | 作用 |
+|---|---|
+| UClass | 描述类、继承、默认对象和成员信息 |
+| UScriptStruct | 描述反射结构体 |
+| FProperty | 描述属性类型、偏移、标记等 |
+| UFunction | 描述函数参数、标记和执行入口 |
+| UEnum | 描述枚举 |
+| FFrame | 脚本执行时的栈帧信息 |
+
+### FProperty 为什么能访问成员变量
+
+假设：
+
+```cpp
+UPROPERTY()
+float Health;
+```
+
+反射系统记录了该属性相对于对象起始地址的偏移。
+
+```cpp
+UObject* Object = GetTargetObject();
+
+FFloatProperty* HealthProperty =
+    FindFProperty<FFloatProperty>(
+        Object->GetClass(),
+        TEXT("Health")
+    );
+
+if (HealthProperty)
+{
+    // 根据属性偏移获取值
+    float Health =
+        HealthProperty->GetPropertyValue_InContainer(
+            Object
+        );
+
+    // 修改成员值
+    HealthProperty->SetPropertyValue_InContainer(
+        Object,
+        Health - 10.0f
+    );
+}
+```
+
+这种修改不会自动替你执行项目中的伤害规则、GAS 属性修改流程、Setter 或网络通知逻辑。
+
+性能敏感的业务逻辑中，已经知道具体类型时，可以直接访问成员或调用明确的业务接口。
+
+---
+
+## 11.4 ProcessEvent 底层原理
+
+主要源码：
+
+```text
+CoreUObject/Private/UObject/ScriptCore.cpp
+
+CoreUObject/Private/UObject/Class.cpp
+
+CoreUObject/Public/UObject/Stack.h
+```
+
+例如：
+
+```cpp
+UFUNCTION(BlueprintImplementableEvent)
+void OnTakeDamage(float Damage);
+```
+
+调用：
+
+```cpp
+OnTakeDamage(100.0f);
+```
+
+生成代码的概念形式：
+
+```cpp
+void AEnemy::OnTakeDamage(float Damage)
+{
+    struct FEventParams
+    {
+        float Damage;
+    };
+
+    FEventParams Params;
+
+    Params.Damage = Damage;
+
+    // 通过反射函数入口进行调用
+    ProcessEvent(
+        FindFunctionChecked(TEXT("OnTakeDamage")),
+        &Params
+    );
+}
+```
+
+调用链：
+
+```mermaid
+flowchart TD
+    A["反射事件调用"]
+    B["UObject::ProcessEvent"]
+    C["准备参数与执行环境"]
+    D["UFunction::Invoke 等执行入口"]
+    E{"函数执行类型"}
+    F["Native Thunk"]
+    G["C++ 函数实现"]
+    H["Blueprint VM"]
+    I["FFrame 与字节码执行"]
+
+    A --> B --> C --> D --> E
+    E -->|Native| F --> G
+    E -->|Blueprint| H --> I
+```
+
+`FFrame` 用来表示脚本执行中的栈帧信息。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/CoreUObject/FFrame?lang=en-US\&utm_source=chatgpt.com)
+
+---
+
+## 11.5 蓝图为什么通常比 C++ 慢
+
+主要原因：
+
+- 蓝图虚拟机执行字节码。
+- 节点间调用与参数传递。
+- 部分反射函数分发。
+- 容器及结构体复制。
+- 大量小节点的重复执行。
+- 蓝图与原生函数之间的边界调用。
+
+### 常见误区
+
+```cpp
+UFUNCTION(BlueprintCallable)
+void CalculateDamage();
+```
+
+给函数添加 `UFUNCTION`，不意味着普通 C++ 直接调用就一定经过 `ProcessEvent`。
+
+普通本地 C++ 成员函数的直接调用，仍然可以走正常的 C++ 调用路径。
+
+反射事件、蓝图覆盖、RPC 等需要特殊分发的调用才会进入相应的额外流程。
+
+### 商业项目常见划分
+
+| 适合 C++ | 适合蓝图 |
+|---|---|
+| 大量循环计算 | 技能流程编排 |
+| 碰撞与命中检测 | 表现事件 |
+| 属性计算 | 特效配置 |
+| 网络序列化 | UI 交互 |
+| 高频移动逻辑 | 动画状态配置 |
+| 大规模 AI 计算 | 设计师可调参数 |
+| 底层资源管理 | 技能组合与内容制作 |
+
+---
+
+# 十二、GC 垃圾回收机制
+
+这是 UE 中高级岗位最重要的面试模块之一。
+
+## 12.1 GC 基本原理
+
+UE 的 UObject 生命周期主要由基于可达性的垃圾回收系统管理。
+
+核心思想：
+
+从一组根对象及其他被引擎保留的引用出发，沿着 GC 可以识别的引用关系遍历对象图。
+
+```mermaid
+flowchart TD
+    A["Root Set 与引擎保留引用"]
+    B["GameInstance"]
+    C["World"]
+    D["CombatManager"]
+    E["Player"]
+    F["SkillData"]
+    G["Enemy"]
+    H["临时对象 A"]
+    I["临时对象 B"]
+
+    A --> B
+    A --> C
+    B --> D
+    D --> F
+    C --> E
+    C --> G
+    H --> I
+    I --> H
+
+    style H fill:#ffd6d6,stroke:#d44
+    style I fill:#ffd6d6,stroke:#d44
+```
+
+临时对象 A 和 B 虽然互相引用，但没有从根对象到它们的有效强引用路径，因此仍然可以被回收。
+
+---
+
+## 12.2 GC 底层源码
+
+重点文件：
+
+```text
+CoreUObject/Private/UObject/GarbageCollection.cpp
+
+CoreUObject/Private/UObject/UObjectGlobals.cpp
+
+CoreUObject/Private/UObject/UObjectArray.cpp
+
+CoreUObject/Private/UObject/UObjectBaseUtility.cpp
+
+CoreUObject/Public/UObject/GarbageCollection.h
+```
+
+核心阶段：
+
+```mermaid
+flowchart TD
+    A["CollectGarbage"]
+    B["准备回收与必要同步"]
+    C["Reachability Analysis<br/>可达性分析"]
+    D["Gather Unreachable Objects<br/>收集不可达对象"]
+    E["BeginDestroy"]
+    F{"IsReadyForFinishDestroy"}
+    G["FinishDestroy"]
+    H["对象析构与内存释放"]
+    I["等待异步资源释放"]
+
+    A --> B --> C --> D --> E --> F
+    F -->|是| G --> H
+    F -->|否| I --> F
+```
+
+部分阶段可以并行、分帧或延迟执行，实际入口和阶段名称存在版本差异。
+
+---
+
+## 12.3 可达性分析如何知道哪些成员是 UObject 引用
+
+例如：
+
+```cpp
+UCLASS()
+class UCombatManager : public UObject
+{
+    GENERATED_BODY()
+
+public:
+
+    UPROPERTY()
+    TObjectPtr<UCombatData> CombatData;
+
+    UPROPERTY()
+    TArray<TObjectPtr<UObject>> CachedObjects;
+};
+```
+
+UHT 和运行时类型系统会提供对象引用相关的描述信息。
+
+GC 可以依据每个类型预先组织好的引用遍历信息，定位对象中需要扫描的字段。
+
+历史版本源码中常见：
+
+```cpp
+UClass::AssembleReferenceTokenStream()
+```
+
+较新的 UE5 分支还可以看到 GC Schema 等实现。
+
+可以将其理解为：
+
+```cpp
+// 原理伪代码
+void ScanObjectReferences(UObject* Object)
+{
+    UClass* Class = Object->GetClass();
+
+    for (const FReferenceDescription& Ref :
+         Class->ReferenceLayout)
+    {
+        // 根据引用布局访问字段
+        UObject* ReferencedObject =
+            ReadReference(Object, Ref);
+
+        if (ReferencedObject)
+        {
+            MarkReachable(ReferencedObject);
+        }
+    }
+}
+```
+
+实际 GC 会处理数组、结构体、对象簇、自定义引用收集等复杂情况。
+
+---
+
+## 12.4 UPROPERTY、TObjectPtr、TWeakObjectPtr 区别
+
+| 引用类型 | 保持 UObject 存活 | 常见用途 |
+|---|---|---|
+| 普通未注册 UObject* | 否 | 临时访问 |
+| UPROPERTY UObject* | 可被传统 GC 识别 | 旧版属性写法 |
+| UPROPERTY TObjectPtr | 是，前提是持有者可达 | 推荐 UObject 成员引用 |
+| TWeakObjectPtr | 否 | 目标、监听对象、缓存 |
+| TSoftObjectPtr | 否 | 资源路径与延迟加载 |
+| TStrongObjectPtr | 是 | 非 UObject 持有场景 |
+| FGCObject | 可手动声明强引用 | 非 UObject 类参与引用收集 |
+| AddToRoot | 强制加入根集合 | 特殊生命周期管理 |
+
+官方对象指针文档区分了强引用、弱引用及软引用等用途。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/object-pointers-in-unreal-engine?lang=en-US\&utm_source=chatgpt.com)
+
+### 高频陷阱一：仅使用 TObjectPtr 就一定安全吗？
+
+```cpp
+TObjectPtr<UMyData> Data;
+```
+
+只写 `TObjectPtr`，并不会自动让所有保存它的内存都成为 GC 可以遍历的引用。
+
+UObject 成员通常应该写成：
+
+```cpp
+UPROPERTY()
+TObjectPtr<UMyData> Data;
+```
+
+或者通过其他受到支持的引用收集机制进行管理。
+
+### 高频陷阱二：Outer 会自动保证子对象存活吗？
+
+```cpp
+UMyData* Data = NewObject<UMyData>(this);
+```
+
+`Outer` 表示对象的所属和命名层级。
+
+不能仅依赖 Outer 关系保证子对象始终存活。
+
+需要由可达对象通过有效强引用持有它。
+
+### 高频陷阱三：Destroy 后有 UPROPERTY 就不能销毁 Actor 吗？
+
+Actor 的显式销毁和普通 UObject 的不可达回收存在区别。
+
+```cpp
+Enemy->Destroy();
+```
+
+Actor 可以进入销毁流程，即使某处仍存在指向它的属性引用。
+
+使用前仍应进行：
+
+```cpp
+if (IsValid(Enemy))
+{
+    Enemy->PlayHitReaction();
+}
+```
+
+---
+
+## 12.5 GC 为什么会造成卡顿
+
+GC 成本受以下因素影响：
+
+| 因素 | 影响 |
+|---|---|
+| UObject 总数量 | 对象管理与扫描规模 |
+| 可达引用数量 | 对象图遍历成本 |
+| 大型引用数组 | 扫描耗时 |
+| 不可达对象数量 | 销毁和清理成本 |
+| 对象销毁复杂度 | 资源释放成本 |
+| 线程同步 | 等待其他线程 |
+| 资源关联 | 渲染、物理等相关清理 |
+
+简化复杂度可以理解为：
+
+\[
+O(V+E)
+\]
+
+- \(V\) 代表相关对象数量。
+- \(E\) 代表需要遍历的引用关系数量。
+
+实际耗时还受到扫描策略、对象簇、缓存局部性、并行程度和销毁逻辑影响。
+
+### 商业项目案例
+
+某战斗系统每次伤害都创建：
+
+```cpp
+UDamageContext* Context =
+    NewObject<UDamageContext>();
+```
+
+假设：
+
+- 每秒发生 2000 次伤害。
+- 每次伤害产生 3 个临时 UObject。
+- 10 秒后进行一次相关 GC。
+
+理论累计创建：
+
+\[
+2000\times3\times10=60000
+\]
+
+大量短生命周期对象给对象分配和 GC 带来压力。
+
+优化为：
+
+```cpp
+USTRUCT()
+struct FDamageContext
+{
+    GENERATED_BODY()
+
+    float BaseDamage = 0.0f;
+
+    float CriticalRate = 0.0f;
+
+    FVector HitLocation = FVector::ZeroVector;
+};
+```
+
+```cpp
+void ApplyDamage()
+{
+    // 使用普通结构体保存本次计算数据
+    FDamageContext Context;
+
+    Context.BaseDamage = 100.0f;
+
+    CalculateDamage(Context);
+}
+```
+
+对于 GAS 项目还需要遵守其 EffectContext、Spec 和复制机制，不能直接替换需要多态或网络序列化的引擎类型。
+
+---
+
+## 12.6 增量 GC 原理
+
+传统可达性分析可能在一次操作中遍历大量对象。
+
+假设耗时为 12 ms。
+
+可以尝试将其拆分到多帧：
+
+| 帧 | GC 分析耗时示例 |
+|---|---:|
+| 第 1 帧 | 2 ms |
+| 第 2 帧 | 2 ms |
+| 第 3 帧 | 2 ms |
+| 第 4 帧 | 2 ms |
+| 第 5 帧 | 2 ms |
+| 第 6 帧 | 2 ms |
+
+### 增量 GC 最大的问题
+
+假设 GC 已扫描对象 A。
+
+下一帧游戏逻辑执行：
+
+```cpp
+A->Target = B;
+```
+
+如果 B 尚未标记，而 A 已经扫描完成，B 可能被遗漏。
+
+因此需要：
+
+**Write Barrier，写屏障。**
+
+```mermaid
+flowchart TD
+    A["GC 已扫描对象 A"]
+    B["游戏逻辑新增 A 到 B 的引用"]
+    C["TObjectPtr 属性写入"]
+    D["触发 GC 写屏障"]
+    E["将 B 纳入可达对象处理"]
+    F["避免 B 被错误回收"]
+
+    A --> B --> C --> D --> E --> F
+```
+
+UE5 增量可达性分析利用 `TObjectPtr` 属性写入跟踪引用变化。
+
+示例配置：
+
+```ini
+[ConsoleVariables]
+gc.AllowIncrementalReachability=1
+gc.AllowIncrementalGather=1
+gc.IncrementalReachabilityTimeLimit=0.002
+```
+
+其中 `0.002` 表示 2 ms 的软时间限制。
+
+**需要特别注意，官方文档仍将增量可达性分析标记为实验性功能，并明确说明多线程安全方面的限制。商业客户端需要先完成引用迁移、并发访问审查和压力测试。** [Epic Developer Community](https://dev.epicgames.com/documentation/en-us/unreal-engine/incremental-garbage-collection-in-unreal-engine?utm_source=chatgpt.com)
+
+### 增量 GC 与增量销毁的区别
+
+| 机制 | 分帧处理的内容 |
+|---|---|
+| Incremental Reachability | 可达性分析 |
+| Incremental Gather | 收集不可达对象 |
+| Incremental Purge | 后续销毁与清理 |
+
+开启分帧销毁，并不意味着整个 GC 的所有阶段都已经分帧。
+
+---
+
+## 12.7 GC Cluster 对象簇
+
+假设存在一个复杂角色资源集合：
+
+```text
+角色主体
+骨骼网格
+动画资源
+材质资源
+相关子对象
+```
+
+当一批对象具有相近的生命周期时，引擎可以使用对象簇组织它们，并预先记录必要的外部引用。
+
+```mermaid
+flowchart TD
+    A["根对象"]
+    B["Cluster Root"]
+    C["资源对象 1"]
+    D["资源对象 2"]
+    E["资源对象 3"]
+    F["外部引用对象"]
+
+    A --> B
+    subgraph CL["GC Cluster 对象簇"]
+        B --> C
+        B --> D
+        B --> E
+    end
+    B --> F
+```
+
+优势：
+
+- 减少重复的对象引用遍历。
+- 降低部分可达性分析成本。
+
+代价：
+
+- 创建和维护对象簇需要开销。
+- 对象释放粒度可能变粗。
+- 大量动态变化的对象不一定适合聚簇。
+
+---
+
+# 十三、UE5 内存分配机制
+
+## 13.1 UE 的内存分配架构
+
+```mermaid
+flowchart TD
+    A["TArray / TMap / new 等"]
+    B["FMemory"]
+    C["GMalloc / FMalloc"]
+    D["FMallocBinned2"]
+    E["FMallocBinned3"]
+    F["其他平台分配器"]
+    G["平台虚拟内存接口"]
+    H["操作系统"]
+
+    A --> B --> C
+    C --> D
+    C --> E
+    C --> F
+    D --> G
+    E --> G
+    F --> G
+    G --> H
+```
+
+主要源码：
+
+```text
+Core/Public/HAL/UnrealMemory.h
+
+Core/Private/HAL/UnrealMemory.cpp
+
+Core/Public/HAL/MallocBinned2.h
+
+Core/Private/HAL/MallocBinned2.cpp
+
+Core/Public/HAL/MallocBinned3.h
+
+Core/Private/HAL/MallocBinned3.cpp
+```
+
+---
+
+## 13.2 FMemory
+
+```cpp
+void* Memory = FMemory::Malloc(
+    1024, // 分配 1024 字节
+    16    // 按 16 字节对齐
+);
+
+// 初始化内存
+FMemory::Memzero(Memory, 1024);
+
+// 释放内存
+FMemory::Free(Memory);
+```
+
+常用接口：
+
+| 方法 | 作用 |
+|---|---|
+| Malloc | 分配内存 |
+| Realloc | 重新分配内存 |
+| Free | 释放内存 |
+| Memcpy | 复制内存 |
+| Memmove | 支持重叠区域的复制 |
+| Memzero | 清零内存 |
+| Memset | 填充内存 |
+
+对于非平凡 C++ 对象，还需要正确处理构造和析构，原始字节分配与对象生命周期是两个概念。
+
+---
+
+## 13.3 FMallocBinned2 原理
+
+Binned 可以理解为按大小分桶管理内存。
+
+例如下面是简化示例，具体分桶大小由引擎实现决定。
+
+| 请求大小 | 分配桶大小 |
+|---:|---:|
+| 10 B | 16 B |
+| 21 B | 32 B |
+| 40 B | 48 B |
+| 60 B | 64 B |
+| 100 B | 112 B |
+
+假设申请 60 字节。
+
+```cpp
+void* Memory = FMemory::Malloc(60);
+```
+
+分配器可以：
+
+1. 映射到相应大小桶。
+2. 检查线程本地缓存。
+3. 获取空闲内存块。
+4. 必要时从共享池补充。
+5. 必要时向操作系统申请新的内存页。
+
+```mermaid
+flowchart TD
+    A["请求分配内存"]
+    B{"符合小块分配条件？"}
+    C["映射到对应大小桶"]
+    D{"线程本地缓存可用？"}
+    E["取出空闲块"]
+    F["从共享池补充"]
+    G["申请新内存页"]
+    H["较大内存分配路径"]
+    I["返回地址"]
+
+    A --> B
+    B -->|是| C --> D
+    D -->|是| E --> I
+    D -->|否| F
+    F --> E
+    F -->|需要更多内存| G --> E
+    B -->|否| H --> I
+```
+
+FMallocBinned2 是 UE 提供的优化型虚拟内存分配器之一。具体项目使用的分配器取决于平台和构建配置。[Epic Developer Community](https://dev.epicgames.com/documentation/en-us/unreal-engine/API/Runtime/Core/FMallocBinned2?utm_source=chatgpt.com)
+
+---
+
+## 13.4 TLS 线程本地缓存
+
+TLS：
+
+**Thread Local Storage，线程本地存储。**
+
+假设所有线程申请小块内存，都需要访问同一个共享内存池。
+
+容易出现：
+
+- 锁竞争。
+- 缓存一致性通信。
+- 分配延迟。
+
+使用线程本地缓存后，常见小块分配可以直接在当前线程完成。
+
+```mermaid
+flowchart TD
+    A["Game Thread"]
+    B["Worker Thread"]
+    C["Render Thread"]
+    D["GT 本地缓存"]
+    E["Worker 本地缓存"]
+    F["RT 本地缓存"]
+    G["共享内存池"]
+    H["操作系统内存"]
+
+    A --> D
+    B --> E
+    C --> F
+    D <--> G
+    E <--> G
+    F <--> G
+    G --> H
+```
+
+优点：
+
+- 降低共享锁竞争。
+- 提高小块内存分配效率。
+
+缺点：
+
+- 线程缓存可能保留一部分空闲内存。
+- 多线程峰值内存可能增大。
+- 不同线程的分配与释放模式会影响复用效率。
+
+---
+
+## 13.5 内存碎片
+
+### 内部碎片 Internal Fragmentation
+
+申请 33 字节，实际使用某个 48 字节的内存块：
+
+\[
+48-33=15B
+\]
+
+多出来的 15 字节属于该块内部未利用空间。
+
+### 外部碎片 External Fragmentation
+
+假设存在：
+
+| 内存区域 | 状态 |
+|---|---|
+| 100 KB | 空闲 |
+| 50 KB | 占用 |
+| 100 KB | 空闲 |
+| 50 KB | 占用 |
+| 100 KB | 空闲 |
+
+虽然总空闲空间达到 300 KB，但在要求连续内存且不能重新组织的分配路径中，仍可能无法满足一次 200 KB 的请求。
+
+UE 的分桶、分页和虚拟内存管理可以缓解部分碎片问题。
+
+---
+
+## 13.6 TArray 性能优化
+
+### 错误示例
+
+```cpp
+void UpdateEnemies()
+{
+    // 每帧重新创建
+    TArray<FEnemyInfo> Infos;
+
+    for (int32 i = 0; i < 1000; ++i)
+    {
+        Infos.Add(FEnemyInfo());
+    }
+}
+```
+
+可能产生多次扩容、数据搬移和分配释放。
+
+### 优化写法
+
+```cpp
+class FEnemyManager
+{
+public:
+
+    // 复用数组内存
+    TArray<FEnemyInfo> CachedInfos;
+
+    void Initialize()
+    {
+        // 根据预期容量提前申请
+        CachedInfos.Reserve(1000);
+    }
+
+    void UpdateEnemies()
+    {
+        // 清空元素，尽量保留已有容量
+        CachedInfos.Reset();
+
+        for (int32 i = 0; i < 1000; ++i)
+        {
+            CachedInfos.Emplace();
+        }
+    }
+};
+```
+
+### TArray 高频面试 API
+
+| API | 作用 | 注意事项 |
+|---|---|---|
+| Reserve | 预留容量 | 不增加 Num |
+| Reset | 清除元素并尽量复用内存 | 通常适合高频复用 |
+| Empty | 清空并按指定 Slack 调整容量 | 默认通常释放已有容量 |
+| Shrink | 收缩多余容量 | 可能重新分配 |
+| Add | 添加元素 | 可能扩容 |
+| Emplace | 在容器内构造元素 | 减少部分临时对象 |
+| RemoveAt | 保持顺序删除 | 需要搬移后续元素 |
+| RemoveAtSwap | 交换删除 | 不保证顺序 |
+| SetNumUninitialized | 创建未初始化元素空间 | 适合可正确覆盖的数据 |
+
+### TInlineAllocator
+
+```cpp
+// 数量较小时使用内联存储
+TArray<FHitResult, TInlineAllocator<8>> HitResults;
+```
+
+适合：
+
+- 每次只命中少量目标。
+- 小型临时列表。
+- 数量上限较低且可预测的计算。
+
+超过内联容量仍然可以动态分配。
+
+也要关注 `FHitResult` 等较大类型带来的栈内存和对象尺寸增长。
+
+---
+
+# 十四、对象池 Object Pool
+
+## 14.1 为什么动作游戏大量使用对象池
+
+例如技能释放过程中，需要生成：
+
+- 子弹。
+- 飞剑。
+- 火球。
+- 刀光。
+- 残影。
+- 伤害飘字。
+- 命中特效。
+- 临时攻击判定区域。
+
+频繁执行：
+
+```cpp
+SpawnActor();
+
+Destroy();
+```
+
+会产生：
+
+- UObject 分配与注册。
+- Actor 初始化。
+- 组件注册。
+- 渲染状态创建。
+- 物理状态创建。
+- GC 压力。
+
+对象池通过复用已经创建的对象降低重复初始化成本。
+
+---
+
+## 14.2 对象池生命周期
+
+```mermaid
+flowchart TD
+    A["初始化对象池"]
+    B["预创建对象"]
+    C["空闲对象集合"]
+    D["Acquire 获取对象"]
+    E["重置并激活"]
+    F["执行技能表现"]
+    G["Release 回收"]
+    H["清理状态"]
+    I{"池容量是否允许保留？"}
+    J["销毁多余对象"]
+
+    A --> B --> C
+    C --> D --> E --> F --> G --> H --> I
+    I -->|是| C
+    I -->|否| J
+```
+
+---
+
+## 14.3 Actor 对象池 C++ 示例
+
+以下示例适用于可池化、非网络复制的本地表现 Actor。
+
+### 对象池成员
+
+```cpp
+UPROPERTY(Transient)
+TArray<TObjectPtr<APooledProjectile>> FreeObjects;
+
+UPROPERTY(Transient)
+TArray<TObjectPtr<APooledProjectile>> ActiveObjects;
+
+UPROPERTY(EditDefaultsOnly)
+TSubclassOf<APooledProjectile> ProjectileClass;
+
+int32 MaxIdleCount = 100;
+```
+
+### 获取对象
+
+```cpp
+APooledProjectile* UProjectilePool::Acquire(
+    const FTransform& Transform)
+{
+    check(IsInGameThread());
+
+    APooledProjectile* Projectile = nullptr;
+
+    while (!FreeObjects.IsEmpty())
+    {
+        // 取出最后一个空闲对象
+        Projectile = FreeObjects.Pop(
+            EAllowShrinking::No
+        );
+
+        if (IsValid(Projectile))
+        {
+            break;
+        }
+    }
+
+    // 对象池不足时创建新对象
+    if (!IsValid(Projectile))
+    {
+        Projectile =
+            GetWorld()->SpawnActor<APooledProjectile>(
+                ProjectileClass,
+                Transform
+            );
+    }
+
+    if (!IsValid(Projectile))
+    {
+        return nullptr;
+    }
+
+    ActiveObjects.Add(Projectile);
+
+    // 初始化本次使用的所有状态
+    Projectile->OnAcquireFromPool(Transform);
+
+    return Projectile;
+}
+```
+
+### 回收对象
+
+```cpp
+void UProjectilePool::Release(
+    APooledProjectile* Projectile)
+{
+    check(IsInGameThread());
+
+    if (!IsValid(Projectile))
+    {
+        return;
+    }
+
+    // 必须确实处于使用状态
+    const int32 Removed =
+        ActiveObjects.RemoveSingleSwap(
+            Projectile,
+            EAllowShrinking::No
+        );
+
+    if (Removed == 0)
+    {
+        // 防止重复回收
+        return;
+    }
+
+    Projectile->OnReleaseToPool();
+
+    if (FreeObjects.Num() < MaxIdleCount)
+    {
+        FreeObjects.Add(Projectile);
+    }
+    else
+    {
+        // 防止池无限增长
+        Projectile->Destroy();
+    }
+}
+```
+
+高并发、大规模池中，`RemoveSingleSwap` 仍需要查找对象，可以额外维护活动索引，将回收查找优化到接近 O(1)。
+
+### 清理对象状态
+
+```cpp
+void APooledProjectile::OnReleaseToPool()
+{
+    // 关闭 Actor Tick
+    SetActorTickEnabled(false);
+
+    // 禁用碰撞
+    SetActorEnableCollision(false);
+
+    // 隐藏对象
+    SetActorHiddenInGame(true);
+
+    // 停止移动
+    ProjectileMovement->StopMovementImmediately();
+
+    ProjectileMovement->Deactivate();
+
+    ProjectileMovement->SetComponentTickEnabled(false);
+
+    // 清理计时器
+    GetWorldTimerManager().ClearTimer(LifeTimerHandle);
+
+    // 取消自动销毁
+    SetLifeSpan(0.0f);
+
+    // 清理目标和归属
+    TargetActor = nullptr;
+
+    SetOwner(nullptr);
+
+    SetInstigator(nullptr);
+
+    // 清理命中记录
+    HitActors.Reset();
+
+    // 更新复用代数，使旧回调失效
+    ++PoolGeneration;
+
+    // 项目自定义逻辑
+    StopEffects();
+
+    RemoveRuntimeDelegates();
+}
+```
+
+重新激活时，还需要恢复组件更新、碰撞、移动速度、UpdatedComponent、特效等状态。
+
+---
+
+## 14.4 对象池最容易遗漏的问题
+
+### 问题一：旧定时器影响新对象
+
+第 1 秒，子弹 A 被发射。
+
+第 2 秒，子弹 A 提前命中并回收。
+
+第 3 秒，子弹 A 被复用为子弹 B。
+
+第 5 秒，A 的旧定时器触发，将 B 回收。
+
+解决方案：
+
+- 主动清理 TimerHandle。
+- 清理延迟任务。
+- 使用 PoolGeneration 校验。
+
+### 问题二：TWeakObjectPtr 无法识别对象复用
+
+对象池中的对象没有真正销毁。
+
+因此：
+
+```cpp
+WeakProjectile.IsValid()
+```
+
+仍然可能返回 true。
+
+但是它在业务上已经属于另一枚子弹。
+
+需要额外保存：
+
+```cpp
+struct FProjectileHandle
+{
+    TWeakObjectPtr<APooledProjectile> Object;
+
+    uint32 Generation = 0;
+};
+```
+
+使用时检查对象和代数是否同时匹配。
+
+### 问题三：对象池导致内存常驻
+
+对象池保留 Actor，其关联的：
+
+- 材质。
+- 骨骼资源。
+- 特效。
+- 音效。
+- 动画。
+- 资源强引用。
+
+也可能随之保持加载。
+
+因此需要设置：
+
+- 最大容量。
+- 最小保留数量。
+- 空闲超时。
+- 关卡切换清理。
+- 低内存回收策略。
+- 按角色或玩法划分资源池。
+
+### 问题四：网络 Actor 对象池
+
+复制 Actor 还需要处理：
+
+- 网络相关性。
+- Dormancy 休眠。
+- ActorChannel。
+- NetGUID 与网络对象身份。
+- 复制属性初始状态。
+- 客户端旧状态。
+- 旧 RPC。
+- 池化对象的业务生命周期编号。
+
+网络复制 Actor 不应直接套用普通表现对象池的隐藏、显示方案。
+
+---
+
+# 十五、异步资源加载底层原理
+
+## 15.1 同步加载为什么容易卡顿
+
+例如：
+
+```cpp
+UAnimMontage* Montage =
+    LoadObject<UAnimMontage>(
+        nullptr,
+        TEXT("/Game/Combat/AM_Attack.AM_Attack")
+    );
+```
+
+资源尚未加载时，可能涉及：
+
+- 查找资源包。
+- 磁盘 IO。
+- 数据解压。
+- 加载依赖资源。
+- 创建 UObject。
+- 反序列化。
+- PostLoad。
+- 渲染资源初始化。
+
+这些工作中的必要部分会阻塞调用路径。
+
+### 动作游戏典型现象
+
+玩家第一次释放大招：
+
+- 卡顿 100 ms。
+- 后续释放正常。
+
+可能原因包括：
+
+- 动画蒙太奇首次加载。
+- 特效资源首次加载。
+- 音频资源首次加载。
+- 材质资源初始化。
+- PSO 创建。
+- Niagara 系统初始化。
+- Actor 集中生成。
+- GPU 纹理上传。
+
+因此必须通过性能工具区分具体原因。
+
+---
+
+## 15.2 硬引用与软引用
+
+### 硬引用
+
+```cpp
+UPROPERTY(EditDefaultsOnly)
+TObjectPtr<UAnimMontage> AttackMontage;
+```
+
+一般情况下，资源包的硬引用依赖会随所属资源的加载被处理。
+
+假设有一个技能配置表，包含 500 个技能，每个技能硬引用：
+
+- Montage。
+- Niagara。
+- 音效。
+- 材质。
+- 贴图。
+
+就可能形成非常庞大的资源依赖图。
+
+### 软引用
+
+```cpp
+UPROPERTY(EditDefaultsOnly)
+TSoftObjectPtr<UAnimMontage> AttackMontage;
+```
+
+软引用主要保存资源路径及相关弱访问状态，可以在需要时加载目标资源。
+
+| 类型 | 主要用途 |
+|---|---|
+| TObjectPtr | 已加载对象的强引用成员 |
+| TSoftObjectPtr | 延迟加载资源 |
+| TSoftClassPtr | 延迟加载类 |
+| FSoftObjectPath | 资源路径 |
+| TSubclassOf | 已引用的类类型约束 |
+| FPrimaryAssetId | AssetManager 资产标识 |
+
+### 高频误区
+
+```cpp
+AttackMontage.LoadSynchronous();
+```
+
+虽然声明为软引用，但这里依然执行同步加载。
+
+软引用负责解除直接硬依赖，异步加载需要使用相应的请求接口。
+
+---
+
+## 15.3 异步加载底层调用链
+
+主要源码：
+
+```text
+Engine/Private/StreamableManager.cpp
+
+Engine/Private/AssetManager.cpp
+
+CoreUObject/Private/Serialization/AsyncLoading2.cpp
+
+CoreUObject/Private/Serialization/AsyncLoading.cpp
+
+Core/Public/IO/IoDispatcher.h
+```
+
+典型 UE5 Cooked 包加载路径：
+
+```mermaid
+flowchart TD
+    A["RequestAsyncLoad"]
+    B["FStreamableManager"]
+    C["LoadPackageAsync"]
+    D["Async Package Loader"]
+    E["FAsyncPackage2 等加载任务"]
+    F["IoDispatcher / IoStore"]
+    G["读取、解压、依赖处理"]
+    H["创建对象与反序列化"]
+    I["PostLoad 与必要主线程工作"]
+    J["加载完成回调"]
+    K["后续渲染资源与实际使用准备"]
+
+    A --> B --> C --> D --> E
+    E --> F --> G --> H --> I --> J
+    I --> K
+```
+
+具体加载器根据版本、编辑器运行模式、Cook 和平台配置变化。`AsyncLoading2.cpp` 是 UE5 新加载路径的重要源码入口。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/CoreUObject/Serialization/MakeAsyncPackageLoader2?application_version=5.5\&utm_source=chatgpt.com)
+
+---
+
+## 15.4 为什么异步加载仍然可能导致游戏线程卡顿
+
+异步加载并不保证所有工作都离开游戏线程。
+
+例如：
+
+| 加载阶段 | 潜在成本 |
+|---|---|
+| 读取文件 | IO 带宽和请求等待 |
+| 解压数据 | CPU Worker 开销 |
+| 创建 UObject | 对象初始化 |
+| 反序列化 | CPU 和内存带宽 |
+| PostLoad | 默认有游戏线程执行要求 |
+| 完成回调 | 游戏线程业务逻辑 |
+| SpawnActor | 组件和世界初始化 |
+| 渲染资源创建 | RT、RHI 和 GPU 成本 |
+| PSO 创建 | 驱动与编译成本 |
+
+多数 UObject 的 `PostLoad` 默认在游戏线程执行，部分类型支持安全的异步处理。[Epic Developer Community](https://dev.epicgames.com/documentation/en-us/unreal-engine/API/Runtime/CoreUObject/UObject/PostLoad?utm_source=chatgpt.com)
+
+因此，即使磁盘 IO 已异步化，以下代码仍然可能卡顿：
+
+```cpp
+void OnAssetsLoaded()
+{
+    // 同一帧生成大量角色
+    for (int32 i = 0; i < 500; ++i)
+    {
+        SpawnEnemy();
+    }
+}
+```
+
+实际优化需要同时处理：
+
+1. 异步读取。
+2. 异步依赖加载。
+3. 控制加载完成批次。
+4. 分帧创建 Actor。
+5. 分帧注册组件。
+6. 提前准备渲染资源。
+7. PSO 预缓存。
+
+---
+
+## 15.5 FStreamableManager 示例
+
+```cpp
+#include "Engine/AssetManager.h"
+#include "Engine/StreamableManager.h"
+#include "Animation/AnimMontage.h"
+```
+
+成员变量：
+
+```cpp
+// 配置中的软引用
+UPROPERTY(EditDefaultsOnly)
+TSoftObjectPtr<UAnimMontage> SkillMontage;
+
+// 加载完成后持有资源
+UPROPERTY(Transient)
+TObjectPtr<UAnimMontage> LoadedMontage;
+
+// 异步请求句柄
+TSharedPtr<FStreamableHandle> LoadHandle;
+
+// 请求版本
+uint64 LoadVersion = 0;
+```
+
+加载代码：
+
+```cpp
+void USkillComponent::PreloadMontage()
+{
+    const uint64 Version = ++LoadVersion;
+
+    // 取消旧请求
+    if (LoadHandle.IsValid())
+    {
+        LoadHandle->CancelHandle();
+
+        LoadHandle.Reset();
+    }
+
+    LoadedMontage = nullptr;
+
+    if (SkillMontage.IsNull())
+    {
+        return;
+    }
+
+    // 已经加载则直接使用
+    if (SkillMontage.IsValid())
+    {
+        LoadedMontage = SkillMontage.Get();
+
+        return;
+    }
+
+    FStreamableManager& Streamable =
+        UAssetManager::GetStreamableManager();
+
+    LoadHandle = Streamable.RequestAsyncLoad(
+        SkillMontage.ToSoftObjectPath(),
+
+        FStreamableDelegate::CreateWeakLambda(
+            this,
+
+            [this, Version]()
+            {
+                // 避免旧请求结果覆盖新请求
+                if (Version != LoadVersion)
+                {
+                    return;
+                }
+
+                LoadedMontage = SkillMontage.Get();
+
+                if (LoadedMontage)
+                {
+                    // 标记技能动画资源准备完成
+                    OnMontageReady();
+                }
+                else
+                {
+                    // 加载失败，执行降级逻辑
+                    OnMontageLoadFailed();
+                }
+            }
+        )
+    );
+}
+```
+
+释放：
+
+```cpp
+void USkillComponent::ReleaseMontage()
+{
+    ++LoadVersion;
+
+    if (LoadHandle.IsValid())
+    {
+        LoadHandle->CancelHandle();
+
+        LoadHandle.Reset();
+    }
+
+    // 解除当前组件的强引用
+    LoadedMontage = nullptr;
+}
+```
+
+### FStreamableHandle 的作用
+
+- 查询加载状态。
+- 查询加载进度。
+- 取消请求。
+- 管理加载资源的持有关系。
+- 管理完成回调。
+- 组合多个加载请求。
+
+活动状态的 Handle 可以保持相关加载资源存活。释放 Handle 后，资源如果仍被其他系统强引用，也不会立即被回收。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/Engine/Engine/FStreamableHandle?application_version=5.5\&utm_source=chatgpt.com)
+
+---
+
+# 十六、AssetManager 商业项目资源管理
+
+## 16.1 为什么需要 AssetManager
+
+大型动作游戏通常拥有：
+
+- 数十个可操作角色。
+- 数千个技能。
+- 数万个动画资源。
+- 大量特效、音频和材质。
+- 开放世界关卡。
+- 多种玩法资源。
+
+如果每个系统自行管理资源，就容易出现：
+
+- 重复请求。
+- 资源生命周期混乱。
+- 资源长期无法释放。
+- 配置表意外加载大量资源。
+- Cook 漏资源。
+- 分包困难。
+- 资源优先级失控。
+
+AssetManager 提供主资源标识、资源分组、加载与卸载管理等能力。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/asset-management-in-unreal-engine?utm_source=chatgpt.com)
+
+---
+
+## 16.2 Primary Asset 和 Secondary Asset
+
+### Primary Asset 主资源
+
+可以通过 `FPrimaryAssetId` 进行管理的资源。
+
+例如：
+
+- 角色定义。
+- 技能定义。
+- 武器定义。
+- 关卡定义。
+- 玩法定义。
+
+### Secondary Asset 次级资源
+
+被主资源关联和加载的具体资源。
+
+例如：
+
+- Mesh。
+- Montage。
+- Niagara。
+- Texture。
+- Sound。
+- Material。
+
+```mermaid
+flowchart TD
+    A["Primary Asset<br/>角色定义"]
+    B["UI Bundle"]
+    C["Combat Bundle"]
+    D["Audio Bundle"]
+    E["头像"]
+    F["角色立绘"]
+    G["骨骼网格"]
+    H["技能动画"]
+    I["技能特效"]
+    J["角色语音"]
+
+    A --> B
+    A --> C
+    A --> D
+    B --> E
+    B --> F
+    C --> G
+    C --> H
+    C --> I
+    D --> J
+```
+
+---
+
+## 16.3 自定义角色资源
+
+```cpp
+UCLASS(BlueprintType)
+class UCharacterDefinition : public UPrimaryDataAsset
+{
+    GENERATED_BODY()
+
+public:
+
+    // 角色名称
+    UPROPERTY(EditDefaultsOnly)
+    FText CharacterName;
+
+    // UI 组
+    UPROPERTY(
+        EditDefaultsOnly,
+        meta = (AssetBundles = "UI")
+    )
+    TSoftObjectPtr<UTexture2D> Icon;
+
+    // 战斗组
+    UPROPERTY(
+        EditDefaultsOnly,
+        meta = (AssetBundles = "Combat")
+    )
+    TSoftObjectPtr<USkeletalMesh> CharacterMesh;
+
+    UPROPERTY(
+        EditDefaultsOnly,
+        meta = (AssetBundles = "Combat")
+    )
+    TArray<TSoftObjectPtr<UAnimMontage>> SkillMontages;
+
+    // 音频组
+    UPROPERTY(
+        EditDefaultsOnly,
+        meta = (AssetBundles = "Audio")
+    )
+    TArray<TSoftObjectPtr<USoundBase>> Voices;
+
+    virtual FPrimaryAssetId GetPrimaryAssetId()
+        const override
+    {
+        return FPrimaryAssetId(
+            FPrimaryAssetType(TEXT("Character")),
+            GetFName()
+        );
+    }
+};
+```
+
+还需要在 AssetManager 设置中正确配置：
+
+- Primary Asset Types to Scan。
+- 对应资产基类。
+- 扫描目录。
+- Cook Rule。
+- 必要的分包和依赖规则。
+
+---
+
+## 16.4 按资源组加载
+
+### 进入角色选择界面
+
+```cpp
+FPrimaryAssetId CharacterId(
+    FPrimaryAssetType(TEXT("Character")),
+    FName(TEXT("DA_Character_001"))
+);
+
+TArray<FName> Bundles;
+
+Bundles.Add(TEXT("UI"));
+
+UAssetManager::Get().LoadPrimaryAsset(
+    CharacterId,
+    Bundles,
+    FStreamableDelegate::CreateUObject(
+        this,
+        &UCharacterManager::OnCharacterUILoaded
+    )
+);
+```
+
+### 进入战斗
+
+```cpp
+TArray<FName> Bundles;
+
+Bundles.Add(TEXT("Combat"));
+
+Bundles.Add(TEXT("Audio"));
+
+UAssetManager::Get().LoadPrimaryAsset(
+    CharacterId,
+    Bundles,
+    FStreamableDelegate::CreateUObject(
+        this,
+        &UCharacterManager::OnCombatAssetsReady
+    )
+);
+```
+
+需要按业务需求明确维护期望的 Bundle 集合，也可以通过 `ChangeBundleStateForPrimaryAssets` 调整已经加载的资源组。
+
+### 离开玩法
+
+```cpp
+UAssetManager::Get().UnloadPrimaryAsset(
+    CharacterId
+);
+```
+
+`LoadPrimaryAsset` 会由 AssetManager 管理相应加载状态，通常需要显式卸载。如果仍有其他强引用，卸载请求也不能立即释放全部资源。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/Engine/UAssetManager/LoadPrimaryAsset?utm_source=chatgpt.com)
+
+---
+
+## 16.5 类鸣潮项目的资源加载策略
+
+| 游戏阶段 | 加载资源 |
+|---|---|
+| 游戏启动 | 基础配置、登录 UI、公共资源 |
+| 角色选择 | 角色头像、立绘、轻量展示资源 |
+| 进入关卡 | 当前队伍角色、基础动作、通用特效 |
+| 接近 Boss 区域 | Boss 模型、动画、技能表现 |
+| 进入 Boss 战 | 该阶段技能、场景效果、战斗音频 |
+| Boss 转阶段前 | 下一阶段资源 |
+| 战斗结束 | 释放不再使用的战斗资源 |
+| 切换地图 | 清理地图独占资源 |
+
+其中有三个重要预算：
+
+- 内存预算。
+- 加载时间预算。
+- IO 和 CPU 带宽预算。
+
+### 高频面试问题
+
+如何避免加载配置表时将所有技能动画和特效一起加载？
+
+标准回答：
+
+1. 配置表只保留必要数值、资源 ID 和软引用。
+2. 使用 PrimaryAssetId 管理角色、技能和玩法。
+3. 使用 AssetBundle 拆分 UI、Combat、Audio 等资源。
+4. 根据角色和关卡异步预加载。
+5. 使用 Reference Viewer、Size Map 分析意外硬引用。
+6. 配置 Cook 规则，校验软引用资源是否进入安装包。
+7. 使用统一资源管理器维护消费者及资源生命周期。
+
+---
+
+# 十七、动画系统并行与性能优化
+
+动作游戏中，动画系统往往是 CPU 性能大户。
+
+特别是存在以下功能时：
+
+- 多层状态机。
+- Montage。
+- 分层混合。
+- IK。
+- Control Rig。
+- Root Motion。
+- Motion Warping。
+- 大量骨骼。
+- 布料。
+- 物理骨骼。
+- 大量动画通知。
+
+---
+
+## 17.1 动画 Update 和 Evaluate 的区别
+
+| 阶段 | 中文 | 工作 |
+|---|---|---|
+| Update | 动画更新 | 更新时间、状态机、混合权重、转换条件 |
+| Evaluate | 动画求值 | 采样动画、混合姿态、计算骨骼变换 |
+| Completion | 动画完成处理 | 结果应用、通知、物理相关更新等 |
+
+例如：
+
+角色从 Idle 进入 Run。
+
+### Update 阶段
+
+计算：
+
+```cpp
+Speed = Velocity.Size();
+
+bShouldRun = Speed > 100.0f;
+
+BlendWeight = 0.7f;
+```
+
+### Evaluate 阶段
+
+计算：
+
+```cpp
+FinalPose = Blend(
+    IdlePose,
+    RunPose,
+    BlendWeight
+);
+```
+
+实际骨骼动画还包含局部空间变换、旋转四元数插值、曲线、属性和骨骼层级计算。
+
+---
+
+## 17.2 动画底层源码调用链
+
+主要源码：
+
+```text
+Engine/Private/Components/SkeletalMeshComponent.cpp
+
+Engine/Private/Animation/AnimInstance.cpp
+
+Engine/Private/Animation/AnimInstanceProxy.cpp
+
+Engine/Private/Animation/AnimNodeBase.cpp
+```
+
+典型执行路径：
+
+```mermaid
+flowchart TD
+    A["USkeletalMeshComponent::TickComponent"]
+    B["TickPose / TickAnimation"]
+    C["UAnimInstance::UpdateAnimation"]
+    D["准备动画输入数据"]
+    E["RefreshBoneTransforms 等求值入口"]
+    F{"满足并行条件？"}
+    G["Worker 动画更新与求值"]
+    H["游戏线程直接执行"]
+    I["完成任务"]
+    J["应用骨骼结果"]
+    K["通知与物理相关处理"]
+    L["提交渲染所需数据"]
+
+    A --> B --> C --> D
+    D --> E --> F
+    F -->|是| G --> I
+    F -->|否| H --> J
+    I --> J --> K --> L
+```
+
+建议在源码中重点查看：
+
+```cpp
+USkeletalMeshComponent::TickPose
+
+USkeletalMeshComponent::TickAnimation
+
+USkeletalMeshComponent::RefreshBoneTransforms
+
+UAnimInstance::UpdateAnimation
+
+UAnimInstance::NeedsImmediateUpdate
+
+UAnimInstance::ParallelUpdateAnimation
+
+UAnimInstance::ParallelEvaluateAnimation
+
+FAnimInstanceProxy::UpdateAnimation
+
+USkeletalMeshComponent::CompleteParallelAnimationEvaluation
+```
+
+不同配置下，动画 Update 和 Evaluate 可以分别走不同的执行路径。
+
+---
+
+## 17.3 FAnimInstanceProxy 为什么存在
+
+`UAnimInstance` 是 UObject。
+
+动画工作线程通常不适合随意访问：
+
+```cpp
+Character->GetMovementComponent();
+
+Character->GetController();
+
+Character->GetAbilitySystemComponent();
+```
+
+因此 UE 使用 `FAnimInstanceProxy` 等机制组织动画计算需要的数据。
+
+```mermaid
+flowchart TD
+    A["游戏线程 Character"]
+    B["Movement / GAS / Combat"]
+    C["准备线程安全的动画输入"]
+    D["FAnimInstanceProxy"]
+    E["Worker Thread"]
+    F["动画状态机更新"]
+    G["动画姿态求值"]
+    H["游戏线程完成处理"]
+
+    A --> C
+    B --> C
+    C --> D --> E
+    E --> F --> G --> H
+```
+
+### 设计原则
+
+游戏线程：
+
+```cpp
+// 读取角色状态
+Velocity = Character->GetVelocity();
+
+bIsFalling = MovementComponent->IsFalling();
+
+bIsAttacking = CombatComponent->IsAttacking();
+```
+
+工作线程：
+
+```cpp
+// 使用已经准备好的独立数据
+Speed = Velocity.Size2D();
+
+bShouldEnterRun =
+    Speed > 100.0f && !bIsFalling;
+```
+
+---
+
+## 17.4 NativeThreadSafeUpdateAnimation
+
+```cpp
+void UMyAnimInstance::NativeThreadSafeUpdateAnimation(
+    float DeltaSeconds)
+{
+    Super::NativeThreadSafeUpdateAnimation(
+        DeltaSeconds
+    );
+
+    // CachedVelocity 必须由线程安全的数据同步机制准备
+    Speed = CachedVelocity.Size2D();
+
+    bShouldMove =
+        Speed > 5.0f && !bCachedIsFalling;
+}
+```
+
+实际项目可以配合：
+
+- FAnimInstanceProxy。
+- Property Access。
+- Blueprint Thread Safe Update Animation。
+- 动画系统规定的同步阶段。
+
+不要简单地将原来 Game Thread 的角色访问代码复制进线程安全更新函数。
+
+---
+
+## 17.5 动画 Fast Path
+
+Fast Path：
+
+**动画蓝图快速访问路径。**
+
+例如动画图中的 Blend 节点需要一个速度变量：
+
+```cpp
+Speed
+```
+
+如果节点可以直接读取动画实例中的成员变量，就有机会使用优化访问路径。
+
+如果每个节点都需要：
+
+- 调用复杂蓝图函数。
+- 执行多个数学节点。
+- 查找 Actor。
+- 访问其他组件。
+- 执行动态类型转换。
+
+可能引入额外的 Blueprint VM 执行成本。
+
+推荐提前计算动画图需要的变量。
+
+```cpp
+// 在合适的线程安全更新阶段提前计算
+Speed = CachedVelocity.Size2D();
+
+bShouldMove = Speed > 5.0f;
+
+bIsInAir = bCachedIsFalling;
+```
+
+AnimGraph 直接读取这些变量。
+
+---
+
+## 17.6 Root Motion 为什么可能影响动画并行
+
+在动作游戏中，Root Motion 会驱动角色位移。
+
+例如本帧攻击动画提供：
+
+```text
+根骨骼位移 = 30 cm
+```
+
+CharacterMovement 需要使用这个位移执行：
+
+- 运动计算。
+- 碰撞扫掠。
+- 滑动。
+- 地面检测。
+- 网络预测。
+
+因此移动逻辑可能要求在本帧特定时间点立即获得动画更新产生的 Root Motion。
+
+此时某些动画 Update 路径必须回到游戏线程。
+
+可以重点查看：
+
+```cpp
+UAnimInstance::NeedsImmediateUpdate()
+```
+
+官方动画优化文档也指出，角色移动需要 Root Motion 时，可能无法执行并行动画更新。与此同时，部分动画求值工作仍可能具备并行条件。[Epic Developer Community](https://dev.epicgames.com/documentation/de-de/unreal-engine/animation-optimization-in-unreal-engine?utm_source=chatgpt.com)
+
+### 商业动作游戏优化思路
+
+| 对象 | 动画驱动策略 |
+|---|---|
+| 主控角色 | 保证高精度 Root Motion 和战斗表现 |
+| Boss | 保留关键技能位移和判定精度 |
+| 近战怪物 | 关键攻击保留精度 |
+| 远处怪物 | 可考虑简化移动和动画 |
+| 远景人群 | 降频、共享动画或其他表现方案 |
+
+---
+
+## 17.7 URO 动画更新频率优化
+
+URO：
+
+**Update Rate Optimization，更新频率优化。**
+
+```cpp
+Mesh->bEnableUpdateRateOptimizations = true;
+```
+
+例如：
+
+| 角色类型 | 动画更新频率示例 |
+|---|---:|
+| 主角 | 60 Hz |
+| Boss | 60 Hz |
+| 近处敌人 | 30～60 Hz |
+| 中距离敌人 | 15～30 Hz |
+| 远距离敌人 | 5～15 Hz |
+
+URO 可以通过跳过部分动画更新或求值，并结合必要的插值减少计算成本。
+
+### 为什么不能对所有角色直接降频
+
+假设武器攻击动画只持续 0.1 秒。
+
+60 Hz 下有约 6 次更新。
+
+10 Hz 下可能只有 1 次更新。
+
+如果攻击判定直接依赖武器骨骼采样，就可能发生：
+
+- 武器轨迹不连续。
+- 攻击判定遗漏。
+- 动画通知时机偏移。
+- Root Motion 表现异常。
+- 命中反馈延后。
+
+### 解决思路
+
+- 对处于攻击判定窗口的角色提高动画更新优先级。
+- 关键技能逻辑保持独立时间轴。
+- 对武器轨迹执行前后位置扫掠。
+- 必要时对曲线运动进行子步采样。
+- 使用独立的逻辑攻击形状。
+- 专用服务器根据判定需求保留必要骨骼刷新。
+
+---
+
+## 17.8 Animation Budget Allocator
+
+动画预算分配器可以根据重要性和运行时预算控制骨骼网格的动画工作量。[Epic Developer Community](https://dev.epicgames.com/documentation/en-us/unreal-engine/animation-budget-allocator-in-unreal-engine?utm_source=chatgpt.com)
+
+假设动画预算为 3 ms。
+
+当前存在：
+
+- 1 个玩家。
+- 1 个 Boss。
+- 80 个怪物。
+
+重要性可以结合：
+
+```cpp
+float Significance =
+    DistanceScore    * 0.3f +
+    ScreenSizeScore  * 0.2f +
+    CombatScore      * 0.3f +
+    TargetScore      * 0.2f;
+```
+
+重要性高的角色优先保持更新频率。
+
+推荐保护：
+
+- 主角。
+- 当前锁定目标。
+- 正在攻击玩家的怪物。
+- 处于弹反窗口的 Boss。
+- 剧情关键角色。
+
+URO 和 Animation Budget Allocator 的职责存在交集，使用预算组件时需要确认其对原有更新频率机制的接管行为。
+
+---
+
+# 十八、UE5 渲染优化底层
+
+## 18.1 渲染流程整体架构
+
+典型桌面端延迟渲染路径：
+
+```mermaid
+flowchart TD
+    A["场景可见性计算"]
+    B["Depth Prepass"]
+    C["Base Pass / GBuffer"]
+    D["Shadow Rendering"]
+    E["Deferred Lighting"]
+    F["全局光照与反射"]
+    G["Translucency"]
+    H["Post Processing"]
+    I["UI / Present"]
+
+    A --> B
+    B --> C
+    A --> D
+    C --> E
+    D --> E
+    E --> F --> G --> H --> I
+```
+
+实际 UE5 渲染图中可能存在 Nanite、Lumen、VSM、异步计算、多个视图等交叉依赖，图中展示主要功能关系。
+
+---
+
+## 18.2 DrawCall 底层原理
+
+DrawCall 是 CPU 向 GPU 提交的一次绘制操作。
+
+在 UE 的 Mesh Drawing Pipeline 中，关键类型包含：
+
+| 类型 | 作用 |
+|---|---|
+| FPrimitiveSceneProxy | 图元渲染代理 |
+| FMeshBatch | 描述网格批次 |
+| FMeshBatchElement | 批次中的绘制元素 |
+| FMeshPassProcessor | 为具体渲染 Pass 构建命令 |
+| FMeshDrawCommand | 描述 Mesh 绘制命令 |
+| FVisibleMeshDrawCommand | 可见绘制命令相关数据 |
+
+典型流程：
+
+```mermaid
+flowchart TD
+    A["FPrimitiveSceneProxy"]
+    B["FMeshBatch"]
+    C["FMeshPassProcessor"]
+    D["FMeshDrawCommand"]
+    E["可见性选择与排序"]
+    F["满足条件时合并实例"]
+    G["RHI Draw Command"]
+    H["GPU"]
+
+    A --> B --> C --> D --> E
+    E --> F --> G --> H
+```
+
+UE 可以缓存满足条件的 MeshDrawCommand，减少每帧重复构建成本，也可以在条件满足时进行动态实例合并。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/mesh-drawing-pipeline-in-unreal-engine?lang=en-US\&utm_source=chatgpt.com)
+
+---
+
+## 18.3 一个角色为什么会产生多个 DrawCall
+
+假设一个角色包含：
+
+| 网格部分 | 材质 Section 数量 |
+|---|---:|
+| 身体 | 2 |
+| 头发 | 2 |
+| 眼睛 | 1 |
+| 武器 | 2 |
+| 衣服 | 3 |
+| 总计 | 10 |
+
+假设这些 Section 都参与：
+
+- Depth Pass。
+- Base Pass。
+- Shadow Pass。
+
+粗略估计：
+
+\[
+10\times3=30
+\]
+
+如果还有：
+
+- 多级阴影。
+- 多个光源。
+- 描边。
+- 自定义深度。
+- SceneCapture。
+- 多视图绘制。
+
+实际数量可能更高。
+
+不同 Pass 的材质合并、可见性和绘制策略会使真实结果发生变化。
+
+---
+
+## 18.4 DrawCall 优化方法
+
+| 方法 | 原理 | 代价 |
+|---|---|---|
+| 合并材质 Section | 减少绘制批次 | 增加纹理管理复杂度 |
+| ISM | 同网格实例化 | 独立状态受到限制 |
+| HISM | 分层实例管理 | 树维护成本 |
+| HLOD | 远处多个对象合并为代理 | 额外资源存储 |
+| Mesh Merge | 减少独立组件和批次 | 可能降低剔除粒度 |
+| 骨骼网格合并 | 减少角色部件 | 动态换装复杂 |
+| 降低阴影投射数量 | 减少阴影绘制 | 阴影质量变化 |
+| 减少额外视图 | 避免重复场景绘制 | 影响特殊表现 |
+
+### 高频误区
+
+100 个物体使用同一个材质，是否一定只有一个 DrawCall？
+
+不能保证。
+
+还需要考虑：
+
+- Mesh 是否相同。
+- Vertex Factory 是否兼容。
+- Shader 参数绑定。
+- 渲染状态。
+- 所在 Pass。
+- 实例数据支持。
+- 绘制命令合并条件。
+
+---
+
+## 18.5 Overdraw 过度绘制
+
+动作游戏 GPU 优化中，Overdraw 非常重要。
+
+假设一个技能包含：
+
+- 火焰。
+- 烟雾。
+- 发光圆环。
+- 闪电。
+- 拖尾。
+- 冲击波。
+- 屏幕扭曲。
+
+这些效果可能覆盖同一批屏幕像素。
+
+```mermaid
+flowchart TD
+    A["屏幕像素区域"]
+    B["第一层火焰"]
+    C["第二层烟雾"]
+    D["第三层发光圆环"]
+    E["第四层冲击波"]
+    F["第五层拖尾"]
+    G["最终混合结果"]
+
+    A --> B --> C --> D --> E --> F --> G
+```
+
+以 1920 × 1080 为例。
+
+总像素数量：
+
+\[
+1920\times1080=2073600
+\]
+
+假设技能覆盖 60% 屏幕，有 8 层有效半透明绘制：
+
+\[
+2073600\times0.6\times8
+\]
+
+约为：
+
+\[
+9953280
+\]
+
+接近 1000 万次片元覆盖。
+
+这只是粗略估计，实际着色调用还与剔除、分辨率、采样和 GPU 执行方式有关。
+
+### 为什么半透明特别贵
+
+常见原因：
+
+- 大量屏幕覆盖。
+- 多层重复着色。
+- 透明混合需要读取和写回颜色。
+- 一般透明物体不写入场景深度。
+- 透明层之间难以依赖普通深度写入实现有效互相剔除。
+- 复杂的材质、噪声、折射和场景纹理采样。
+
+半透明仍可能利用已有的不透明深度剔除被遮挡片元。
+
+---
+
+## 18.6 Niagara 技能特效优化
+
+### CPU 侧
+
+- 减少 Niagara Component 数量。
+- 减少独立系统实例。
+- 合并能够共享的 Emitter。
+- 控制 Spawn Burst。
+- 复用 Niagara Component。
+- 合理设置 Fixed Bounds。
+- 使用 Effect Type 的距离和预算剔除。
+- 降低无关特效更新频率。
+
+### GPU 侧
+
+- 控制粒子数量。
+- 控制粒子屏幕面积。
+- 缩小透明贴图中的无效区域。
+- 降低材质纹理采样数量。
+- 减少复杂噪声计算。
+- 控制折射和场景颜色采样。
+- 限制粒子灯光。
+- 对远处效果使用低成本版本。
+
+Niagara 的 GPU 模拟依然保留部分 CPU 侧系统和发射器管理成本，所以切换 GPU 粒子后仍需检查 CPU 及 GPU 两侧。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/scalability-and-best-practices-for-niagara?lang=en-US\&utm_source=chatgpt.com)
+
+---
+
+# 十九、RDG 渲染依赖图
+
+## 19.1 RDG 是什么
+
+RDG：
+
+**Render Dependency Graph，渲染依赖图。**
+
+UE5 渲染系统中非常重要的底层架构。
+
+核心作用：
+
+- 管理渲染 Pass。
+- 管理资源读取和写入关系。
+- 推导资源生命周期。
+- 管理资源状态转换。
+- 插入必要 GPU Barrier。
+- 剔除无用 Pass。
+- 支持临时资源内存复用。
+- 为并行和异步计算提供组织基础。
+
+官方 RDG 文档介绍了基于图的资源管理以及生命周期不重叠的临时资源内存复用。[Epic Developer Community](https://dev.epicgames.com/documentation/en-us/unreal-engine/render-dependency-graph-in-unreal-engine?utm_source=chatgpt.com)
+
+---
+
+## 19.2 RDG 如何确定执行依赖
+
+假设有以下 Pass。
+
+```mermaid
+flowchart TD
+    A["Depth Pass"]
+    B["Base Pass"]
+    C["SSAO"]
+    D["Shadow Pass"]
+    E["Lighting Pass"]
+    F["Bloom"]
+    G["Tone Mapping"]
+    H["最终画面"]
+
+    A --> B
+    A --> C
+    B --> E
+    C --> E
+    D --> E
+    E --> F
+    E --> G
+    F --> G
+    G --> H
+```
+
+例如：
+
+- Lighting 读取 GBuffer。
+- SSAO 读取 Depth。
+- Tone Mapping 读取场景颜色和 Bloom。
+
+RDG 根据 Pass 参数中的资源访问声明，建立相关的依赖和资源转换。
+
+---
+
+## 19.3 RDG 内存复用
+
+假设存在以下临时渲染目标：
+
+| 资源 | 生命周期 | 大小 |
+|---|---|---:|
+| Texture A | Pass 1～3 | 32 MB |
+| Texture B | Pass 4～6 | 32 MB |
+| Texture C | Pass 2～5 | 16 MB |
+
+全部独立分配：
+
+\[
+32+32+16=80MB
+\]
+
+如果 A 和 B 生命周期不重叠，并且资源布局和平台支持复用：
+
+\[
+32+16=48MB
+\]
+
+理论节省 32 MB。
+
+这属于资源别名复用，也称为 Aliasing。
+
+实际能否复用受平台能力、资源兼容性、队列依赖和 RDG 临时分配器策略影响。
+
+---
+
+## 19.4 RDG C++ 示例
+
+```cpp
+// GraphBuilder 表示当前渲染依赖图
+FRDGTextureDesc TextureDesc =
+    FRDGTextureDesc::Create2D(
+        FIntPoint(1024, 1024),
+        PF_FloatRGBA,
+        FClearValueBinding::Black,
+        TexCreate_ShaderResource |
+        TexCreate_RenderTargetable
+    );
+
+// 创建图内临时纹理
+FRDGTextureRef TempTexture =
+    GraphBuilder.CreateTexture(
+        TextureDesc,
+        TEXT("CombatEffectTexture")
+    );
+
+// 添加清理 Pass
+AddClearRenderTargetPass(
+    GraphBuilder,
+    TempTexture,
+    FLinearColor::Black
+);
+```
+
+后续其他 Pass 需要通过 RDG 参数声明读取该纹理。
+
+如果该纹理最终没有被任何有效输出使用，相应的纯中间 Pass 可能会被 RDG 剔除。
+
+### 高频面试问题
+
+为什么不能直接将 FRDGTextureRef 缓存到下一帧使用？
+
+因为它通常只在当前渲染图生命周期内有效。
+
+若要跨帧保存资源，需要使用支持持久生命周期的外部资源，配合资源提取和重新注册等机制。
+
+---
+
+# 二十、PSO 与首次释放技能卡顿
+
+这是目前 UE5 商业项目中非常重要的性能问题。
+
+## 20.1 PSO 是什么
+
+PSO：
+
+**Pipeline State Object，管线状态对象。**
+
+一个图形 PSO 通常包含或关联：
+
+- 顶点着色器 VS。
+- 像素着色器 PS。
+- 顶点输入布局。
+- 混合状态。
+- 深度模板状态。
+- 光栅化状态。
+- RenderTarget 格式。
+- 深度缓冲格式。
+- 采样数量。
+- 其他管线相关状态。
+
+```mermaid
+flowchart TD
+    A["Vertex Shader"]
+    B["Pixel Shader"]
+    C["Blend State"]
+    D["Depth Stencil State"]
+    E["Rasterizer State"]
+    F["Render Target 格式"]
+    G["Vertex Declaration"]
+    H["Graphics PSO"]
+    I["驱动创建底层管线"]
+    J["GPU 使用"]
+
+    A --> H
+    B --> H
+    C --> H
+    D --> H
+    E --> H
+    F --> H
+    G --> H
+    H --> I --> J
+```
+
+---
+
+## 20.2 为什么 Shader 已经 Cook，仍然会卡顿
+
+Shader Cook 阶段可以将 Shader 编译为目标平台使用的中间代码或目标代码。
+
+但是运行时使用 DirectX 12、Vulkan 等接口时，仍可能需要创建具体的图形管线。
+
+例如同一个材质：
+
+| 使用场景 | 状态 |
+|---|---|
+| 普通角色 | Base Pass |
+| 阴影 | Shadow Pass |
+| 描边 | Custom Depth |
+| 半透明 | Translucency |
+| 不同 Mesh | 不同 Vertex Factory |
+| 不同渲染目标 | 不同 RT Format |
+
+即使 Shader 程序已有编译结果，完整 PSO 仍可能存在不同组合。
+
+图形驱动可能需要进一步进行硬件相关的编译和优化。
+
+---
+
+## 20.3 PSO 底层源码调用链
+
+重点源码：
+
+```text
+Runtime/RHI/Private/PipelineStateCache.cpp
+
+Runtime/RHI/Private/PipelineFileCache.cpp
+
+Runtime/RenderCore/Private/ShaderPipelineCache.cpp
+
+Runtime/Renderer/Private/MeshPassProcessor.cpp
+
+Runtime/RHI/Public/PipelineStateCache.h
+```
+
+重点关注：
+
+```cpp
+FGraphicsPipelineStateInitializer
+
+PipelineStateCache::GetAndOrCreateGraphicsPipelineState
+
+FShaderPipelineCache
+
+FPipelineFileCache
+
+UPrimitiveComponent::PrecachePSOs
+```
+
+简化流程：
+
+```mermaid
+flowchart TD
+    A["准备绘制 Mesh"]
+    B["构建 PSO Initializer"]
+    C{"管线缓存命中？"}
+    D["复用已有 PSO"]
+    E["创建新的 PSO"]
+    F["图形驱动编译与优化"]
+    G["缓存编译结果"]
+    H["使用管线绘制"]
+
+    A --> B --> C
+    C -->|是| D --> H
+    C -->|否| E --> F --> G --> H
+```
+
+如果绘制时马上需要一个尚未创建完成的 PSO，就可能发生严重同步等待。
+
+---
+
+## 20.4 首次释放大招为什么卡顿
+
+假设某角色第一次释放大招时：
+
+| 工作 | 假设耗时 |
+|---|---:|
+| 加载动画 | 8 ms |
+| Niagara 初始化 | 6 ms |
+| 加载音效 | 4 ms |
+| 创建相关 Actor | 5 ms |
+| PSO 创建 | 60 ms |
+| GPU 资源上传 | 8 ms |
+
+这些工作可能并行，也可能串行或相互等待。
+
+如果 PSO 创建位于关键路径，就可能直接产生几十毫秒的卡顿。
+
+第二次释放大招：
+
+- 资源仍然驻留内存。
+- Niagara 相关数据已初始化。
+- PSO 缓存已经存在。
+- 驱动缓存已经建立。
+
+因此第二次释放可能正常。
+
+---
+
+## 20.5 UE5 的 PSO 优化方案
+
+### 方案一：Bundled PSO Cache
+
+传统的 PSO 收集方式。
+
+大致流程：
+
+1. 运行游戏。
+2. 遍历场景和角色。
+3. 播放各个技能。
+4. 收集实际使用的 PSO。
+5. 合并和转化缓存数据。
+6. 随游戏发布。
+7. 启动或加载时提前编译。
+
+优点：
+
+- 能够覆盖测试期间实际使用的管线。
+- 适合预先已知且相对固定的内容。
+
+缺点：
+
+- 容易漏收集。
+- 版本修改后需要维护。
+- 角色组合数量巨大。
+- 开放世界完整遍历困难。
+
+### 方案二：PSO Precaching
+
+引擎在相关资源或组件加载时，根据材质、Vertex Factory 和可能使用的 Mesh Pass 等信息，提前收集并编译候选 PSO。
+
+```mermaid
+flowchart TD
+    A["加载 Mesh 与材质"]
+    B["组件 PostLoad 等入口"]
+    C["收集可能使用的 PSO"]
+    D["加入异步预编译队列"]
+    E["驱动完成编译"]
+    F["缓存可用结果"]
+    G["实际绘制"]
+    H{"需要的 PSO 已准备完成？"}
+    I["正常绘制"]
+    J["等待、延迟显示或降级"]
+
+    A --> B --> C --> D --> E --> F
+    G --> H
+    F --> H
+    H -->|是| I
+    H -->|否| J
+```
+
+相关功能依赖平台支持，部分渲染组合仍可能出现遗漏或编译不及时。[Epic Developer Community](https://dev.epicgames.com/documentation/en-us/unreal-engine/pso-precaching-for-unreal-engine?utm_source=chatgpt.com)
+
+---
+
+## 20.6 PSO 调试命令
+
+适用于支持对应功能的 UE5 版本和测试构建。
+
+```ini
+[ConsoleVariables]
+
+; 启用 PSO 预缓存
+r.PSOPrecaching=1
+
+; 开启详细验证
+r.PSOPrecache.Validation=2
+```
+
+游戏运行时：
+
+```text
+stat PSOPrecache
+```
+
+重点关注：
+
+| 指标 | 含义 |
+|---|---|
+| Hit | 需要使用时已经预缓存 |
+| Missed | 应该预缓存但没有收集到 |
+| Too Late | 已提交预缓存请求，但使用时还没完成 |
+| Untracked | 当前验证系统没有覆盖的类型 |
+
+### Missed 和 Too Late 的区别
+
+**Missed**
+
+可能原因：
+
+- 特殊材质逻辑。
+- 自定义 Vertex Factory。
+- 自定义 Mesh Pass。
+- 运行时动态创建了未覆盖的管线组合。
+- 渲染目标状态不一致。
+
+**Too Late**
+
+可能原因：
+
+- 资源预加载时间太晚。
+- 技能刚加载完就立即使用。
+- 编译队列积压。
+- CPU 性能不足。
+- 同时预编译过多资源。
+
+两者优化方向不同。
+
+### 冷缓存测试
+
+在支持的 PC 测试环境下，可以使用启动参数：
+
+```text
+-clearPSODriverCache
+```
+
+用于模拟首次运行或驱动缓存失效后的体验。
+
+官方建议结合 `stat PSOPrecache`、详细验证和 Unreal Insights 检查预缓存遗漏及延迟。[Epic Developer Community](https://dev.epicgames.com/documentation/en-us/unreal-engine/pso-precaching-for-unreal-engine?utm_source=chatgpt.com)
+
+---
+
+## 20.7 如何判断 PSO 预编译是否完成
+
+```cpp
+#include "ShaderPipelineCache.h"
+
+const uint32 Remaining =
+    FShaderPipelineCache::NumPrecompilesRemaining();
+
+if (Remaining == 0)
+{
+    // 当前已提交的相关预编译任务已经完成
+}
+```
+
+这只能表达当前已提交的相关预编译请求状态。
+
+如果某些角色、技能、材质或组件还没有加载，它们未来需要的 PSO 也可能尚未被收集。
+
+大型项目通常采用：
+
+- 启动阶段准备通用 PSO。
+- 角色选择阶段准备角色 PSO。
+- Loading 界面准备当前关卡 PSO。
+- Boss 战前准备技能 PSO。
+- 为重要任务设置优先级。
+- 设置加载界面最大等待时间。
+- 对无法及时完成的表现采用降级策略。
+
+---
+
+# 二十一、Unreal Insights 性能分析实战
+
+这一章非常重要。
+
+**中高级客户端工程师需要能够通过性能数据证明瓶颈发生在哪里，并验证优化是否有效。**
+
+---
+
+## 21.1 常用性能命令
+
+| 命令 | 作用 |
+|---|---|
+| stat unit | 查看 Frame、Game、Draw、GPU、RHIT |
+| stat unitgraph | 查看各线程耗时曲线 |
+| stat game | 查看游戏逻辑分类 |
+| stat gpu | 查看 GPU 相关统计 |
+| stat scenerendering | 查看场景渲染统计 |
+| stat rhi | 查看 RHI 相关统计 |
+| stat anim | 查看动画相关统计 |
+| stat memory | 查看内存 |
+| stat streaming | 查看纹理流送 |
+| stat Niagara | 查看 Niagara 相关统计 |
+| stat PSOPrecache | 查看 PSO 预缓存统计 |
+| profilegpu | 分析 GPU 帧，具体输出取决于版本 |
+| memreport -full | 输出详细内存报告 |
+| obj list | 查看 UObject 统计 |
+| dumpticks | 查看注册 Tick 情况 |
+
+具体命令可用性受到版本、平台、构建配置以及 Stats 编译开关影响。
+
+---
+
+## 21.2 stat unit 如何判断性能瓶颈
+
+例如：
+
+### 情况一
+
+```text
+Frame    24.0 ms
+Game     23.0 ms
+Draw      8.0 ms
+RHIT      5.0 ms
+GPU      10.0 ms
+```
+
+初步判断：Game Thread 相关瓶颈。
+
+下一步检查：
+
+- Actor Tick。
+- AI。
+- 角色移动。
+- 碰撞查询。
+- 蓝图。
+- GAS。
+- 动画完成工作。
+- 同步加载。
+- 等待任务。
+
+### 情况二
+
+```text
+Frame    25.0 ms
+Game      8.0 ms
+Draw     24.0 ms
+RHIT     11.0 ms
+GPU      13.0 ms
+```
+
+初步判断：Render Thread 相关瓶颈。
+
+下一步检查：
+
+- 图元数量。
+- DrawCall。
+- 动态 Mesh。
+- 渲染状态重建。
+- 可见性。
+- 场景捕获。
+- 渲染命令构建。
+- 等待其他线程。
+
+### 情况三
+
+```text
+Frame    30.0 ms
+Game     10.0 ms
+Draw      9.0 ms
+RHIT      7.0 ms
+GPU      29.0 ms
+```
+
+初步判断：GPU 瓶颈。
+
+下一步检查：
+
+- Shadows。
+- Translucency。
+- Base Pass。
+- Lumen。
+- Nanite。
+- Post Processing。
+- Niagara。
+- 分辨率。
+
+### 情况四
+
+```text
+Frame    33.3 ms
+Game     31.0 ms
+Draw     29.0 ms
+RHIT     25.0 ms
+GPU      32.0 ms
+```
+
+不能直接判断四个模块都需要优化。
+
+可能 GPU 已经成为主要限制，CPU 线程也受到流水线反压。
+
+也可能是：
+
+- 30 FPS 帧率限制。
+- VSync。
+- Present 等待。
+- 多阶段同步。
+
+此时需要进入 Unreal Insights 查看各线程具体执行和等待区间。
+
+`stat unit` 中的 Game、Draw、GPU 和 RHIT 是初步定位性能问题的重要指标。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/stat-commands-in-unreal-engine?utm_source=chatgpt.com)
+
+---
+
+## 21.3 Unreal Insights 采集方式
+
+建议使用 Development 打包版本，在目标硬件上采集具有代表性的运行数据。
+
+### CPU 和任务分析
+
+```text
+MyGame.exe -trace=default,task -statnamedevents
+```
+
+### 资源加载分析
+
+```text
+MyGame.exe -trace=default,loadtime,file
+```
+
+### 内存分析
+
+```text
+MyGame.exe -trace=default,memory,metadata,assetmetadata
+```
+
+### 指定 Trace Server
+
+```text
+MyGame.exe -trace=default,task -tracehost=127.0.0.1
+```
+
+Trace Channel 具体支持情况可以通过当前引擎版本的 Trace Reference 确认。
+
+Task Graph Insights 需要任务跟踪数据，Memory Insights 则应尽量从进程启动时开始采集分配记录。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/task-graph-insights-in-unreal-engine-5?utm_source=chatgpt.com)
+
+为了降低采集干扰，实际排查时建议按问题分别开启需要的 Trace Channel。
+
+---
+
+## 21.4 Unreal Insights 核心功能
+
+| 模块 | 用途 |
+|---|---|
+| Timing Insights | CPU、GPU 时间线 |
+| Task Graph Insights | 任务依赖、调度、关键路径 |
+| Memory Insights | 内存分配、释放、泄漏 |
+| Asset Loading Insights | 资源加载时间和依赖 |
+| Animation Insights | 动画更新、姿态和相关事件 |
+| Networking Insights | 网络包、复制和数据量 |
+| RDG Insights | 渲染图、Pass 和资源关系 |
+
+---
+
+## 21.5 自定义性能埋点
+
+大型项目如果没有业务埋点，性能分析容易只能看到一大段 `TickComponent`。
+
+### CPU Scope
+
+```cpp
+#include "ProfilingDebugging/CpuProfilerTrace.h"
+
+void UCombatComponent::UpdateCombat(float DeltaTime)
+{
+    TRACE_CPUPROFILER_EVENT_SCOPE(Combat_Update);
+
+    UpdateTarget();
+
+    UpdateSkill();
+
+    UpdateHitDetection();
+}
+```
+
+进一步细分：
+
+```cpp
+void UCombatComponent::UpdateCombat(float DeltaTime)
+{
+    TRACE_CPUPROFILER_EVENT_SCOPE(Combat_Update);
+
+    {
+        TRACE_CPUPROFILER_EVENT_SCOPE(
+            Combat_TargetSelection
+        );
+
+        UpdateTarget();
+    }
+
+    {
+        TRACE_CPUPROFILER_EVENT_SCOPE(
+            Combat_SkillUpdate
+        );
+
+        UpdateSkill();
+    }
+
+    {
+        TRACE_CPUPROFILER_EVENT_SCOPE(
+            Combat_HitDetection
+        );
+
+        UpdateHitDetection();
+    }
+}
+```
+
+这样就可以在 Insights 中看到不同模块的独立耗时。
+
+### Bookmark 书签
+
+```cpp
+#include "ProfilingDebugging/MiscTrace.h"
+
+void UCombatComponent::PlayUltimateSkill(
+    int32 SkillId)
+{
+    TRACE_BOOKMARK(
+        TEXT("UltimateSkill Start ID=%d"),
+        SkillId
+    );
+
+    ActivateUltimateSkill(SkillId);
+}
+```
+
+用于记录重要业务事件：
+
+- Boss 转阶段。
+- 技能释放。
+- 角色切换。
+- 怪物生成。
+- 加载开始。
+- 加载结束。
+- 进入战斗。
+
+---
+
+## 21.6 Inclusive Time 与 Exclusive Time
+
+假设 Insights 显示以下调用关系。
+
+```mermaid
+flowchart TD
+    A["CombatUpdate 10 ms"]
+    B["UpdateAI 4 ms"]
+    C["UpdateSkill 3 ms"]
+    D["UpdateUI 2 ms"]
+    E["CombatUpdate 自身 1 ms"]
+
+    A --> B
+    A --> C
+    A --> D
+    A --> E
+```
+
+| 函数 | Inclusive Time | Exclusive Time |
+|---|---:|---:|
+| CombatUpdate | 10 ms | 1 ms |
+| UpdateAI | 4 ms | 4 ms |
+| UpdateSkill | 3 ms | 3 ms |
+| UpdateUI | 2 ms | 2 ms |
+
+Inclusive Time：
+
+包含当前事件及其嵌套子事件的时间。
+
+Exclusive Time：
+
+扣除嵌套子事件后的自身时间。
+
+如果只观察 `CombatUpdate` 的 10 ms，可能会错误地将优化重点放在外层函数。
+
+---
+
+## 21.7 如何分析线程等待
+
+假设看到：
+
+```text
+GameThread                    20 ms
+
+CombatLogic                    4 ms
+
+CharacterMovement              3 ms
+
+WaitUntilTasksComplete        10 ms
+
+Other                          3 ms
+```
+
+真正的问题可能出现在工作线程上。
+
+```mermaid
+flowchart TD
+    A["Game Thread 提交动画任务"]
+    B["Worker 等待调度"]
+    C["Worker 执行动画任务"]
+    D["Game Thread 执行其他逻辑"]
+    E["Game Thread 需要动画结果"]
+    F["等待任务完成"]
+    G["任务完成"]
+    H["继续游戏逻辑"]
+
+    A --> B --> C --> G
+    A --> D --> E --> F
+    G --> H
+    F --> H
+```
+
+需要检查：
+
+1. 哪个任务尚未完成。
+2. 任务何时被创建。
+3. 任务何时满足依赖。
+4. 任务何时真正开始执行。
+5. 是否存在长任务占用工作线程。
+6. 是否由于依赖链过长。
+7. 是否过早读取异步结果。
+
+### 关键路径 Critical Path
+
+假设有三个独立任务：
+
+| 任务 | 执行耗时 |
+|---|---:|
+| A | 5 ms |
+| B | 8 ms |
+| C | 3 ms |
+
+任务 D 需要等待 A、B、C 全部完成。
+
+如果三个任务同时开始：
+
+\[
+T_{Wait}=\max(5,8,3)=8ms
+\]
+
+将 A 从 5 ms 优化到 2 ms：
+
+最终等待仍然为 8 ms。
+
+将 B 从 8 ms 优化到 4 ms：
+
+最终等待变为：
+
+\[
+\max(5,4,3)=5ms
+\]
+
+减少 3 ms。
+
+这就是为什么性能优化要找关键路径。
+
+Unreal Insights 的 Task Graph Insights 支持显示任务依赖和相关关键路径。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/task-graph-insights-in-unreal-engine-5?utm_source=chatgpt.com)
+
+---
+
+## 21.8 Memory Insights 如何查内存泄漏
+
+假设玩家反复进入副本。
+
+| 阶段 | 内存占用示例 |
+|---|---:|
+| 初始大厅 | 2.0 GB |
+| 第一次进入副本 | 3.0 GB |
+| 第一次退出副本 | 2.3 GB |
+| 第二次退出副本 | 2.6 GB |
+| 第三次退出副本 | 2.9 GB |
+
+排查步骤：
+
+1. 记录初始大厅稳定时间点 A。
+2. 进入副本。
+3. 退出副本。
+4. 等待异步加载、GC 和资源清理稳定。
+5. 记录时间点 B。
+6. 使用 Growth 查询分析 A 到 B 之间新增且仍存活的分配。
+7. 按调用栈、资源类型、分配大小分类。
+8. 查找多次循环后持续增长的分配栈。
+
+Memory Insights 支持 Active Alloc、Growth、Decline 等查询方式。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/memory-insights-in-unreal-engine?lang=en-US\&utm_source=chatgpt.com)
+
+### 常见原因
+
+- AssetManager 没有卸载资源。
+- StreamableHandle 长期持有资源。
+- GameInstance 强引用关卡对象。
+- 对象池没有容量限制。
+- 静态容器未清理。
+- 异步任务闭包长期保存数据。
+- 非 UObject 的 C++ 内存泄漏。
+- 自定义资源没有释放。
+- 纹理或渲染缓存增长。
+
+还要区分：
+
+- 实际活跃分配。
+- 分配器保留内存。
+- 系统工作集。
+- GPU 显存。
+- 合理的首次加载缓存。
+
+退出关卡后进程内存没有立即下降，并不足以证明存在内存泄漏。
+
+---
+
+# 二十二、商业项目性能优化案例
+
+下面介绍两个有公开技术资料支持的案例，以及四个面向动作客户端的工程模拟案例。
+
+## 案例一：《漫威争锋》多人技能特效优化
+
+这是非常适合动作游戏客户端面试的真实案例。
+
+开发团队公开介绍了一个压测方法：
+
+**让 12 个相同英雄同时释放技能。**
+
+通过这种方式放大单个英雄技能的性能问题。
+
+团队观察到：
+
+- 部分逻辑问题表现为短时间性能尖峰，影响低帧表现。
+- 部分渲染问题表现为持续高负载，影响平均帧率。
+
+对应措施包括：
+
+- Shader Complexity 分析。
+- 根据屏幕覆盖面积调整 LOD。
+- 对低画质配置分级控制 Emitter。
+- 优化 Niagara 系统。
+- 控制复杂材质成本。
+
+此外，团队在大规模场景破坏中，将部分次级碎片转移到 Niagara 表现和 GPU 距离场碰撞。公开案例中，同等规模建筑倒塌的相关物理开销从 CPU 峰值 10.4 ms 调整为 GPU 侧约 0.2 ms。这是特定子系统在不同处理器上的测量结果，不能直接推导整帧提升 10.2 ms。[Unreal Engine](https://www.unrealengine.com/developer-interviews/unreal-engine-powers-marvel-rivals-to-create-a-new-multiverse-of-marvel-heroes?utm_source=chatgpt.com)
+
+### 如何应用到类鸣潮游戏
+
+构建以下自动化压测场景：
+
+| 场景 | 验证目标 |
+|---|---|
+| 4 个相同角色同时释放大招 | 极端技能叠加 |
+| 4 个不同角色同时释放技能 | 资源组合与材质切换 |
+| 100 个怪物同时受击 | 伤害、受击、特效生成 |
+| Boss 同时释放范围技能 | GPU 半透明与碰撞 |
+| 连续切换角色 | 资源加载和生命周期 |
+| 镜头贴近技能中心 | 最大屏幕 Overdraw |
+| 冷启动第一次释放大招 | PSO 和首次资源初始化 |
+
+相同角色压测能快速暴露单项极端问题，混合角色压测则用于补充资源组合和系统交互风险。
+
+---
+
+## 案例二：《堡垒之夜》PSO 预缓存
+
+Epic 公开的技术文章介绍过：
+
+- 一场 Battle Royale 比赛可能预编译约 30000 个 PSO。
+- 实际使用约 10000 个。
+- 完整的潜在管线组合可以达到数百万。
+- 在驱动缓存为空时，文中测试场景进入比赛的加载时间可能额外增加约 20～30 秒。[Unreal Engine](https://www.unrealengine.com/tech-blog/game-engines-and-shader-stuttering-unreal-engines-solution-to-the-problem?utm_source=chatgpt.com)
+
+### 这个案例说明什么
+
+第一，完整编译所有可能的 PSO 成本非常高。
+
+第二，预缓存需要在多个指标之间权衡：
+
+- 首次运行加载时间。
+- 游戏过程中卡顿次数。
+- 编译内存。
+- CPU 占用。
+- 实际使用覆盖率。
+
+第三，性能测试必须包含冷启动。
+
+如果工程师每天都使用同一台开发机测试，由于驱动缓存已经建立，可能根本看不到新玩家第一次进入游戏时的卡顿。
+
+---
+
+## 案例三：100 个怪物同屏，游戏线程超过预算
+
+以下为模拟项目数据。
+
+### 优化前
+
+| 模块 | 耗时 |
+|---|---:|
+| AI 决策 | 6.0 ms |
+| 动画 GT 工作 | 5.5 ms |
+| 碰撞与移动 | 4.0 ms |
+| 战斗系统 | 3.0 ms |
+| 其他 | 4.5 ms |
+| 合计 | 23.0 ms |
+
+### 优化方案
+
+#### AI
+
+- 根据重要性分级。
+- 降低远处 AI 决策频率。
+- 分帧执行感知查询。
+- 使用空间网格筛选候选目标。
+
+#### 动画
+
+- 减少 AnimBP EventGraph。
+- 使用线程安全更新。
+- 开启动画预算管理。
+- 降低远处骨骼、IK 和曲线复杂度。
+- 减少不必要的物理骨骼同步。
+
+#### 碰撞
+
+- 关闭远处怪物的无关碰撞通道。
+- 简化碰撞体。
+- 减少每帧重复 Sweep。
+- 合并相同空间查询结果。
+
+#### 战斗
+
+- 使用集中式管理。
+- 高频数值计算使用连续结构体。
+- 减少临时 UObject。
+- 使用对象池管理表现。
+
+### 假设优化后
+
+| 模块 | 优化前 | 优化后 |
+|---|---:|---:|
+| AI | 6.0 ms | 1.8 ms |
+| 动画 | 5.5 ms | 2.2 ms |
+| 移动与碰撞 | 4.0 ms | 2.5 ms |
+| 战斗 | 3.0 ms | 1.5 ms |
+| 其他 | 4.5 ms | 4.5 ms |
+| 合计 | 23.0 ms | 12.5 ms |
+
+如果 GPU 此时为 18 ms，整体仍无法稳定达到 60 FPS，还需要继续优化 GPU。
+
+---
+
+## 案例四：首次释放技能出现 120 ms 卡顿
+
+### 排查流程
+
+```mermaid
+flowchart TD
+    A["第一次释放技能卡顿"]
+    B["Insights 定位长帧"]
+    C{"出现同步资源加载？"}
+    D["检查硬引用和 LoadSynchronous"]
+    E{"出现 PSO 编译或等待？"}
+    F["检查 Missed 与 Too Late"]
+    G{"出现大量对象创建？"}
+    H["对象池与分帧初始化"]
+    I{"出现 GPU 长帧？"}
+    J["分析特效与资源上传"]
+    K["检查其他任务与同步"]
+
+    A --> B --> C
+    C -->|是| D
+    C -->|否| E
+    E -->|是| F
+    E -->|否| G
+    G -->|是| H
+    G -->|否| I
+    I -->|是| J
+    I -->|否| K
+```
+
+实际可能同时存在多种瓶颈，每修复一项后都应重新采集。
+
+### 项目优化方案
+
+在角色进入队伍时：
+
+- 加载技能定义。
+- 加载常用 Montage。
+- 加载通用 Niagara 特效。
+- 提前触发相关 PSO 预缓存。
+- 创建少量常用对象池。
+
+进入 Boss 战前：
+
+- 加载大招资源。
+- 加载 Boss 阶段资源。
+- 确认关键资源与预编译状态。
+- 分帧准备高成本实例。
+
+释放技能时：
+
+- 使用已加载资源。
+- 使用对象池。
+- 避免同步等待加载。
+- 缺失非关键表现资源时使用降级方案。
+
+---
+
+## 案例五：战斗每隔一段时间卡顿
+
+假设每隔约 30 秒存在一次 60 ms 的长帧。
+
+Insights 显示：
+
+```text
+CollectGarbage                42 ms
+部分对象销毁                   8 ms
+其他游戏逻辑                  10 ms
+```
+
+进一步统计：
+
+- 每秒创建大量伤害临时对象。
+- 每次命中生成新的 Actor。
+- 技能上下文使用大量临时 UObject。
+- 战斗 UI 高频创建和销毁。
+- 多个管理器保存超大引用数组。
+
+### 优化措施
+
+1. 临时伤害数据改为结构体。
+2. 表现 Actor 采用对象池。
+3. 飘字 UI 复用。
+4. 减少不必要的 UObject 数量。
+5. 清除过期引用。
+6. 限制对象池长期持有的资源。
+7. 根据项目版本评估增量 GC。
+8. 在合适的加载和场景切换阶段安排必要的清理。
+
+不能只把 GC 间隔从 30 秒改成 300 秒。
+
+这样可能让单次回收规模和内存峰值进一步增大。
+
+---
+
+## 案例六：角色进入城市后 GPU 帧时间达到 28 ms
+
+假设 GPU 分析结果：
+
+| Pass | 耗时 |
+|---|---:|
+| Depth | 1.5 ms |
+| Base Pass | 4.0 ms |
+| VSM | 8.0 ms |
+| Lumen | 5.0 ms |
+| Translucency | 4.0 ms |
+| Post Processing | 3.5 ms |
+| 其他 | 2.0 ms |
+| 合计 | 28.0 ms |
+
+优先排查 VSM 和 Lumen。
+
+### VSM 优化
+
+- 检查动态阴影灯光数量。
+- 检查大型动态投影物。
+- 检查 WPO 导致的阴影缓存页失效。
+- 控制角色阴影复杂度。
+- 减少无意义的小物件投影。
+- 设置合理阴影距离。
+- 降低远处阴影分辨率。
+- 检查光源和物体 Bounds。
+
+### Lumen 优化
+
+- 按平台选择合适质量等级。
+- 控制追踪距离。
+- 控制高成本反射材质。
+- 评估硬件光追和软件光追的实际成本。
+- 减少不必要的高质量实时反射。
+- 结合场景类型调整光照方案。
+
+Epic 在《堡垒之夜》第四章的技术文章中介绍过，为达到 60 FPS 目标，团队将太阳阴影的有效目标分辨率调整到此前演示约一半，并针对阴影缓存无法有效复用的情况进行优化。[Unreal Engine](https://www.unrealengine.com/tech-blog/virtual-shadow-maps-in-fortnite-battle-royale-chapter-4?lang=en-US\&utm_source=chatgpt.com)
+
+---
+
+# 二十三、商业项目性能测试体系
+
+## 23.1 为什么不能只看平均 FPS
+
+假设一款游戏运行 10 秒。
+
+大部分帧维持 60 FPS，但每秒都会出现一次 100 ms 卡顿。
+
+平均 FPS 可能看起来仍然可以接受，玩家却能明显感知到操作停顿。
+
+商业项目应该关注：
+
+| 指标 | 含义 |
+|---|---|
+| Average FPS | 平均帧率 |
+| Average Frame Time | 平均帧时间 |
+| P95 Frame Time | 95% 的帧不超过该耗时 |
+| P99 Frame Time | 99% 的帧不超过该耗时 |
+| P99.9 Frame Time | 更极端的长帧情况 |
+| 1% Low FPS | 低帧表现，定义需统一 |
+| Hitch Count | 超过阈值的卡顿次数 |
+| Peak Memory | 峰值内存 |
+| Loading Time | 加载耗时 |
+| PSO Miss Count | PSO 未命中情况 |
+
+例如 60 FPS 项目可以设置一套示例验收目标：
+
+| 指标 | 示例要求 |
+|---|---:|
+| 平均帧时间 | ≤ 16.67 ms |
+| P95 | ≤ 18 ms |
+| P99 | ≤ 22 ms |
+| 超过 50 ms 长帧 | 战斗期间尽可能为 0 |
+| 内存 | 不超过设备预算 |
+| 连续副本切换 | 无持续性内存增长 |
+
+实际标准取决于平台和游戏体验目标。
+
+---
+
+## 23.2 CPU 和 GPU 瓶颈如何快速区分
+
+一个实用方法是临时降低内部渲染分辨率。
+
+```text
+r.ScreenPercentage 50
+```
+
+假设结果如下：
+
+| 配置 | 帧时间 |
+|---|---:|
+| 100% | 28 ms |
+| 50% | 15 ms |
+
+说明存在明显的分辨率相关 GPU 成本。
+
+如果：
+
+| 配置 | 帧时间 |
+|---|---:|
+| 100% | 28 ms |
+| 50% | 27 ms |
+
+可能存在：
+
+- Game Thread 瓶颈。
+- Render Thread 瓶颈。
+- 几何处理瓶颈。
+- 阴影等不随主分辨率同比变化的 GPU 成本。
+- 帧率限制。
+- 同步等待。
+
+降低分辨率属于辅助排查方法，最终仍要结合各阶段时间线。
+
+---
+
+## 23.3 性能优化的完整流程
+
+```mermaid
+flowchart TD
+    A["确定目标设备与帧率"]
+    B["建立可重复压测场景"]
+    C["采集性能基线"]
+    D["定位 GT / RT / RHI / GPU"]
+    E["分析关键路径与业务根因"]
+    F["实施优化"]
+    G["使用相同条件重新测试"]
+    H{"达到性能和质量要求？"}
+    I["纳入自动化性能回归"]
+    J["继续定位其他瓶颈"]
+
+    A --> B --> C --> D --> E --> F --> G --> H
+    H -->|是| I
+    H -->|否| J --> D
+```
+
+控制变量包括：
+
+- 相同设备。
+- 相同画质。
+- 相同分辨率。
+- 相同地图。
+- 相同相机轨迹。
+- 相同怪物数量。
+- 相同技能释放序列。
+- 一致的冷缓存或热缓存条件。
+- 移动端一致的温度和功耗状态。
+
+---
+
+# 二十四、高频面试题及详细答案
+
+以下 25 道题建议重点掌握。
+
+---
+
+## 面试题 1：UE 一帧是如何执行的？
+
+**参考回答：**
+
+UE 从 `FEngineLoop::Tick` 进入每帧主循环，通过 `UGameEngine::Tick` 更新当前世界。
+
+`UWorld::Tick` 负责组织游戏逻辑、网络处理、TickGroup、物理和其他世界更新。
+
+Actor 和 Component 通过 TickFunction 注册到 Tick 调度系统，由任务系统根据 TickGroup 和前置依赖执行。
+
+游戏线程将渲染所需的数据通过渲染代理和命令队列提交给渲染线程。
+
+渲染线程组织可见性、渲染 Pass 和绘制命令，RHI 层完成图形命令翻译与提交，最后由 GPU 执行。
+
+各阶段可以流水线并行，同时通过任务依赖、Fence 和帧同步机制保证执行顺序与生命周期安全。
+
+---
+
+## 面试题 2：Game Thread、Render Thread、RHI Thread 和 GPU 的区别？
+
+**参考回答：**
+
+Game Thread 负责游戏世界和业务逻辑。
+
+Render Thread 负责场景渲染数据、可见性和渲染命令组织。
+
+RHI Thread 负责将平台无关的渲染命令转换为底层图形 API 工作并提交。
+
+GPU 负责真正的并行图形和计算任务。
+
+现代 UE5 还会使用多个 Worker 并行处理可见性、渲染命令构建和后端翻译等任务。
+
+### 追问：Render Thread 高是否代表 GPU 一定高？
+
+不一定。
+
+大量小物体可能造成 Render Thread 的绘制命令管理开销很高，但每个物体占据的屏幕像素很少，GPU 压力可能并不大。
+
+反过来，一个覆盖全屏的复杂后处理，即使只有很少的 DrawCall，也可能让 GPU 成为瓶颈。
+
+---
+
+## 面试题 3：Game Thread 和 GPU 都耗时 10 ms，最终是 20 ms 吗？
+
+**参考回答：**
+
+在能够充分并行的流水线中，稳态帧间隔可能接近 10 ms。
+
+但单帧从游戏逻辑开始到 GPU 绘制完成的延迟可能接近 20 ms 或更长。
+
+实际帧时间需要结合线程同步、GPU 队列和 Present 等情况判断。
+
+---
+
+## 面试题 4：为什么渲染线程不能直接访问 Actor？
+
+**参考回答：**
+
+因为 Actor 属于游戏线程管理的对象，渲染线程执行相对具有延迟。
+
+当渲染线程访问 Actor 时，游戏线程可能已经修改或者销毁该 Actor。
+
+UE 通过 FPrimitiveSceneProxy、渲染命令、独立数据副本和资源生命周期同步，减少跨线程共享可变数据。
+
+### 追问：使用 TWeakObjectPtr 能否解决？
+
+只能帮助识别部分对象生命周期问题。
+
+即使对象仍然有效，工作线程或渲染线程与游戏线程读写同一数据时，仍可能存在数据竞争。
+
+---
+
+## 面试题 5：TaskGraph 和 UE Tasks 有什么区别？
+
+**参考回答：**
+
+TaskGraph 是 UE 原有的任务图调度接口，常通过 TGraphTask、FGraphEventRef 和 NamedThreads 表达任务与依赖。
+
+UE Tasks 提供 Launch、FTask、TTask、Prerequisites、嵌套任务等更加现代的任务组合接口。
+
+两套接口共享底层调度器和工作线程。
+
+对于需要明确切回 Game Thread 的逻辑，可以结合 NamedThreads 或 AsyncTask。
+
+---
+
+## 面试题 6：如何设计线程安全的异步战斗计算？
+
+**参考回答：**
+
+使用三个阶段。
+
+1. 游戏线程收集必要数据，生成只读快照。
+2. 工作线程执行纯数学或数据计算。
+3. 游戏线程校验结果并应用到 Actor、GAS 和其他游戏对象。
+
+同时需要考虑：
+
+- 数据生命周期。
+- 对象销毁。
+- 任务完成顺序。
+- 对象池复用。
+- 世界切换。
+- 请求版本。
+- 结果延迟。
+
+例如攻击伤害涉及服务器权威、技能取消和历史状态时，还需要校验战斗事件所属的逻辑时间。
+
+---
+
+## 面试题 7：工作线程能不能访问 UObject？
+
+**参考回答：**
+
+要根据对象类型和具体接口判断。
+
+普通游戏业务中的 UObject、Actor、Component 及其可变状态通常没有任意线程访问保证。
+
+引擎内部部分异步加载、动画、渲染和特定线程安全接口具有专门的生命周期和同步机制。
+
+一般游戏业务推荐在游戏线程准备数据快照，由工作线程计算，再回到游戏线程应用结果。
+
+只读访问也需要保证对象存活，并且不存在其他线程并发修改。
+
+---
+
+## 面试题 8：如何避免多线程死锁？
+
+**参考回答：**
+
+主要措施包括：
+
+- 多把锁采用固定获取顺序。
+- 减少锁的范围。
+- 避免持锁执行外部回调。
+- 避免持锁等待异步任务。
+- 使用任务前置依赖表达执行顺序。
+- 降低跨线程同步等待。
+- 避免游戏线程等待一个必须回到游戏线程才能完成的任务。
+
+典型死锁：
+
+```mermaid
+flowchart TD
+    A["游戏线程等待 Worker 完成"]
+    B["Worker 等待游戏线程回调"]
+    C["游戏线程无法处理回调"]
+
+    A --> B --> C --> A
+```
+
+---
+
+## 面试题 9：为什么开启多线程后性能反而下降？
+
+**参考回答：**
+
+可能原因：
+
+- 任务粒度太小。
+- 任务创建成本高。
+- 数据复制成本高。
+- 工作线程频繁加锁。
+- 主线程立即等待结果。
+- 伪共享。
+- CPU 缓存命中率下降。
+- 内存带宽饱和。
+- 工作线程与动画、物理等引擎任务争用 CPU。
+
+我会通过 Insights 分析任务的创建、调度、执行和等待时间，确认是否真正缩短关键路径。
+
+---
+
+## 面试题 10：UE Tick 系统底层如何实现？
+
+**参考回答：**
+
+UE 使用 FTickFunction 描述 Tick 任务，包括 TickGroup、EndTickGroup、TickInterval、前置依赖和执行线程等信息。
+
+Actor 与 Component 分别拥有相应的 TickFunction。
+
+FTickTaskManager 在每帧组织需要执行的 Tick，建立依赖并通过任务系统调度。
+
+不同 TickGroup 对执行阶段进行约束，前置依赖则用于控制具体任务之间的先后关系。
+
+### 追问：设置 bRunOnAnyThread 就能安全并行吗？
+
+不能。
+
+它只表示该 Tick 被允许在其他线程执行。
+
+开发者仍需保证 Tick 内部访问的数据、调用的函数和依赖关系满足线程安全要求。
+
+---
+
+## 面试题 11：1000 个 Actor 每帧 Tick 如何优化？
+
+**参考回答：**
+
+首先通过 Insights 和 Tick 统计确认成本分布。
+
+然后分层处理：
+
+1. 关闭无需每帧更新的 Actor 和组件 Tick。
+2. 使用事件驱动替换状态轮询。
+3. 对非关键逻辑降低更新频率。
+4. 根据距离、可见性、战斗重要性分级。
+5. 分帧执行低优先级工作。
+6. 将同类对象集中管理。
+7. 使用连续内存批量计算。
+8. 对独立计算进行并行处理。
+9. 极大规模场景考虑 MassEntity 或其他数据导向架构。
+
+同时要保证核心战斗逻辑、角色移动和攻击判定精度。
+
+---
+
+## 面试题 12：NewObject 和 SpawnActor 有什么区别？
+
+**参考回答：**
+
+NewObject 用于创建普通 UObject 实例，涉及 UObject 分配、类型注册、构造、默认数据初始化等。
+
+SpawnActor 在此基础上还需要进行世界关联、Actor 初始化、组件注册、Construction Script、物理和渲染状态创建，并在满足条件时进入 BeginPlay。
+
+因此 SpawnActor 通常有更大的初始化成本。
+
+Actor 应使用引擎支持的 Actor 生成流程创建。
+
+---
+
+## 面试题 13：UE 反射机制是如何实现的？
+
+**参考回答：**
+
+UHT 在 C++ 编译之前解析 UCLASS、USTRUCT、UPROPERTY 和 UFUNCTION 等声明，生成对应注册代码。
+
+运行时通过 UClass、FProperty、UFunction 等结构保存类、属性和函数信息。
+
+属性系统可以根据类型与成员偏移访问数据。
+
+函数反射调用可以通过 ProcessEvent、UFunction 和 FFrame 等机制进入原生函数或蓝图虚拟机。
+
+反射系统是蓝图、序列化、编辑器属性、部分网络复制和 GC 引用描述的重要基础。
+
+---
+
+## 面试题 14：UE GC 如何判断对象是否应该回收？
+
+**参考回答：**
+
+GC 从根集合及引擎保留的有效引用出发，遍历反射系统和自定义引用收集机制能够识别的引用关系。
+
+可以到达的对象被保留。
+
+不可达对象进入相应销毁流程，包括 BeginDestroy、完成状态检查、FinishDestroy 和最终内存释放。
+
+这种机制能够处理不可达对象之间的循环引用。
+
+---
+
+## 面试题 15：UPROPERTY 为什么可以防止对象被 GC？
+
+**参考回答：**
+
+UPROPERTY 使成员进入 UE 反射和对象引用描述系统。
+
+当持有该属性的 UObject 本身可达时，GC 可以沿着这个强引用继续遍历到目标对象。
+
+如果持有者自身已经不可达，整个对象集合仍然可能一起被回收。
+
+同时弱引用和软引用即使声明为 UPROPERTY，也不会自动变成保持目标存活的强引用。
+
+---
+
+## 面试题 16：如何优化 GC 卡顿？
+
+**参考回答：**
+
+先用 Insights 判断瓶颈发生在可达性分析、不可达对象收集还是对象销毁阶段。
+
+然后分别优化：
+
+- 减少临时 UObject。
+- 普通数据优先采用结构体。
+- 对高频创建对象进行合理池化。
+- 降低大型引用数组规模。
+- 清理无效强引用。
+- 对适用对象评估 GC Cluster。
+- 减少 BeginDestroy 中的昂贵操作。
+- 在合适生命周期阶段安排回收。
+- 根据版本和线程安全情况评估增量 GC。
+
+需要同时监控 GC 时间、内存峰值和对象数量。
+
+---
+
+## 面试题 17：TWeakObjectPtr 如何防止悬空指针？
+
+**参考回答：**
+
+它通过对象索引和对象序列号等信息定位并校验全局对象管理结构中的目标。
+
+当对象销毁后，即使原来的索引被其他对象复用，序列号也能够区分新旧对象。
+
+因此可以判断之前引用的对象是否仍然有效。
+
+对于对象池，原对象可能没有销毁，因此还需要业务层的复用代数。
+
+---
+
+## 面试题 18：UE 内存分配器如何提高小块内存分配效率？
+
+**参考回答：**
+
+以 Binned 分配器为例，它会根据申请大小映射到合适的大小桶。
+
+小块内存可以从线程本地缓存、共享空闲块池或预先申请的内存页中取得。
+
+这样可以减少频繁向操作系统请求内存的成本，降低锁竞争。
+
+对应的代价包括内部碎片、缓存保留和额外管理开销。
+
+---
+
+## 面试题 19：为什么对象池不一定能提高性能？
+
+**参考回答：**
+
+对象池可以减少初始化、销毁和 GC 开销，但是也会保留内存，增加对象状态重置、生命周期管理和资源持有成本。
+
+如果对象创建成本很低、使用频率不高，池化的维护成本可能超过收益。
+
+对于 Actor 必须考虑：
+
+- Tick。
+- 碰撞。
+- Timer。
+- Delegate。
+- 附着关系。
+- 网络复制。
+- 异步任务。
+- GAS 效果。
+- 资源引用。
+
+对象池应该具有容量限制和清理策略，并通过实际压测验证收益。
+
+---
+
+## 面试题 20：异步加载为什么还会造成卡顿？
+
+**参考回答：**
+
+异步加载能够将部分 IO、解压、资源依赖处理和反序列化工作移出游戏线程。
+
+但资源的 PostLoad、部分 UObject 初始化、完成回调、Actor 生成、组件注册、渲染状态创建以及 PSO 创建仍可能产生主线程或渲染流水线成本。
+
+因此需要配合提前请求、加载优先级、分帧初始化、对象池和 PSO 预缓存。
+
+---
+
+## 面试题 21：AssetManager 与 StreamableManager 有什么区别？
+
+**参考回答：**
+
+StreamableManager 提供以资源路径为基础的异步加载和 Handle 管理能力。
+
+AssetManager 在此基础上增加：
+
+- PrimaryAssetId。
+- 资源类型管理。
+- AssetBundle。
+- 扫描规则。
+- Cook 和 Chunk 管理。
+- 主资源加载和卸载状态。
+
+小规模按路径加载可以直接使用 StreamableManager。
+
+大型项目可以围绕 AssetManager 设计按角色、关卡和玩法划分的资源生命周期。
+
+---
+
+## 面试题 22：UE 动画如何实现多线程？
+
+**参考回答：**
+
+动画系统将数据准备、动画更新、姿态求值和结果应用划分为不同阶段。
+
+游戏线程准备必要的角色和组件数据。
+
+在满足并行条件后，动画系统通过 FAnimInstanceProxy 等机制，在工作线程执行状态机更新、动画采样、混合和姿态求值。
+
+最终在游戏线程完成必要的结果交换、通知、物理和其他处理。
+
+Root Motion、非线程安全逻辑、过早读取结果等因素可能影响并行程度。
+
+---
+
+## 面试题 23：DrawCall 和三角形数量哪个更重要？
+
+**参考回答：**
+
+取决于实际瓶颈。
+
+DrawCall 过多通常增加 CPU 渲染命令组织和图形提交成本。
+
+三角形数量过多可能增加 GPU 顶点处理、几何处理和光栅化成本。
+
+如果存在大量覆盖屏幕的半透明技能，像素着色和 Overdraw 还可能成为主要 GPU 瓶颈。
+
+因此需要结合 Render Thread、RHI Thread、GPU Pass 时间和实际场景进行判断。
+
+---
+
+## 面试题 24：第一次释放技能卡顿，第二次正常，如何优化？
+
+**参考回答：**
+
+首先使用 Unreal Insights 和业务 Bookmark 定位技能释放对应的长帧。
+
+重点排查：
+
+1. 同步资源加载。
+2. 资源 PostLoad。
+3. Niagara 初始化。
+4. Actor 和组件批量创建。
+5. PSO 编译或等待。
+6. GPU 资源上传。
+7. 特效本身的 GPU 高负载。
+
+根据结果分别使用：
+
+- 软引用和异步预加载。
+- AssetBundle 资源管理。
+- 分帧初始化。
+- 对象池。
+- PSO Precaching。
+- 必要的 Bundled PSO Cache。
+- 技能特效 LOD。
+
+最后用冷缓存环境重新测试，确保首次运行体验得到改善。
+
+---
+
+## 面试题 25：如果让你负责一个 UE5 商业动作游戏的整体性能优化，你会怎么做？
+
+这是一道非常典型的高级岗位综合面试题。
+
+**建议采用下面的回答结构。**
+
+### 第一步：确定性能目标
+
+根据目标平台、画质和帧率制定预算。
+
+例如：
+
+- PC 60 FPS。
+- 移动端 30 或 60 FPS。
+- 主机 60 FPS。
+- 指定内存峰值。
+- 指定加载时间。
+- 指定长帧数量。
+
+### 第二步：建立性能基线
+
+建立可以重复执行的场景：
+
+- 开放世界高速移动。
+- 多人 Boss 战。
+- 大量怪物。
+- 多角色同时释放技能。
+- 首次进入关卡。
+- 冷缓存首次释放大招。
+
+### 第三步：定位瓶颈
+
+先通过：
+
+```text
+stat unit
+stat unitgraph
+stat gpu
+stat game
+```
+
+确定 GT、RT、RHI 或 GPU 的主要压力。
+
+再通过：
+
+- Timing Insights。
+- Task Graph Insights。
+- Memory Insights。
+- Asset Loading Insights。
+- GPU Profiler。
+
+定位到具体调用链和资源。
+
+### 第四步：针对性优化
+
+| 瓶颈 | 优化方向 |
+|---|---|
+| GT | Tick、AI、GAS、碰撞、蓝图 |
+| Worker | 任务粒度、依赖、负载均衡 |
+| RT | 图元、DrawCall、渲染状态 |
+| RHI | 命令提交、PSO、资源创建 |
+| GPU | 阴影、半透明、光照、分辨率 |
+| GC | 对象数量、引用图、销毁成本 |
+| 内存 | 资源生命周期、分配热点 |
+| 加载 | 软引用、异步、分帧初始化 |
+| 动画 | 并行、URO、动画预算、LOD |
+| 首次卡顿 | PSO、资源预热、实例复用 |
+
+### 第五步：验证并建立回归机制
+
+使用相同测试条件对比：
+
+- 平均帧时间。
+- P95、P99。
+- 长帧数量。
+- CPU 与 GPU 关键路径。
+- 峰值内存。
+- 资源加载时间。
+- 视觉效果变化。
+- 战斗逻辑正确性。
+
+最终将核心场景纳入持续性能回归。
+
+---
+
+# 二十五、建议重点阅读的 UE5 源码
+
+如果你要准备中高级动作游戏客户端岗位，建议按照以下优先级阅读源码。
+
+| 优先级 | 源码文件 | 重点内容 |
+|---|---|---|
+| 1 | LaunchEngineLoop.cpp | 引擎主循环与帧同步 |
+| 2 | LevelTick.cpp | UWorld::Tick |
+| 3 | TickTaskManager.cpp | Tick 调度与依赖 |
+| 4 | TaskGraph.cpp | 任务图执行 |
+| 5 | Scheduler.cpp | Worker 调度 |
+| 6 | UObjectGlobals.cpp | UObject 创建 |
+| 7 | UObjectArray.cpp | 全局对象管理 |
+| 8 | GarbageCollection.cpp | GC 可达性与清理 |
+| 9 | ScriptCore.cpp | ProcessEvent、蓝图执行 |
+| 10 | Class.cpp | UClass、UFunction |
+| 11 | MallocBinned2.cpp | 内存分桶与缓存 |
+| 12 | StreamableManager.cpp | 异步请求管理 |
+| 13 | AssetManager.cpp | 主资源管理 |
+| 14 | AsyncLoading2.cpp | UE5 异步加载 |
+| 15 | SkeletalMeshComponent.cpp | 动画更新和求值 |
+| 16 | AnimInstance.cpp | 动画线程调度 |
+| 17 | AnimInstanceProxy.cpp | 动画代理 |
+| 18 | SceneRendering.cpp | 渲染场景组织 |
+| 19 | MeshPassProcessor.cpp | Mesh 绘制命令 |
+| 20 | RenderGraphBuilder.cpp | RDG 构建与执行 |
+| 21 | RHICommandList.cpp | RHI 命令列表 |
+| 22 | PipelineStateCache.cpp | PSO 管理 |
+| 23 | ShaderPipelineCache.cpp | PSO 预编译 |
+
+---
+
+# 二十六、面试复习优先级总结
+
+结合中高级 UE5 动作游戏客户端岗位，我建议将这些知识进一步划分为三个层次。
+
+## 第一梯队：必须能够深入讲解
+
+1. UE 一帧的完整执行流程。
+2. GT、RT、RHI、GPU 的区别与同步。
+3. TaskGraph 和 UE Tasks 调度原理。
+4. 多线程安全和异步任务生命周期。
+5. TickGroup、Tick 依赖与优化。
+6. UObject 创建和 GC 底层机制。
+7. 软引用、异步加载和 AssetManager。
+8. 动画并行更新与求值。
+9. Unreal Insights 性能分析。
+10. 首次技能卡顿与 PSO。
+
+## 第二梯队：能够结合项目回答
+
+1. 对象池生命周期和网络复用问题。
+2. 大量怪物同屏优化。
+3. 大规模投射物数据管理。
+4. 动画 URO 与预算控制。
+5. DrawCall 和 Overdraw 优化。
+6. Niagara 技能特效优化。
+7. 内存泄漏排查。
+8. GC 周期性尖峰优化。
+9. 渲染资源生命周期。
+10. 性能预算与自动化压测。
+
+## 第三梯队：高级岗位加分项
+
+1. Task Scheduler 底层工作窃取与任务依赖。
+2. CPU Cache、伪共享和内存顺序。
+3. Binned 分配器内部实现。
+4. GC Schema、Cluster 和增量写屏障。
+5. FMeshDrawCommand 缓存机制。
+6. RDG 资源别名复用与 Barrier。
+7. RHI 并行翻译和 GPU 队列同步。
+8. PSO 收集与预缓存源码。
+9. ECS 与数据导向的战斗系统。
+10. 商业项目引擎源码定制和性能回归体系。
+
+**对于动作游戏客户端岗位，最有区分度的能力，是能够从一次具体的战斗卡顿出发，沿着游戏逻辑、任务依赖、动画更新、资源加载、渲染提交和 GPU 执行逐层找到根因，同时保证优化后的攻击判定、角色移动、网络预测和操作手感仍然正确。**
