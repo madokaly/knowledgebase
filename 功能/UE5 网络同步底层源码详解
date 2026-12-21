@@ -1,0 +1,5539 @@
+# UE5 网络同步底层源码详解
+
+以《鸣潮》这类多人联机动作游戏为背景，假设玩家 A 和玩家 B 正在组队挑战 Boss，玩家 A 执行了一次冲刺、普通攻击、完美闪避。
+
+这个过程中需要解决一系列问题。
+
+- 玩家按下移动键后，为什么不需要等待服务器回复就能移动？
+- 客户端预测位置是 10 米，服务器计算结果是 9.5 米，如何纠正？
+- 网络延迟 100 ms 时，为什么其他玩家移动仍然比较流畅？
+- 客户端看到自己已经闪避，服务器却判定受到伤害，如何解决？
+- GAS 技能预测成功后，如何避免重复扣除体力？
+- 客户端攻击命中，但服务器收到消息时怪物已经离开，如何判定？
+- 丢包、乱序、网络抖动时，如何保证战斗状态一致？
+
+下面从引擎底层一路讲到商业动作游戏的战斗同步设计。
+
+**本文主要以 UE5.5～5.6 的传统复制系统、ACharacter、CharacterMovementComponent 和 GAS 为分析基础。** Iris、Replication Graph 会单独说明。源码调用链保留关键函数，部分代码经过教学化简，实际工程应以对应引擎分支为准。涉及商业游戏的部分属于架构设计推演，不代表《鸣潮》的内部实现。
+
+## 配套实验与源码
+
+我准备了两份配套资料。
+
+| 文件 | 内容 |
+|---|---|
+| UE5-Network-Lab.html[UE5-Network-Lab.html](sandbox:/workspace/scratch/ffbb060e00d2/UE5-Network-Lab.html) | 可交互示意图，逐步观察服务器纠正、SavedMove 重放、网络延迟和历史命中回溯 |
+| UE5-Network-Examples.zip[UE5-Network-Examples.zip](sandbox:/workspace/scratch/ffbb060e00d2/UE5-Network-Examples.zip) | UE5 自定义冲刺移动组件、SavedMove 扩展、独立 C++17 预测重放与历史碰撞实验、中文说明 |
+
+独立 C++ 实验已经编译并运行通过。交互图的计算逻辑通过了 575 组延迟组合检查。当前环境没有可用的 UE 编译环境和浏览器程序，因此 UE 组件尚未进行引擎编译，交互图也未进行浏览器排版验收。
+
+---
+
+# 一、UE5 网络同步整体架构
+
+## 1.1 核心知识体系
+
+建议按照以下顺序学习。
+
+| 模块 | 核心知识 | 面试重要程度 |
+|---|---|---|
+| 网络架构 | Server、Client、Authority、Proxy | ★★★★★ |
+| 网络底层 | NetDriver、NetConnection、Channel | ★★★★★ |
+| 数据同步 | RPC、属性复制、OnRep | ★★★★★ |
+| 网络序列化 | NetSerialize、NetGUID、FastArray | ★★★★ |
+| 角色移动 | CharacterMovementComponent | ★★★★★ |
+| 移动预测 | SavedMove、ServerMovePacked | ★★★★★ |
+| 服务器纠正 | ACK、Correction、Replay | ★★★★★ |
+| 网络平滑 | 插值、外推、Mesh 平滑 | ★★★★★ |
+| GAS 预测 | PredictionKey、PredictionWindow | ★★★★★ |
+| 战斗同步 | 攻击、伤害、闪避、弹反 | ★★★★★ |
+| 延迟补偿 | 历史快照、碰撞回溯 | ★★★★★ |
+| 网络优化 | Relevancy、Dormancy、Replication Graph | ★★★★ |
+| 弱网处理 | 丢包、乱序、抖动、重连 | ★★★★ |
+| 性能分析 | Networking Insights、Network Emulation | ★★★★ |
+
+---
+
+## 1.2 UE5 使用什么同步方式？
+
+UE5 常规多人游戏主要采用以下组合。
+
+- **Server Authority，服务器权威**
+- **State Synchronization，状态同步**
+- **Client-side Prediction，客户端预测**
+- **Server Reconciliation，服务器校正与客户端重放**
+- **Network Smoothing，网络平滑**
+
+多人动作游戏还会根据玩法额外加入延迟补偿、历史回溯和技能预测。
+
+```mermaid
+flowchart TB
+    A["玩家 A 客户端"] -->|"移动输入、技能请求"| S["权威服务器"]
+    B["玩家 B 客户端"] -->|"移动输入、技能请求"| S
+
+    S --> M["移动模拟与校验"]
+    S --> G["技能合法性检查"]
+    S --> H["命中与伤害结算"]
+    S --> AI["Boss AI"]
+
+    M --> R["权威游戏状态"]
+    G --> R
+    H --> R
+    AI --> R
+
+    R -->|"属性复制、RPC、移动纠正"| A
+    R -->|"属性复制、RPC、移动纠正"| B
+```
+
+例如玩家 A 使用技能攻击 Boss。
+
+| 逻辑 | 客户端 | 服务器 |
+|---|---|---|
+| 输入检测 | 执行 | 接收请求 |
+| 技能动画 | 可以提前播放 | 维护权威技能状态 |
+| 位移 | 本地预测 | 重算与校验 |
+| 技能消耗 | 可以预测 | 最终确认 |
+| 攻击特效 | 可以预测 | 通知相关客户端 |
+| 命中检测 | 可以提前检测 | 最终判定 |
+| Boss 血量 | 显示权威结果 | 修改 |
+| Boss 死亡 | 表现 | 最终决定 |
+| 掉落奖励 | 显示 | 最终决定 |
+
+基本原则是：
+
+**客户端负责即时响应，服务器负责最终可信结果。**
+
+---
+
+# 二、Authority、AutonomousProxy、SimulatedProxy
+
+这是理解 UE 网络同步的前提。
+
+## 2.1 ENetRole 网络角色
+
+```cpp
+enum ENetRole
+{
+    ROLE_None,
+
+    ROLE_SimulatedProxy,   // 模拟代理
+
+    ROLE_AutonomousProxy,  // 自主代理
+
+    ROLE_Authority,        // 权威角色
+
+    ROLE_MAX
+};
+```
+
+假设存在两个玩家和一个 Boss。
+
+| Actor | 服务器 | 客户端 A | 客户端 B |
+|---|---|---|---|
+| 玩家 A | Authority | AutonomousProxy | SimulatedProxy |
+| 玩家 B | Authority | SimulatedProxy | AutonomousProxy |
+| Boss | Authority | SimulatedProxy | SimulatedProxy |
+
+```mermaid
+flowchart TB
+    subgraph S["Dedicated Server 专用服务器"]
+        SA["玩家 A<br/>Authority"]
+        SB["玩家 B<br/>Authority"]
+        SM["Boss<br/>Authority"]
+    end
+
+    subgraph A["客户端 A"]
+        AA["玩家 A<br/>AutonomousProxy"]
+        AB["玩家 B<br/>SimulatedProxy"]
+        AM["Boss<br/>SimulatedProxy"]
+    end
+
+    subgraph B["客户端 B"]
+        BA["玩家 A<br/>SimulatedProxy"]
+        BB["玩家 B<br/>AutonomousProxy"]
+        BM["Boss<br/>SimulatedProxy"]
+    end
+
+    AA -->|"移动请求"| SA
+    BB -->|"移动请求"| SB
+
+    SA --> BA
+    SB --> AB
+    SM --> AM
+    SM --> BM
+```
+
+### Authority，权威角色
+
+通常负责最终游戏逻辑。
+
+```cpp
+if (HasAuthority())
+{
+    // 服务器执行伤害结算
+    ApplyDamageToTarget();
+
+    // 服务器决定掉落奖励
+    GenerateReward();
+}
+```
+
+注意，`HasAuthority()` 判断当前 Actor 是否具有权威角色。客户端本地创建且不复制的 Actor 也可能拥有 Authority。
+
+判断当前是否运行在客户端，可以使用：
+
+```cpp
+if (GetNetMode() == NM_Client)
+{
+    // 当前世界为客户端
+}
+```
+
+### AutonomousProxy，自主代理
+
+通常是客户端自己控制的角色。
+
+```cpp
+if (GetLocalRole() == ROLE_AutonomousProxy)
+{
+    // 本地移动预测
+    // 保存 SavedMove
+    // 发送移动请求
+}
+```
+
+### SimulatedProxy，模拟代理
+
+其他玩家和服务器控制的怪物通常属于这一类。
+
+```cpp
+if (GetLocalRole() == ROLE_SimulatedProxy)
+{
+    // 接收服务器移动状态
+    // 模拟移动
+    // 网络平滑
+}
+```
+
+---
+
+## 2.2 HasAuthority 与 IsLocallyControlled 区别
+
+| 函数 | 判断内容 |
+|---|---|
+| `HasAuthority()` | 当前 Actor 是否拥有权威 |
+| `IsLocallyControlled()` | 当前 Pawn 是否由本机控制 |
+| `GetLocalRole()` | 本地网络角色 |
+| `GetRemoteRole()` | 远端网络角色 |
+| `GetNetMode()` | 当前世界的网络运行模式 |
+
+例如 Listen Server，监听服务器中的房主角色。
+
+```cpp
+HasAuthority()       == true
+IsLocallyControlled() == true
+```
+
+两个条件可以同时成立。
+
+因此动作游戏里经常这样划分。
+
+```cpp
+if (IsLocallyControlled())
+{
+    // 本地相机
+    // 输入处理
+    // 本地准星
+    // 本地震屏
+}
+
+if (HasAuthority())
+{
+    // 最终伤害
+    // 技能合法性
+    // 战斗状态修改
+}
+```
+
+---
+
+# 三、NetDriver 网络驱动底层原理
+
+## 3.1 网络核心类关系
+
+```mermaid
+flowchart TB
+    W["UWorld<br/>游戏世界"]
+    D["UNetDriver<br/>网络驱动"]
+    IP["UIpNetDriver<br/>IP 网络实现"]
+
+    C1["UNetConnection<br/>客户端 A 的连接"]
+    C2["UNetConnection<br/>客户端 B 的连接"]
+
+    AC1["UActorChannel<br/>玩家 A"]
+    AC2["UActorChannel<br/>Boss"]
+    CC["UControlChannel<br/>控制消息"]
+
+    OR["FObjectReplicator<br/>对象复制器"]
+    RL["FRepLayout<br/>属性复制布局"]
+
+    W --> D
+    D --> IP
+    IP --> C1
+    IP --> C2
+    C1 --> AC1
+    C1 --> AC2
+    C1 --> CC
+    AC2 --> OR
+    OR --> RL
+```
+
+| 类型 | 中文含义 | 核心职责 |
+|---|---|---|
+| `UNetDriver` | 网络驱动 | 管理网络连接、复制调度、RPC 分发 |
+| `UIpNetDriver` | IP 网络驱动 | IP Socket 收发 |
+| `UNetConnection` | 网络连接 | 管理与一个远端之间的通信 |
+| `UChannel` | 网络通道 | 管理一类逻辑通信 |
+| `UActorChannel` | Actor 通道 | 管理 Actor 和子对象的网络复制 |
+| `FObjectReplicator` | 对象复制器 | 属性复制、RPC 处理 |
+| `FRepLayout` | 复制布局 | 描述属性如何比较和序列化 |
+| `UPackageMapClient` | 对象映射 | 对象引用与网络 ID 转换 |
+
+传统系统中，ActorChannel 管理 Actor 的网络生命周期，具体属性和 RPC 的复制由对象复制器等模块协作完成。[Epic Developer Community](https://dev.epicgames.com/documentation/en-us/unreal-engine/API/Runtime/Engine/Engine/UActorChannel?application_version=5.5\&utm_source=chatgpt.com)
+
+---
+
+## 3.2 重点源码文件
+
+以下路径主要相对于 `Engine/Source/Runtime/Engine/`。
+
+| 文件 | 重点内容 |
+|---|---|
+| `Private/NetDriver.cpp` | 网络驱动、复制调度 |
+| `Private/NetConnection.cpp` | 连接、数据包收发 |
+| `Private/DataChannel.cpp` | Channel、ActorChannel |
+| `Private/DataReplication.cpp` | FObjectReplicator |
+| `Private/RepLayout.cpp` | 属性比较、变化列表 |
+| `Private/PackageMapClient.cpp` | NetGUID、对象映射 |
+| `Private/ActorReplication.cpp` | Actor 复制相关逻辑 |
+| `Private/Character.cpp` | Character 网络 RPC |
+| `Private/Components/CharacterMovementComponent.cpp` | 移动预测、纠正、平滑 |
+| `Classes/GameFramework/CharacterMovementReplication.h` | 移动网络数据结构 |
+
+建议阅读源码时通过类名和函数名搜索，小版本之间文件组织可能变化。
+
+---
+
+## 3.3 UNetDriver 核心数据结构
+
+下面是简化后的结构。
+
+```cpp
+class UNetDriver : public UObject
+{
+public:
+
+    // 当前网络驱动所属世界
+    UWorld* World;
+
+    // 客户端连接到服务器的连接对象
+    UNetConnection* ServerConnection;
+
+    // 服务器维护的客户端连接列表
+    TArray<UNetConnection*> ClientConnections;
+
+    // 收包阶段
+    virtual void TickDispatch(float DeltaSeconds);
+
+    // 发包阶段
+    virtual void TickFlush(float DeltaSeconds);
+
+    // 服务器复制 Actor
+    virtual int32 ServerReplicateActors(
+        float DeltaSeconds);
+
+    // 处理远程函数调用
+    virtual void ProcessRemoteFunction(...);
+};
+```
+
+服务器与客户端的数据结构存在区别。
+
+### 服务器
+
+```cpp
+ServerConnection = nullptr;
+
+ClientConnections =
+{
+    ClientAConnection,
+    ClientBConnection,
+    ClientCConnection
+};
+```
+
+### 客户端
+
+```cpp
+ServerConnection = ConnectionToServer;
+
+ClientConnections = {};
+```
+
+服务器通常不需要为每一个 Actor 建立独立 Socket。
+
+一个客户端对应一条主要网络连接，而一条网络连接内部维护大量逻辑 Channel。
+
+---
+
+## 3.4 每帧网络执行流程
+
+```mermaid
+flowchart TD
+    A["UWorld::Tick"] --> B["TickDispatch<br/>处理收到的数据包"]
+    B --> C["解析 RPC、属性和移动请求"]
+    C --> D["游戏逻辑 Tick"]
+    D --> E["角色移动、战斗、AI、物理"]
+    E --> F["TickFlush<br/>组织待发送数据"]
+    F --> G["ServerReplicateActors<br/>服务器复制调度"]
+    G --> H["Connection FlushNet"]
+    H --> I["Socket 发送"]
+```
+
+典型接收链路如下。
+
+```cpp
+UWorld::Tick()
+    ↓
+UNetDriver::TickDispatch()
+    ↓
+UIpNetDriver::TickDispatch()
+    ↓
+UNetConnection::ReceivedRawPacket()
+    ↓
+UNetConnection::ReceivedPacket()
+    ↓
+UNetConnection::DispatchPacket()
+    ↓
+UChannel::ReceivedRawBunch()
+    ↓
+UActorChannel::ReceivedBunch()
+    ↓
+FObjectReplicator::ReceivedBunch()
+```
+
+典型发送链路如下。
+
+```cpp
+UNetDriver::TickFlush()
+    ↓
+UNetDriver::ServerReplicateActors()
+    ↓
+UActorChannel::ReplicateActor()
+    ↓
+FObjectReplicator::ReplicateProperties()
+    ↓
+FRepLayout::ReplicateProperties()
+    ↓
+UChannel::SendBunch()
+    ↓
+UNetConnection::SendRawBunch()
+    ↓
+UNetConnection::FlushNet()
+    ↓
+LowLevelSend()
+```
+
+这里展示的是主要处理阶段。实际还可能经过 PacketHandler、分包、缓存、异步收包以及不同的复制后端。[Epic Developer Community](https://dev.epicgames.com/documentation/en-us/unreal-engine/API/Runtime/Engine/Engine/UNetDriver?application_version=5.5\&utm_source=chatgpt.com)
+
+---
+
+# 四、NetConnection、Channel、Bunch、Packet
+
+## 4.1 NetConnection 是什么？
+
+`UNetConnection` 表示本机与一个远端之间的网络连接。
+
+简化结构如下。
+
+```cpp
+class UNetConnection
+{
+public:
+
+    // 所属网络驱动
+    UNetDriver* Driver;
+
+    // 当前连接对应的 PlayerController
+    APlayerController* PlayerController;
+
+    // 网络通道集合
+    TArray<UChannel*> Channels;
+
+    // 当前发送缓冲区
+    FBitWriter SendBuffer;
+
+    // 记录数据包顺序、确认等信息
+    // 实际成员随引擎版本变化
+    int32 OutPacketId;
+    int32 InPacketId;
+
+    void ReceivedRawPacket(...);
+
+    void SendRawBunch(...);
+
+    void FlushNet(...);
+};
+```
+
+它需要管理：
+
+- 数据包发送与接收。
+- 数据包序号。
+- ACK、NAK。
+- 网络通道。
+- 可靠消息。
+- 带宽限制。
+- 超时与断开连接。
+- 数据包处理及统计。
+
+---
+
+## 4.2 Channel 是什么？
+
+Channel 是一条连接内部的逻辑通信通道。
+
+| Channel | 用途 |
+|---|---|
+| `UControlChannel` | 握手、登录、连接控制消息 |
+| `UActorChannel` | Actor 属性、RPC、子对象复制 |
+| `UVoiceChannel` | 语音相关通信，取决于项目方案 |
+
+例如服务器向客户端 A 同步三个 Actor。
+
+```mermaid
+flowchart TB
+    C["客户端 A 的 NetConnection"]
+
+    C --> C0["ControlChannel<br/>登录与控制"]
+    C --> C1["ActorChannel<br/>玩家 A"]
+    C --> C2["ActorChannel<br/>玩家 B"]
+    C --> C3["ActorChannel<br/>Boss"]
+
+    C3 --> R1["Boss Actor Replicator"]
+    C3 --> R2["ASC Replicator"]
+    C3 --> R3["其他复制组件"]
+```
+
+### 一个 Actor 对应一个 ActorChannel 吗？
+
+需要加上连接维度。
+
+假设 Boss 同时对三个客户端相关，就可能存在三个对应的 ActorChannel。
+
+| 网络连接 | Boss 对应的通道 |
+|---|---|
+| Connection A | ActorChannel A |
+| Connection B | ActorChannel B |
+| Connection C | ActorChannel C |
+
+原因是每个客户端的复制进度、相关性、丢包情况都可能不同。
+
+ActorChannel 也会随着相关性变化、休眠或 Actor 销毁而关闭或重新建立。
+
+---
+
+## 4.3 Packet 和 Bunch 的区别
+
+这是底层网络面试非常容易问到的问题。
+
+| 概念 | 含义 |
+|---|---|
+| Packet | 网络层发送的数据包 |
+| Bunch | UE 在某个 Channel 上组织的一段逻辑数据 |
+| Property | 一个具体复制属性 |
+| RPC | 一次远程函数调用 |
+
+```mermaid
+flowchart TB
+    P["一个网络 Packet"]
+    P --> H["Packet Header<br/>序号、确认信息"]
+    P --> B1["Bunch 1<br/>玩家 A"]
+    P --> B2["Bunch 2<br/>Boss"]
+    P --> B3["Bunch 3<br/>技能 RPC"]
+
+    B1 --> A1["位置、速度"]
+    B2 --> A2["血量、战斗状态"]
+    B3 --> A3["技能 ID、方向"]
+```
+
+一个 Packet 可以容纳多个 Bunch。
+
+一个过大的 Bunch 也可能拆成多个 Partial Bunch，跨多个 Packet 发送。
+
+因此：
+
+- 一次 RPC 不一定对应一个 UDP 包。
+- 一个 Actor 更新不一定对应一个 UDP 包。
+- 同一个 Packet 可以包含多个 Actor 的信息。
+
+---
+
+## 4.4 UE 为什么基于 UDP 仍然能够保证可靠通信？
+
+UE 常用的 IP 网络栈使用 UDP，并在应用层实现所需的可靠性机制。
+
+主要包括：
+
+1. 数据包序号。
+2. ACK 确认。
+3. 丢包识别。
+4. 可靠 Bunch 的通道序号。
+5. 必要的重传。
+6. 乱序缓存和顺序处理。
+
+假设发送了三个可靠消息。
+
+```mermaid
+sequenceDiagram
+    participant C as 客户端
+    participant S as 服务器
+
+    C->>S: Reliable Bunch 101
+    C--xS: Reliable Bunch 102 丢失
+    C->>S: Reliable Bunch 103
+    Note over S: 缓存后续可靠消息
+    S-->>C: 数据包确认历史反映丢失
+    C->>S: 重传 102
+    Note over S: 按序处理 102 和 103
+```
+
+缺点是同一可靠序列存在队头阻塞。
+
+假设把角色每一帧移动都设计成 Reliable RPC，网络丢包时就可能产生大量等待和重传，严重时甚至导致可靠缓冲区溢出。
+
+这也是 UE 的角色移动 RPC 采用 Unreliable 的重要原因之一。
+
+---
+
+# 五、属性复制 Replication 底层原理
+
+## 5.1 属性复制基本用法
+
+例如 Boss 血量。
+
+```cpp
+UCLASS()
+class ABossCharacter : public ACharacter
+{
+    GENERATED_BODY()
+
+public:
+
+    ABossCharacter();
+
+    // 服务器修改后，复制到客户端
+    UPROPERTY(ReplicatedUsing = OnRep_Health)
+    float Health = 1000.f;
+
+    // 接收复制属性后的回调
+    UFUNCTION()
+    void OnRep_Health(float OldHealth);
+
+    virtual void GetLifetimeReplicatedProps(
+        TArray<FLifetimeProperty>& OutLifetimeProps
+    ) const override;
+};
+```
+
+```cpp
+#include "Net/UnrealNetwork.h"
+
+ABossCharacter::ABossCharacter()
+{
+    // 允许该 Actor 进行网络复制
+    bReplicates = true;
+}
+
+void ABossCharacter::GetLifetimeReplicatedProps(
+    TArray<FLifetimeProperty>& OutLifetimeProps
+) const
+{
+    Super::GetLifetimeReplicatedProps(OutLifetimeProps);
+
+    DOREPLIFETIME(ABossCharacter, Health);
+}
+
+void ABossCharacter::OnRep_Health(float OldHealth)
+{
+    // 更新血条
+    RefreshHealthBar();
+
+    // 根据血量变化播放表现
+    if (Health < OldHealth)
+    {
+        PlayDamageFeedback();
+    }
+}
+```
+
+服务器进行修改。
+
+```cpp
+void ABossCharacter::ReceiveDamage(float Damage)
+{
+    if (!HasAuthority())
+    {
+        return;
+    }
+
+    Health = FMath::Max(0.f, Health - Damage);
+}
+```
+
+接下来的重点是 UE 如何知道 Health 发生了变化。
+
+---
+
+## 5.2 FRepLayout 复制布局
+
+`FRepLayout` 是传统属性复制系统中的核心结构之一。
+
+它描述一个类或结构体中的属性应该如何比较、组织和序列化。
+
+假设存在以下属性。
+
+```cpp
+UPROPERTY(Replicated)
+float Health;
+
+UPROPERTY(Replicated)
+float Mana;
+
+UPROPERTY(Replicated)
+int32 Level;
+
+UPROPERTY(Replicated)
+FVector TargetLocation;
+```
+
+引擎可以根据反射信息生成复制布局。
+
+下面是概念示意，偏移量仅用于说明。
+
+| Handle | 属性 | 内存偏移 | 类型 |
+|---|---|---|---|
+| 1 | Health | 0 | Float |
+| 2 | Mana | 4 | Float |
+| 3 | Level | 8 | Int32 |
+| 4 | TargetLocation | 16 | Vector |
+
+相关核心数据结构包括：
+
+```cpp
+FRepLayout
+FRepParentCmd
+FRepLayoutCmd
+FRepChangelistState
+FSendingRepState
+FReceivingRepState
+FRepState
+```
+
+### FRepParentCmd
+
+描述顶层复制属性。
+
+例如：
+
+```cpp
+UPROPERTY(Replicated)
+FCombatState CombatState;
+```
+
+`CombatState` 可以对应一个顶层复制命令。
+
+### FRepLayoutCmd
+
+描述用于比较和序列化的具体命令。
+
+概念结构如下。
+
+```cpp
+struct FRepLayoutCmd
+{
+    // 对应反射属性
+    FProperty* Property;
+
+    // 属性在对象中的偏移
+    uint32 Offset;
+
+    // 属性在影子内存中的偏移
+    uint32 ShadowOffset;
+
+    // 属性相对句柄
+    uint16 RelativeHandle;
+
+    // 对应命令类型
+    ERepLayoutCmdType Type;
+};
+```
+
+结构体、动态数组、自定义 NetSerialize 属性可能生成不同的命令布局。
+
+变化列表中的 Handle 也并非始终与命令数组下标一一对应，尤其是在嵌套数组中。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/Engine/Net/FRepLayout?application_version=5.5\&utm_source=chatgpt.com)
+
+---
+
+## 5.3 Shadow Buffer 影子内存
+
+传统轮询复制模式下，引擎需要判断哪些属性发生变化。
+
+一种核心机制就是使用影子状态保存上一次比较时的属性值。
+
+假设上一轮状态如下。
+
+| 属性 | Shadow 状态 | 当前状态 | 是否变化 |
+|---|---:|---:|---|
+| Health | 1000 | 800 | 是 |
+| Mana | 100 | 100 | 否 |
+| Level | 10 | 10 | 否 |
+| Attack | 200 | 250 | 是 |
+
+概念代码如下。
+
+```cpp
+for (const FRepLayoutCmd& Cmd : Commands)
+{
+    // 当前对象中的属性地址
+    void* CurrentValue =
+        ObjectMemory + Cmd.Offset;
+
+    // 历史影子状态
+    void* OldValue =
+        ShadowMemory + Cmd.ShadowOffset;
+
+    // 比较属性
+    if (!Cmd.Property->Identical(
+        CurrentValue,
+        OldValue))
+    {
+        // 记录发生变化的属性
+        ChangedProperties.Add(Cmd.RelativeHandle);
+
+        // 更新历史状态
+        Cmd.Property->CopyCompleteValue(
+            OldValue,
+            CurrentValue);
+    }
+}
+```
+
+这是教学伪代码，真实引擎包含不同属性类型的优化比较、数组递归、共享变化历史和条件复制。
+
+最终得到的变化列表可能类似：
+
+```cpp
+ChangedProperties =
+{
+    HealthHandle,
+    AttackHandle
+};
+```
+
+需要注意，**变化列表主要记录哪些属性变了，通常不会把每一次变化的完整属性值全部存进去。**
+
+---
+
+## 5.4 为什么不能只维护一份全局复制状态？
+
+假设 Boss 血量从 1000 降到 800。
+
+服务器发送给 A、B 两个客户端。
+
+| 客户端 | 接收情况 |
+|---|---|
+| A | 成功收到 800 |
+| B | 数据包丢失，仍然是 1000 |
+
+如果服务器只维护一个全局的“已经同步”标记，就无法判断 B 还需要补发。
+
+因此传统复制系统将共享变化检测和每连接发送状态分开维护。
+
+```mermaid
+flowchart TD
+    A["Boss 当前属性"]
+    A --> B["共享属性变化检测"]
+    B --> C["FRepChangelistState<br/>属性变化历史"]
+    C --> D["连接 A<br/>FSendingRepState"]
+    C --> E["连接 B<br/>FSendingRepState"]
+
+    D --> F["已确认"]
+    E --> G["检测到丢包"]
+    G --> H["合并待补发属性"]
+```
+
+如果收到 NAK，传统 RepLayout 路径会把相关未成功送达的变化重新纳入后续复制考虑。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/Engine/Net/FObjectReplicator/ReceivedNak?application_version=5.5\&utm_source=chatgpt.com)
+
+---
+
+## 5.5 属性复制是可靠的吗？
+
+这是非常高频的面试题。
+
+**属性复制提供的是状态最终收敛语义，不能保证每一次中间变化都被客户端观察到。**
+
+例如服务器连续修改血量。
+
+```cpp
+Health = 100;
+
+Health = 90;
+
+Health = 80;
+
+Health = 70;
+```
+
+客户端可能只收到：
+
+```cpp
+100 → 70
+```
+
+也可能收到：
+
+```cpp
+100 → 90 → 70
+```
+
+在 Actor 仍然相关、属性满足复制条件、连接正常且持续复制的前提下，客户端会逐步收敛到服务器最新状态。
+
+因此：
+
+| 需求 | 推荐方式 |
+|---|---|
+| 当前血量 | 属性复制 |
+| 当前等级 | 属性复制 |
+| 当前装备 | 属性复制 |
+| 当前技能阶段 | 属性复制 |
+| 每次伤害数字 | 战斗事件或事件列表 |
+| 每次独立攻击音效 | RPC、GameplayCue 等 |
+| 必须完整保留的战斗记录 | 带序号的事件流与确认机制 |
+
+属性数据通常通过不可靠 Bunch 发送，并利用复制历史等机制处理丢失。[Epic Developer Community](https://dev.epicgames.com/documentation/en-us/unreal-engine/replicated-object-execution-order-in-unreal-engine?utm_source=chatgpt.com)
+
+---
+
+# 六、OnRep 底层调用原理
+
+## 6.1 OnRep 在什么时候调用？
+
+客户端收到复制数据后，典型执行路径如下。
+
+```cpp
+UNetConnection::ReceivedPacket()
+    ↓
+UActorChannel::ReceivedBunch()
+    ↓
+FObjectReplicator::ReceivedBunch()
+    ↓
+FRepLayout::ReceiveProperties()
+    ↓
+反序列化属性
+    ↓
+记录需要通知的属性
+    ↓
+FObjectReplicator::CallRepNotifies()
+    ↓
+FRepLayout::CallRepNotifies()
+    ↓
+UObject::ProcessEvent()
+    ↓
+OnRep_Health()
+```
+
+概念实现如下。
+
+```cpp
+// 保存客户端此前的属性值
+float OldHealth = Health;
+
+// 从网络数据中读取新值
+Reader << Health;
+
+// 判断是否需要触发通知
+if (OldHealth != Health)
+{
+    PendingRepNotifies.Add(HealthProperty);
+}
+
+// 在适当阶段执行回调
+CallRepNotifies();
+```
+
+---
+
+## 6.2 服务器修改属性会自动触发 OnRep 吗？
+
+对于普通 C++ 复制属性：
+
+**服务器直接赋值不会自动执行对应的 C++ OnRep。**
+
+```cpp
+Health = 80.f;
+
+// 不会因为这一行赋值自动调用
+// OnRep_Health()
+```
+
+推荐将公共处理逻辑提取出来。
+
+```cpp
+void ABossCharacter::SetHealth(float NewHealth)
+{
+    if (!HasAuthority())
+    {
+        return;
+    }
+
+    const float OldHealth = Health;
+
+    Health = NewHealth;
+
+    // 服务器本地需要的处理
+    HandleHealthChanged(OldHealth);
+}
+
+void ABossCharacter::OnRep_Health(float OldHealth)
+{
+    // 客户端收到复制后的处理
+    HandleHealthChanged(OldHealth);
+}
+
+void ABossCharacter::HandleHealthChanged(float OldHealth)
+{
+    if (GetNetMode() != NM_DedicatedServer)
+    {
+        RefreshHealthBar();
+    }
+}
+```
+
+蓝图 RepNotify 变量通过蓝图 Set 节点赋值时存在不同的通知行为，需要与 C++ 区分。
+
+---
+
+## 6.3 REPNOTIFY_Always 有什么作用？
+
+```cpp
+DOREPLIFETIME_CONDITION_NOTIFY(
+    ABossCharacter,
+    Health,
+    COND_None,
+    REPNOTIFY_Always
+);
+```
+
+| 模式 | 作用 |
+|---|---|
+| `REPNOTIFY_OnChanged` | 接收时新旧值不同才通知 |
+| `REPNOTIFY_Always` | 该属性被接收复制时就进行通知，即使与本地值相同 |
+
+注意，`Always` 不会强制服务器每帧发送该属性。
+
+这一点在 GAS 属性预测中非常重要。
+
+例如：
+
+```cpp
+客户端预测体力 = 80
+服务器权威体力 = 80
+```
+
+虽然数值相同，客户端仍可能需要执行通知逻辑，协调预测修改与服务器属性基准。
+
+---
+
+## 6.4 多个 OnRep 的顺序有保证吗？
+
+没有确定的执行顺序保证。
+
+```cpp
+UPROPERTY(ReplicatedUsing = OnRep_SkillID)
+int32 SkillID;
+
+UPROPERTY(ReplicatedUsing = OnRep_SkillStage)
+int32 SkillStage;
+```
+
+不能依赖以下顺序：
+
+```cpp
+OnRep_SkillID();
+OnRep_SkillStage();
+```
+
+如果两个属性存在强依赖，推荐组合为结构体。
+
+```cpp
+USTRUCT()
+struct FRepCombatState
+{
+    GENERATED_BODY()
+
+    UPROPERTY()
+    int32 SkillID = 0;
+
+    UPROPERTY()
+    uint8 SkillStage = 0;
+
+    UPROPERTY()
+    uint16 Sequence = 0;
+
+    UPROPERTY()
+    double ServerStartTime = 0.0;
+};
+```
+
+```cpp
+UPROPERTY(ReplicatedUsing = OnRep_CombatState)
+FRepCombatState CombatState;
+```
+
+由一个 OnRep 统一处理。对于严格的整体快照一致性要求，还可以进一步自定义整体序列化、增加版本号和完整性检查。官方同样说明不同复制属性的 OnRep 顺序不可依赖。[Epic Developer Community](https://dev.epicgames.com/documentation/en-us/unreal-engine/replicated-object-execution-order-in-unreal-engine?utm_source=chatgpt.com)
+
+---
+
+# 七、RPC 远程函数调用底层原理
+
+## 7.1 三种常用 RPC
+
+| RPC | 执行方向 | 常见用途 |
+|---|---|---|
+| Server RPC | 客户端 → 服务器 | 移动、技能请求、交互请求 |
+| Client RPC | 服务器 → 所属客户端 | 指定玩家通知、纠正 |
+| NetMulticast RPC | 服务器 → 服务器自身及相关客户端 | 瞬时表现、特效 |
+
+```cpp
+// 客户端请求服务器释放技能
+UFUNCTION(Server, Reliable)
+void ServerTryCastSkill(int32 SkillID);
+
+// 服务器通知所属客户端释放失败
+UFUNCTION(Client, Reliable)
+void ClientCastSkillFailed(int32 SkillID);
+
+// 服务器广播瞬时表现
+UFUNCTION(NetMulticast, Unreliable)
+void MulticastPlayHitEffect(FVector_NetQuantize Location);
+```
+
+---
+
+## 7.2 RPC 底层是如何实现的？
+
+假设客户端调用：
+
+```cpp
+ServerTryCastSkill(1001);
+```
+
+UHT 会生成相应的反射和调用辅助代码。
+
+可以将入口概念化为：
+
+```cpp
+void AMyCharacter::ServerTryCastSkill(int32 SkillID)
+{
+    // 构造参数结构
+    ServerTryCastSkill_Parms Params;
+
+    Params.SkillID = SkillID;
+
+    // 获取反射函数
+    UFunction* Function =
+        FindFunctionChecked(
+            TEXT("ServerTryCastSkill"));
+
+    // 进入 UE 反射调用系统
+    ProcessEvent(Function, &Params);
+}
+```
+
+远程执行时典型调用链如下。
+
+```cpp
+AActor::ProcessEvent()
+    ↓
+GetFunctionCallspace()
+    ↓
+AActor::CallRemoteFunction()
+    ↓
+UNetDriver::ProcessRemoteFunction()
+    ↓
+UNetDriver::InternalProcessRemoteFunction()
+    ↓
+序列化函数标识与参数
+    ↓
+UChannel::SendBunch()
+    ↓
+UNetConnection::SendRawBunch()
+```
+
+接收端：
+
+```cpp
+UActorChannel::ReceivedBunch()
+    ↓
+FObjectReplicator::ReceivedBunch()
+    ↓
+FObjectReplicator::ReceivedRPC()
+    ↓
+参数反序列化
+    ↓
+UObject::ProcessEvent()
+    ↓
+UHT 生成的调用入口
+    ↓
+ServerTryCastSkill_Implementation()
+```
+
+RPC 实际执行依赖函数标记、调用方角色、Actor 所有权以及复制后端。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/remote-procedure-calls-in-unreal-engine?lang=en-US\&utm_source=chatgpt.com)
+
+---
+
+## 7.3 为什么客户端不能直接对 Boss 调用 Server RPC？
+
+因为存在 **Network Ownership，网络所有权**。
+
+假设客户端 A 调用：
+
+```cpp
+Boss->ServerApplyDamage(1000);
+```
+
+Boss 通常由服务器控制，不属于客户端 A 的 Owning Connection。
+
+这样的 Server RPC 通常会被丢弃。
+
+正确方式是在客户端拥有的 Character、PlayerController 或其正确复制的组件上发起请求。
+
+```cpp
+MyCharacter->ServerRequestAttack(
+    AttackID,
+    AttackDirection);
+```
+
+服务器收到请求后独立判断。
+
+```cpp
+void AMyCharacter::ServerRequestAttack_Implementation(
+    int32 AttackID,
+    FVector_NetQuantizeNormal Direction)
+{
+    // 检查技能是否由玩家拥有
+    if (!HasLearnedSkill(AttackID))
+    {
+        return;
+    }
+
+    // 检查 CD、体力、控制状态
+    if (!CanUseSkill(AttackID))
+    {
+        return;
+    }
+
+    // 检查攻击方向是否合法
+    if (!IsValidAttackDirection(Direction))
+    {
+        return;
+    }
+
+    // 服务器创建权威攻击实例
+    StartAuthoritativeAttack(AttackID, Direction);
+}
+```
+
+需要强调，网络所有权只决定通信路由和部分调用权限，不能替代服务器业务校验。
+
+---
+
+## 7.4 Reliable 与 Unreliable
+
+| 对比项 | Reliable | Unreliable |
+|---|---|---|
+| 丢包后 | 重传 | 通常不重传 |
+| 顺序 | 同一可靠序列保证顺序 | 不应依靠顺序 |
+| 队头阻塞 | 可能 | 不等待该消息重传 |
+| 适合频率 | 低频关键操作 | 高频、可替代信息 |
+| 示例 | 购买、关键交互 | 移动、瞬时特效 |
+
+面试中还需要注意：
+
+- 不同 Actor 的 RPC 没有全局顺序保证。
+- Reliable 和 Unreliable 混合调用不能依赖统一执行顺序。
+- RPC 与复制属性之间不能随意假定业务上的先后关系。
+- Reliable 无法保证断线后仍完成原来这次游戏操作。
+
+例如：
+
+```cpp
+// 服务器
+SkillID = 1001;
+
+ClientPlaySkill();
+```
+
+客户端执行 `ClientPlaySkill()` 时，`SkillID` 可能还没有收到更新。
+
+可以将必要参数直接放入 RPC，或者统一使用带时间戳的复制状态。
+
+---
+
+# 八、网络序列化 NetSerialize
+
+## 8.1 为什么需要自定义网络序列化？
+
+假设一次攻击需要同步：
+
+```cpp
+struct FAttackData
+{
+    int32 SkillID;
+    FVector HitLocation;
+    FVector HitNormal;
+    bool bCritical;
+};
+```
+
+如果直接按照普通内存大小理解，在 UE5 的 LWC 环境下，`FVector` 默认使用双精度分量，占用空间可能很大。
+
+实际网络传输应根据业务精度进行量化和压缩。
+
+例如：
+
+| 数据 | 优化方式 |
+|---|---|
+| SkillID | 根据范围使用 12～16 bit |
+| 位置 | `FVector_NetQuantize` |
+| 高精度位置 | `FVector_NetQuantize100` |
+| 法线 | `FVector_NetQuantizeNormal` |
+| 布尔值 | 单 bit |
+| 枚举 | 根据最大值压缩位数 |
+| 旋转 | 压缩角度 |
+
+---
+
+## 8.2 NetSerialize 自定义示例
+
+```cpp
+USTRUCT()
+struct FAttackNetData
+{
+    GENERATED_BODY()
+
+    UPROPERTY()
+    uint16 SkillID = 0;
+
+    UPROPERTY()
+    uint8 ComboIndex = 0;
+
+    UPROPERTY()
+    FVector_NetQuantize10 HitLocation =
+        FVector::ZeroVector;
+
+    UPROPERTY()
+    bool bCritical = false;
+
+    bool NetSerialize(
+        FArchive& Ar,
+        UPackageMap* Map,
+        bool& bOutSuccess)
+    {
+        // SkillID 约定范围 0~4095
+        uint32 PackedSkillID = SkillID;
+
+        // ComboIndex 约定范围 0~7
+        uint32 PackedCombo = ComboIndex;
+
+        // 发送前应确保数值满足约定
+        if (Ar.IsSaving() &&
+            (PackedSkillID >= 4096 || PackedCombo >= 8))
+        {
+            bOutSuccess = false;
+            return false;
+        }
+
+        // 使用 12 bit 保存技能 ID
+        Ar.SerializeInt(PackedSkillID, 4096);
+
+        // 使用 3 bit 保存连招段数
+        Ar.SerializeInt(PackedCombo, 8);
+
+        // 量化位置
+        bool bPositionSuccess = false;
+
+        const bool bMapped =
+            HitLocation.NetSerialize(
+                Ar,
+                Map,
+                bPositionSuccess);
+
+        // 仅占用 1 bit
+        uint8 CriticalBit = bCritical ? 1 : 0;
+
+        Ar.SerializeBits(&CriticalBit, 1);
+
+        if (Ar.IsLoading())
+        {
+            SkillID = static_cast<uint16>(PackedSkillID);
+
+            ComboIndex = static_cast<uint8>(PackedCombo);
+
+            bCritical = CriticalBit != 0;
+        }
+
+        bOutSuccess =
+            bPositionSuccess && !Ar.IsError();
+
+        return bMapped;
+    }
+};
+```
+
+注册自定义序列化能力。
+
+```cpp
+template<>
+struct TStructOpsTypeTraits<FAttackNetData>
+    : public TStructOpsTypeTraitsBase2<FAttackNetData>
+{
+    enum
+    {
+        WithNetSerializer = true
+    };
+};
+```
+
+这里的暴击信息适合服务器向客户端通知结果。客户端提交攻击时，服务器仍须自行计算暴击是否合法。
+
+---
+
+## 8.3 FVector 网络量化
+
+| 类型 | 分量精度 |
+|---|---|
+| `FVector_NetQuantize` | 1 UE 单位，通常为 1 cm |
+| `FVector_NetQuantize10` | 0.1 cm |
+| `FVector_NetQuantize100` | 0.01 cm |
+| `FVector_NetQuantizeNormal` | 用于归一化方向 |
+
+例如：
+
+```cpp
+原始位置 = 123.456789 cm
+```
+
+量化后大致为：
+
+| 类型 | 结果 |
+|---|---:|
+| NetQuantize | 123 |
+| NetQuantize10 | 123.5 |
+| NetQuantize100 | 123.46 |
+
+位置量化的实际传输位数与引擎序列化实现、数值范围有关，不能简单理解为固定的内存大小。
+
+---
+
+## 8.4 UObject 指针如何进行网络同步？
+
+不能将客户端的内存地址直接发给服务器。
+
+```cpp
+AActor* TargetActor = ...;
+```
+
+客户端和服务器的对象位于不同的进程和地址空间。
+
+传统复制系统使用：
+
+```cpp
+FNetworkGUID
+UPackageMapClient
+FNetGUIDCache
+```
+
+建立网络对象标识与本地 UObject 的映射。
+
+```mermaid
+flowchart LR
+    A["服务器 Boss 对象"] --> B["NetGUID 1024"]
+    B --> C["网络序列化"]
+    C --> D["客户端对象映射"]
+    D --> E["客户端 Boss 对象"]
+```
+
+例如服务器：
+
+```cpp
+Boss = 0x12340000;
+NetGUID = 1024;
+```
+
+客户端：
+
+```cpp
+Boss = 0x87650000;
+NetGUID = 1024;
+```
+
+地址不同，但可以根据相同的网络对象标识找到对应对象。对象引用序列化由 PackageMap 等机制处理。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/Engine/Engine/UPackageMapClient/WriteObject?application_version=5.5\&utm_source=chatgpt.com)
+
+如果客户端暂时还没有创建目标 Actor，就可能出现未解析引用，需要考虑延迟映射及后续处理。
+
+---
+
+## 8.5 FastArraySerializer 增量数组复制
+
+常用于：
+
+- 背包物品。
+- Buff 列表。
+- 技能列表。
+- 任务列表。
+- 战斗状态列表。
+
+核心结构：
+
+```cpp
+FFastArraySerializer
+FFastArraySerializerItem
+```
+
+示例：
+
+```cpp
+USTRUCT()
+struct FBuffItem : public FFastArraySerializerItem
+{
+    GENERATED_BODY()
+
+    UPROPERTY()
+    int32 BuffID = 0;
+
+    UPROPERTY()
+    int32 StackCount = 1;
+
+    UPROPERTY()
+    float EndTime = 0.f;
+};
+```
+
+```cpp
+USTRUCT()
+struct FBuffList : public FFastArraySerializer
+{
+    GENERATED_BODY()
+
+    UPROPERTY()
+    TArray<FBuffItem> Items;
+
+    bool NetDeltaSerialize(
+        FNetDeltaSerializeInfo& DeltaParams)
+    {
+        return FastArrayDeltaSerialize<
+            FBuffItem,
+            FBuffList>(
+                Items,
+                DeltaParams,
+                *this);
+    }
+};
+```
+
+```cpp
+template<>
+struct TStructOpsTypeTraits<FBuffList>
+    : public TStructOpsTypeTraitsBase2<FBuffList>
+{
+    enum
+    {
+        WithNetDeltaSerializer = true
+    };
+};
+```
+
+修改某一个 Buff：
+
+```cpp
+FBuffItem& Buff = BuffList.Items[Index];
+
+Buff.StackCount++;
+
+// 标记该元素发生变化
+BuffList.MarkItemDirty(Buff);
+```
+
+删除：
+
+```cpp
+BuffList.Items.RemoveAt(Index);
+
+// 标记数组结构发生变化
+BuffList.MarkArrayDirty();
+```
+
+核心字段：
+
+| 字段 | 作用 |
+|---|---|
+| ReplicationID | 标识一个复制元素 |
+| ReplicationKey | 标识元素修改版本 |
+| ArrayReplicationKey | 标识数组修改版本 |
+
+FastArray 主要通过元素标识和版本变化实现增量复制。它同样属于状态复制，若用来实现必须保留的事件流，还需要单独设计事件序号、保留时间及清理策略。
+
+---
+
+# 九、CharacterMovementComponent 角色移动网络同步
+
+这是整篇文章最重要的部分。
+
+## 9.1 为什么角色移动需要单独设计同步系统？
+
+假设网络 RTT 为 100 ms。
+
+RTT 即 Round Trip Time，往返延迟。
+
+如果完全等待服务器：
+
+```mermaid
+sequenceDiagram
+    participant C as 客户端
+    participant S as 服务器
+
+    C->>S: 0 ms 按下 W
+    Note over S: 约 50 ms 收到移动请求
+    S->>S: 计算移动
+    S-->>C: 返回移动结果
+    Note over C: 约 100 ms 后角色才开始移动
+```
+
+实际还可能增加服务器 Tick 等待、发送调度以及客户端渲染延迟。
+
+这对于动作游戏手感非常差。
+
+UE 因此使用本地预测。
+
+```mermaid
+sequenceDiagram
+    participant C as 自主代理客户端
+    participant S as 权威服务器
+    participant B as 其他客户端
+
+    C->>C: 输入并立即移动
+    C->>C: 保存 SavedMove
+    C->>S: ServerMovePacked
+    C->>C: 继续预测后续移动
+    S->>S: 重算移动与校验
+
+    alt 误差允许
+        S-->>C: ACK
+    else 误差过大
+        S-->>C: Correction
+        C->>C: 恢复权威状态
+        C->>C: Replay 未确认移动
+    end
+
+    S-->>B: 复制移动状态
+    B->>B: 模拟移动与网络平滑
+```
+
+这就是 CharacterMovementComponent，简称 CMC，的核心网络模型。
+
+Epic 的移动网络文档详细介绍了自主代理保存移动、服务器重算、确认、纠正以及模拟代理平滑的流程。[Epic Developer Community](https://dev.epicgames.com/documentation/en-us/unreal-engine/understanding-networked-movement-in-the-character-movement-component-for-unreal-engine?application_version=5.6\&utm_source=chatgpt.com)
+
+---
+
+# 十、客户端移动预测源码调用链
+
+## 10.1 TickComponent
+
+入口：
+
+```cpp
+UCharacterMovementComponent::TickComponent()
+```
+
+简化逻辑如下。
+
+```cpp
+void UCharacterMovementComponent::TickComponent(
+    float DeltaTime,
+    ELevelTick TickType,
+    FActorComponentTickFunction* ThisTickFunction)
+{
+    // 消费玩家输入
+    FVector InputVector = ConsumeInputVector();
+
+    if (!HasValidData())
+    {
+        return;
+    }
+
+    // 自主代理收到纠正后，先重放历史移动
+    if (CharacterOwner->GetLocalRole()
+        == ROLE_AutonomousProxy)
+    {
+        ClientUpdatePositionAfterServerUpdate();
+    }
+
+    if (CharacterOwner->IsLocallyControlled())
+    {
+        // 本地控制角色
+        ControlledCharacterMove(
+            InputVector,
+            DeltaTime);
+    }
+    else if (
+        CharacterOwner->GetLocalRole()
+        == ROLE_SimulatedProxy)
+    {
+        // 远端模拟角色
+        SimulatedTick(DeltaTime);
+    }
+}
+```
+
+这里省略了服务器远端角色、Root Motion、物理模拟、移动基座等特殊分支。
+
+---
+
+## 10.2 ControlledCharacterMove
+
+```cpp
+void ControlledCharacterMove(
+    const FVector& InputVector,
+    float DeltaSeconds)
+{
+    // 根据输入计算加速度
+    Acceleration =
+        ScaleInputAcceleration(
+            ConstrainInputAcceleration(InputVector));
+
+    if (CharacterOwner->HasAuthority())
+    {
+        // 本地权威角色直接移动
+        PerformMovement(DeltaSeconds);
+    }
+    else if (
+        CharacterOwner->GetLocalRole()
+        == ROLE_AutonomousProxy)
+    {
+        // 客户端预测并同步给服务器
+        ReplicateMoveToServer(
+            DeltaSeconds,
+            Acceleration);
+    }
+}
+```
+
+移动调用链：
+
+```cpp
+TickComponent()
+    ↓
+ControlledCharacterMove()
+    ↓
+ReplicateMoveToServer()
+    ↓
+FSavedMove_Character::SetMoveFor()
+    ↓
+PerformMovement()
+    ↓
+StartNewPhysics()
+    ↓
+PhysWalking() / PhysFalling()
+    ↓
+CalcVelocity()
+    ↓
+SafeMoveUpdatedComponent()
+    ↓
+FSavedMove_Character::PostUpdate()
+```
+
+其中 `PerformMovement()` 是本地预测真正执行角色移动的核心。
+
+**客户端预测会运行真实的移动逻辑，包括速度计算、碰撞扫掠、台阶处理、地面检测和移动模式切换。**
+
+因此客户端与服务器即使使用相同输入，也可能因为碰撞环境和时间条件不同产生误差。
+
+---
+
+# 十一、SavedMove 底层数据结构详解
+
+## 11.1 SavedMove 是什么？
+
+`FSavedMove_Character` 表示客户端保存的一段历史移动记录。
+
+主要用于：
+
+1. 保存输入。
+2. 保存移动模拟相关状态。
+3. 合并相邻移动。
+4. 组织网络发送数据。
+5. 在服务器纠正后重新执行移动。
+
+它是整个 CMC 预测重放机制的核心。
+
+---
+
+## 11.2 FSavedMove_Character
+
+简化结构如下。
+
+```cpp
+class FSavedMove_Character
+{
+public:
+
+    // 移动时间戳
+    float TimeStamp;
+
+    // 本次移动使用的时间
+    float DeltaTime;
+
+    // 输入加速度
+    FVector Acceleration;
+
+    // 移动前位置
+    FVector StartLocation;
+
+    // 移动前速度
+    FVector StartVelocity;
+
+    // 移动后位置
+    FVector SavedLocation;
+
+    // 移动后速度
+    FVector SavedVelocity;
+
+    // 控制器旋转
+    FRotator SavedControlRotation;
+
+    // 是否按下跳跃
+    uint32 bPressedJump : 1;
+
+    // 是否希望蹲下
+    uint32 bWantsToCrouch : 1;
+
+    // 是否禁止移动合并
+    uint32 bForceNoCombine : 1;
+
+    // 移动模式
+    uint8 StartPackedMovementMode;
+    uint8 EndPackedMovementMode;
+
+    // 此外还有移动基座、Root Motion、
+    // 角色胶囊体状态等相关信息
+
+    virtual void Clear();
+
+    virtual void SetMoveFor(...);
+
+    virtual void PostUpdate(...);
+
+    virtual void PrepMoveFor(...);
+
+    virtual bool CanCombineWith(...) const;
+
+    virtual uint8 GetCompressedFlags() const;
+};
+```
+
+实际字段及函数可以在 `CharacterMovementComponent.h` 中查看。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/Engine/GameFramework/FSavedMove_Character?application_version=5.5\&utm_source=chatgpt.com)
+
+---
+
+## 11.3 核心函数作用
+
+| 函数 | 作用 |
+|---|---|
+| `Clear()` | 从缓存池复用时清理旧数据 |
+| `SetMoveFor()` | 记录本次移动输入及起始状态 |
+| `PostUpdate()` | 保存移动完成后的状态 |
+| `GetCompressedFlags()` | 压缩跳跃、蹲下等输入标志 |
+| `CanCombineWith()` | 判断两个 Move 能否合并 |
+| `CombineWith()` | 执行移动合并相关操作 |
+| `IsImportantMove()` | 判断是否值得冗余发送 |
+| `PrepMoveFor()` | 重放前恢复相关历史状态 |
+
+---
+
+## 11.4 FNetworkPredictionData_Client_Character
+
+客户端通过它管理移动预测数据。
+
+```cpp
+class FNetworkPredictionData_Client_Character
+{
+public:
+
+    // 尚未得到服务器确认的移动
+    TArray<FSavedMovePtr> SavedMoves;
+
+    // 可复用的 Move 对象
+    TArray<FSavedMovePtr> FreeMoves;
+
+    // 等待发送或尝试合并的移动
+    FSavedMovePtr PendingMove;
+
+    // 最近一次确认的移动
+    FSavedMovePtr LastAckedMove;
+
+    // 当前客户端移动时间戳
+    float CurrentTimeStamp;
+
+    // 是否需要执行位置更新与重放
+    uint32 bUpdatePosition : 1;
+
+    // 用于网络视觉平滑的偏移
+    FVector MeshTranslationOffset;
+
+    FQuat MeshRotationOffset;
+};
+```
+
+```mermaid
+flowchart TD
+    A["FNetworkPredictionData_Client_Character"]
+
+    A --> B["SavedMoves<br/>未确认移动"]
+    A --> C["PendingMove<br/>待合并或发送"]
+    A --> D["FreeMoves<br/>复用池"]
+    A --> E["LastAckedMove<br/>最近确认"]
+
+    B --> M1["Move 101"]
+    B --> M2["Move 102"]
+    B --> M3["Move 103"]
+```
+
+`PendingMove` 可以引用已经保存在移动历史中的 Move，不应将它简单理解为与 SavedMoves 完全独立的一份移动模拟记录。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/Engine/GameFramework/FNetworkPredictionData_Client_Ch-?application_version=5.5\&utm_source=chatgpt.com)
+
+---
+
+## 11.5 为什么需要 FreeMoves？
+
+假设客户端每秒执行 60 次移动。
+
+如果每次都执行：
+
+```cpp
+new FSavedMove_Character();
+```
+
+随后确认又反复释放，就会增加内存分配开销。
+
+因此引擎可以通过复用机制分配 Move。
+
+```cpp
+FSavedMovePtr CreateSavedMove()
+{
+    if (!FreeMoves.IsEmpty())
+    {
+        FSavedMovePtr Move = FreeMoves.Pop();
+
+        // 清理上次使用的数据
+        Move->Clear();
+
+        return Move;
+    }
+
+    return AllocateNewMove();
+}
+```
+
+这也解释了为什么扩展 SavedMove 后，一定要正确实现 `Clear()`。
+
+否则很容易出现上一次移动的冲刺、闪避标志残留到下一次移动的问题。
+
+---
+
+# 十二、ServerMovePacked 底层源码
+
+## 12.1 为什么使用 ServerMovePacked？
+
+旧版角色移动 RPC 中常见：
+
+```cpp
+ServerMove()
+ServerMoveDual()
+ServerMoveOld()
+```
+
+UE5 常规路径使用打包移动 RPC。
+
+```cpp
+ServerMovePacked()
+```
+
+它将若干移动组合到一个可变长度的位流中发送。
+
+核心结构：
+
+```cpp
+FCharacterNetworkMoveData
+FCharacterNetworkMoveDataContainer
+FCharacterServerMovePackedBits
+```
+
+---
+
+## 12.2 客户端具体发送了什么？
+
+```cpp
+struct FCharacterNetworkMoveData
+{
+    // 客户端移动时间戳
+    float TimeStamp;
+
+    // 输入加速度
+    FVector_NetQuantize10 Acceleration;
+
+    // 客户端计算出的移动结果
+    FVector_NetQuantize100 Location;
+
+    // 控制器朝向
+    FRotator ControlRotation;
+
+    // 跳跃、蹲下、自定义输入
+    uint8 CompressedMoveFlags;
+
+    // 移动模式
+    uint8 MovementMode;
+
+    // 移动基座
+    UPrimitiveComponent* MovementBase;
+
+    // 移动基座骨骼
+    FName MovementBaseBoneName;
+};
+```
+
+这里有一个很重要的结论。
+
+**UE 的 CharacterMovement 同时发送移动输入和客户端计算出的移动结果。**
+
+作用分别是：
+
+- 输入加速度、控制方向和标志供服务器重算。
+- 客户端位置供服务器比较误差。
+- 时间戳供服务器处理移动时间和确认。
+- 移动模式、基座等信息用于同步特殊环境。
+
+实际字段及量化类型可参考 `FCharacterNetworkMoveData`。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/Engine/GameFramework/FCharacterNetworkMoveData?application_version=5.5\&utm_source=chatgpt.com)
+
+---
+
+## 12.3 为什么不直接发送整个 SavedMove？
+
+SavedMove 是客户端本地的历史记录。
+
+其中许多字段仅用于：
+
+- 本地重放。
+- 移动合并。
+- Root Motion 恢复。
+- 状态记录。
+- 对象复用。
+
+网络只需要发送服务器模拟和校验所需的数据。
+
+```mermaid
+flowchart TD
+    A["FSavedMove_Character<br/>完整本地移动记录"]
+    A --> B["ClientFillNetworkMoveData"]
+    B --> C["FCharacterNetworkMoveData<br/>网络所需字段"]
+    C --> D["Serialize"]
+    D --> E["FCharacterServerMovePackedBits"]
+    E --> F["ACharacter::ServerMovePacked"]
+```
+
+---
+
+## 12.4 NewMove、PendingMove、OldMove
+
+`FCharacterNetworkMoveDataContainer` 可以组织三种移动。
+
+| 类型 | 中文 | 用途 |
+|---|---|---|
+| NewMove | 最新移动 | 当前需要发送的移动 |
+| PendingMove | 待发送移动 | 此前延迟发送且需要一并提交的移动 |
+| OldMove | 旧移动 | 尚未确认的重要历史移动，用于冗余发送 |
+
+```cpp
+struct FCharacterNetworkMoveDataContainer
+{
+    FCharacterNetworkMoveData* NewMoveData;
+
+    FCharacterNetworkMoveData* PendingMoveData;
+
+    FCharacterNetworkMoveData* OldMoveData;
+};
+```
+
+概念上可以理解为：
+
+```mermaid
+flowchart LR
+    A["OldMove<br/>重要历史输入"]
+    B["PendingMove<br/>之前待发送输入"]
+    C["NewMove<br/>最新输入"]
+    D["PackedBits"]
+
+    A --> D
+    B --> D
+    C --> D
+```
+
+一次 RPC 可以携带最多这三类移动，实际是否携带取决于移动合并和重要性判断。
+
+`ServerMovePacked` 是一个 Unreliable Server RPC。UE 通过重要移动冗余等机制提高关键输入到达的概率，并不承诺移动消息全部可靠送达。[Epic Developer Community](https://dev.epicgames.com/community/learning/tutorials/ywD1/unreal-engine-best-practices-for-networked-movement-abilities?utm_source=chatgpt.com)
+
+---
+
+## 12.5 客户端完整发送调用链
+
+```cpp
+UCharacterMovementComponent::ReplicateMoveToServer()
+    ↓
+FNetworkPredictionData_Client_Character
+    ::CreateSavedMove()
+    ↓
+FSavedMove_Character::SetMoveFor()
+    ↓
+判断是否能够合并移动
+    ↓
+PerformMovement()
+    ↓
+FSavedMove_Character::PostUpdate()
+    ↓
+保存到 SavedMoves
+    ↓
+CallServerMovePacked()
+    ↓
+ClientFillNetworkMoveData()
+    ↓
+FCharacterNetworkMoveDataContainer::Serialize()
+    ↓
+ServerMovePacked_ClientSend()
+    ↓
+ACharacter::ServerMovePacked()
+```
+
+`CallServerMovePacked()` 会将 SavedMove 转换到网络数据容器中，再执行序列化。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/Engine/UCharacterMovementComponent/CallServerMovePacked?utm_source=chatgpt.com)
+
+---
+
+## 12.6 移动合并 Move Combining
+
+假设客户端以 120 FPS 运行。
+
+连续三帧都在向前移动。
+
+| Move | 时间 | 输入 |
+|---|---:|---|
+| M1 | 8.33 ms | W |
+| M2 | 8.33 ms | W |
+| M3 | 8.33 ms | W |
+
+如果每帧都发送移动，会产生较大的 RPC 开销。
+
+在条件允许时，可以合并成一段时间更长的 Move。
+
+```cpp
+MoveCombined.DeltaTime =
+    Move1.DeltaTime + Move2.DeltaTime;
+```
+
+实际移动合并还可能恢复前一个 Move 的起始状态，重新执行合并后的移动。
+
+### 哪些情况不应该合并？
+
+- 起跳与未起跳。
+- 冲刺与普通行走。
+- 闪避开始与闪避结束。
+- 移动方向变化过大。
+- MovementMode 发生变化。
+- Root Motion 状态不兼容。
+- 超过允许的合并时间。
+
+例如：
+
+| Move | 时间 | 冲刺 |
+|---|---:|---|
+| M1 | 16 ms | 否 |
+| M2 | 16 ms | 是 |
+
+如果错误合并为 32 ms 的冲刺，服务器可能计算出多余的冲刺位移。
+
+因此自定义移动能力时，需要特别关注 `CanCombineWith()`。
+
+---
+
+# 十三、服务器如何重算和校验移动？
+
+## 13.1 服务器接收调用链
+
+```cpp
+ACharacter::ServerMovePacked_Implementation()
+    ↓
+UCharacterMovementComponent
+    ::ServerMovePacked_ServerReceive()
+    ↓
+FCharacterNetworkMoveDataContainer::Serialize()
+    ↓
+ServerMove_HandleMoveData()
+    ↓
+ServerMove_PerformMovement()
+    ↓
+VerifyClientTimeStamp()
+    ↓
+GetServerMoveDeltaTime()
+    ↓
+MoveAutonomous()
+    ↓
+UpdateFromCompressedFlags()
+    ↓
+PerformMovement()
+    ↓
+ServerMoveHandleClientError()
+    ↓
+ServerCheckClientError()
+```
+
+服务器会按收到的移动类型及有效性处理 OldMove、PendingMove 和 NewMove。
+
+不同 Move 的校验与响应处理存在区别，并非每一个子 Move 都一定独立返回一次纠正。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/Engine/UCharacterMovementComponent/ServerMove_HandleMoveData?lang=en-US\&utm_source=chatgpt.com)
+
+---
+
+## 13.2 MoveAutonomous
+
+简化实现：
+
+```cpp
+void UCharacterMovementComponent::MoveAutonomous(
+    float ClientTimeStamp,
+    float DeltaTime,
+    uint8 CompressedFlags,
+    const FVector& NewAccel)
+{
+    // 恢复输入标记
+    // 包括跳跃、蹲下、自定义冲刺等
+    UpdateFromCompressedFlags(CompressedFlags);
+
+    // 检查跳跃行为
+    CharacterOwner->CheckJumpInput(DeltaTime);
+
+    // 限制输入加速度
+    Acceleration =
+        ConstrainInputAcceleration(NewAccel)
+        .GetClampedToMaxSize(GetMaxAcceleration());
+
+    // 使用服务器本地碰撞世界执行移动
+    PerformMovement(DeltaTime);
+}
+```
+
+关键点在于：
+
+**服务器使用收到的客户端输入，结合服务器自己的移动规则和碰撞环境重新模拟角色。**
+
+假设客户端上报：
+
+```cpp
+Acceleration = 2048;
+Location = 1000;
+```
+
+服务器重新计算后认为：
+
+```cpp
+ServerLocation = 950;
+```
+
+随后通过两者的位置差、移动模式及其他相关条件决定如何响应。
+
+---
+
+## 13.3 为什么使用客户端时间戳？
+
+客户端和服务器的帧率不一定一致。
+
+假设：
+
+| 设备 | FPS | 每帧时间 |
+|---|---:|---:|
+| 客户端 | 60 | 16.67 ms |
+| 服务器 | 30 | 33.33 ms |
+
+服务器可能在一次 Tick 中收到多个移动。
+
+不能直接为每个移动都使用服务器整帧的 DeltaTime。
+
+通常需要根据移动时间戳推导对应移动时间。
+
+\[
+\Delta t = T_{current}-T_{previous}
+\]
+
+例如：
+
+```cpp
+PreviousTimeStamp = 10.000f;
+
+CurrentTimeStamp = 10.016f;
+
+DeltaTime = 0.016f;
+```
+
+但服务器不能无限制相信客户端时间。
+
+需要处理：
+
+- 重复时间戳。
+- 过期移动。
+- 时间戳重置。
+- 过大的时间跨度。
+- 客户端与服务器时间差异。
+- 异常的移动时间增长。
+
+相关源码：
+
+```cpp
+VerifyClientTimeStamp()
+
+ProcessClientTimeStampForTimeDiscrepancy()
+
+GetServerMoveDeltaTime()
+```
+
+CMC 的移动时间戳属于其自己的移动时间体系，可能发生重置，不能直接当成跨系统统一的服务器世界时间。
+
+---
+
+## 13.4 服务器为什么不能完全相信客户端位置？
+
+例如客户端因为异常逻辑产生了瞬移。
+
+```cpp
+客户端上一帧位置 = 100 cm
+
+客户端当前帧位置 = 10000 cm
+```
+
+若服务器直接接受位置，就可能破坏移动规则。
+
+服务器应根据自身规则检查：
+
+- 最大速度。
+- 最大加速度。
+- 空中移动能力。
+- 碰撞。
+- 技能位移权限。
+- 当前 MovementMode。
+- 体力与控制状态。
+- 是否允许穿越障碍。
+
+默认服务器权威移动路径以服务器模拟和误差检查为核心。UE 也提供部分允许客户端权威位置或忽略误差检查的选项，使用这些选项时必须评估具体玩法风险。
+
+---
+
+# 十四、服务器 ACK 与 Correction 纠正
+
+## 14.1 服务器误差计算
+
+最基础的位置误差：
+
+\[
+E=\left\|P_{client}-P_{server}\right\|
+\]
+
+为了避免不必要的开方，可以比较平方距离。
+
+```cpp
+const FVector Error =
+    ClientLocation - ServerLocation;
+
+const float ErrorSquared = Error.SizeSquared();
+
+if (ErrorSquared > AllowedErrorSquared)
+{
+    // 需要纠正
+}
+```
+
+实际 CMC 还会考虑移动模式、移动基座、特定移动状态以及相关配置。
+
+### 情况一：误差允许
+
+```cpp
+ClientLocation = 1000.5 cm;
+
+ServerLocation = 1000.0 cm;
+```
+
+服务器可以确认本次移动。
+
+### 情况二：误差过大
+
+```cpp
+ClientLocation = 1000 cm;
+
+ServerLocation = 950 cm;
+```
+
+服务器准备校正客户端。
+
+---
+
+## 14.2 FNetworkPredictionData_Server_Character
+
+服务器保存用于处理客户端移动的数据。
+
+概念结构如下。
+
+```cpp
+class FNetworkPredictionData_Server_Character
+{
+public:
+
+    // 最近处理的客户端移动时间戳
+    float CurrentClientTimeStamp;
+
+    // 服务器记录的移动时间
+    float ServerTimeStamp;
+
+    // 时间偏差相关状态
+    float TimeDiscrepancy;
+
+    // 等待发送的确认或纠正
+    FClientAdjustment PendingAdjustment;
+};
+```
+
+`FClientAdjustment` 对应的关键信息包括：
+
+```cpp
+struct FClientAdjustment
+{
+    // 对应哪个历史移动
+    float TimeStamp;
+
+    // 服务器计算的位置
+    FVector NewLoc;
+
+    // 服务器计算的速度
+    FVector NewVel;
+
+    // 移动基座
+    UPrimitiveComponent* NewBase;
+
+    // 移动模式
+    uint8 MovementMode;
+
+    // 是否仅确认移动
+    bool bAckGoodMove;
+};
+```
+
+同样属于简化展示。
+
+---
+
+## 14.3 UE5 Packed Movement Response 调用链
+
+旧资料中经常看到：
+
+```cpp
+ClientAckGoodMove()
+
+ClientAdjustPosition()
+```
+
+UE5 使用 Packed RPC 时，外层通常还有一套打包响应机制。
+
+```cpp
+ServerMoveHandleClientError()
+    ↓
+填写 PendingAdjustment
+    ↓
+SendClientAdjustment()
+    ↓
+ServerSendMoveResponse()
+    ↓
+FCharacterMoveResponseDataContainer
+    ::ServerFillResponseData()
+    ↓
+MoveResponsePacked_ServerSend()
+    ↓
+通过 Character RPC 发送
+    ↓
+MoveResponsePacked_ClientReceive()
+    ↓
+ClientHandleMoveResponse()
+    ↓
+ACK 或位置纠正分支
+```
+
+这里有两个值得下断点的入口。
+
+- `ServerSendMoveResponse()`，查看服务器究竟准备发送了什么。
+- `ClientHandleMoveResponse()`，查看客户端如何区分确认与纠正。
+
+对应的 Packed Response 接口可以在 Epic API 中核对。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/Engine/GameFramework/UCharacterMovementComponent/ServerSendMoveRe-?application_version=5.5\&utm_source=chatgpt.com)
+
+---
+
+# 十五、Replay 客户端重放机制
+
+这是移动网络同步最容易理解错误的地方。
+
+## 15.1 客户端预测 10 米，服务器计算 9.5 米，怎么处理？
+
+假设客户端已经执行了三段移动。
+
+初始位置：
+
+```cpp
+X = 900 cm;
+```
+
+| Move | 移动距离 | 客户端预测位置 |
+|---|---:|---:|
+| M1 | +100 cm | 1000 cm |
+| M2 | +20 cm | 1020 cm |
+| M3 | +20 cm | 1040 cm |
+
+服务器处理 M1 时，由于存在一个客户端尚未表现出来的临时障碍，计算结果是：
+
+```cpp
+M1.ServerLocation = 950 cm;
+```
+
+服务器将 M1 对应的纠正发给客户端。
+
+当客户端收到时，它已经执行到 M3。
+
+```mermaid
+sequenceDiagram
+    participant C as 客户端
+    participant S as 服务器
+
+    C->>C: M1 预测到 1000
+    C->>S: 提交 M1
+    C->>C: M2 预测到 1020
+    S->>S: M1 权威结果 950
+    C->>C: M3 预测到 1040
+    S-->>C: 纠正 M1 到 950
+    C->>C: 恢复 M1 权威状态
+    C->>C: 重放 M2 到 970
+    C->>C: 重放 M3 到 990
+```
+
+最终：
+
+| 阶段 | 位置 |
+|---|---:|
+| 收到纠正之前 | 1040 cm |
+| 恢复服务器 M1 状态 | 950 cm |
+| 重放 M2 | 970 cm |
+| 重放 M3 | 990 cm |
+
+**客户端当前正确的预测位置是 990 cm。**
+
+950 cm 是服务器给出的历史基准位置。
+
+这就是 Reconciliation，服务器校正与客户端重新协调。
+
+---
+
+## 15.2 为什么不能直接拉回 950？
+
+因为客户端在 M1 之后已经产生了 M2、M3 两次有效移动输入。
+
+如果直接把当前位置设置为 950 并丢弃后续输入：
+
+- 玩家操作会被吞掉。
+- 每次纠正都会产生额外的后退。
+- 高延迟下角色会明显橡皮筋式移动。
+- 客户端输入响应与服务器确认产生冲突。
+
+---
+
+## 15.3 Replay 源码逻辑
+
+主要入口：
+
+```cpp
+ClientUpdatePositionAfterServerUpdate()
+```
+
+简化实现：
+
+```cpp
+bool UMyCharacterMovement::
+    ClientUpdatePositionAfterServerUpdate()
+{
+    FNetworkPredictionData_Client_Character*
+        ClientData = GetPredictionData_Client_Character();
+
+    if (!ClientData->bUpdatePosition)
+    {
+        return false;
+    }
+
+    ClientData->bUpdatePosition = false;
+
+    // 此时客户端已经恢复到服务器
+    // 对应时间戳的权威移动状态
+
+    for (const FSavedMovePtr& Move :
+         ClientData->SavedMoves)
+    {
+        // 恢复当时的冲刺、移动模式关联状态、
+        // Root Motion 等重放所需信息
+        Move->PrepMoveFor(CharacterOwner);
+
+        // 重新执行这一段移动
+        MoveAutonomous(
+            Move->TimeStamp,
+            Move->DeltaTime,
+            Move->GetCompressedFlags(),
+            Move->Acceleration);
+
+        // 更新重放后的移动结果
+        Move->PostUpdate(
+            CharacterOwner,
+            FSavedMove_Character::PostUpdate_Replay);
+    }
+
+    return true;
+}
+```
+
+真实源码还会处理：
+
+- 当前输入状态的保存与恢复。
+- Root Motion Source。
+- 跳跃状态。
+- MovementMode。
+- 移动基座。
+- 网络移动数据。
+- 当前正在重放的 SavedMove。
+
+---
+
+## 15.4 Replay 会不会重新发送 RPC？
+
+普通 CMC 移动重放主要是在客户端重新执行未确认移动。
+
+它不需要因为重放本身，再将每一个历史 Move 当成全新的玩家操作发送一次。
+
+但如果项目在移动代码里直接编写了业务副作用，就可能产生重复执行。
+
+例如错误设计：
+
+```cpp
+void UMyMovementComponent::PhysCustom(
+    float DeltaTime,
+    int32 Iterations)
+{
+    // 计算冲刺移动
+    SimulateDash(DeltaTime);
+
+    // 错误示例
+    PlayDashSound();
+
+    ConsumeStamina(20.f);
+
+    SpawnDashEffect();
+}
+```
+
+一旦发生重放，就可能重复：
+
+- 播放声音。
+- 扣除体力。
+- 生成特效。
+- 生成伤害。
+- 触发相机震动。
+
+推荐分离移动模拟与一次性事件。
+
+```cpp
+void UMyMovementComponent::PhysCustom(
+    float DeltaTime,
+    int32 Iterations)
+{
+    // 可重复执行的移动模拟
+    SimulateDash(DeltaTime);
+}
+```
+
+一次性表现由技能系统或独立的事件处理器管理，并通过技能实例 ID、预测键或事件序号去重。
+
+---
+
+## 15.5 Replay 是否等于整个游戏世界回滚？
+
+不是。
+
+CMC 默认重放重点是当前角色的移动状态和输入。
+
+它通常不会自动恢复：
+
+- 所有其他角色当时的位置。
+- 所有 Boss 的历史姿态。
+- 完整物理场景。
+- 历史技能资源。
+- 已经造成的伤害。
+- 整个游戏世界的逻辑状态。
+
+这也是为什么即使重放，客户端与服务器仍可能继续产生误差。
+
+### UE 中还有一种 Replay
+
+UE 的录像回放系统主要使用：
+
+```cpp
+UDemoNetDriver
+INetworkReplayStreamer
+```
+
+通过记录复制数据、检查点等实现录像与回放。
+
+它与 CMC 的位置纠正重放属于不同系统。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/using-the-replay-system-in-unreal-engine?utm_source=chatgpt.com)
+
+---
+
+# 十六、Network Smoothing 网络平滑
+
+## 16.1 为什么需要网络平滑？
+
+假设服务器 20 Hz 更新一次远端角色状态。
+
+客户端以 60 FPS 渲染。
+
+那么：
+
+\[
+T_{network} = \frac{1}{20}=50ms
+\]
+
+\[
+T_{render} = \frac{1}{60}\approx16.67ms
+\]
+
+客户端每渲染三帧，才可能收到一次新的服务器状态。
+
+如果只是直接设置远端位置：
+
+| 渲染帧 | 位置 |
+|---|---:|
+| Frame 1 | 100 |
+| Frame 2 | 100 |
+| Frame 3 | 100 |
+| Frame 4 | 130 |
+| Frame 5 | 130 |
+| Frame 6 | 130 |
+| Frame 7 | 160 |
+
+角色看起来就会走走停停。
+
+需要加入模拟移动及视觉平滑。
+
+---
+
+## 16.2 模拟代理接收移动调用链
+
+普通 Character 移动复制的典型入口：
+
+```cpp
+AActor::OnRep_ReplicatedMovement()
+    ↓
+ACharacter::PostNetReceiveLocationAndRotation()
+    ↓
+UCharacterMovementComponent::SmoothCorrection()
+```
+
+后续每帧：
+
+```cpp
+TickComponent()
+    ↓
+SimulatedTick()
+    ↓
+SimulateMovement()
+    ↓
+SmoothClientPosition()
+    ↓
+SmoothClientPosition_Interpolate()
+    ↓
+SmoothClientPosition_UpdateVisuals()
+```
+
+模拟代理会根据最近收到的移动信息进行简化模拟，并更新视觉平滑状态。
+
+Character 的自主代理通常主要依赖移动 RPC 的确认与纠正，模拟代理则主要依赖复制移动信息。移动基座及 Root Motion 存在专门处理路径。[Epic Developer Community](https://dev.epicgames.com/documentation/en-us/unreal-engine/understanding-networked-movement-in-the-character-movement-component-for-unreal-engine?application_version=5.6\&utm_source=chatgpt.com)
+
+---
+
+## 16.3 逻辑位置与视觉位置分离
+
+这是动作游戏非常重要的设计。
+
+UE Character 常见结构：
+
+```mermaid
+flowchart TD
+    A["ACharacter"]
+    A --> B["CapsuleComponent<br/>移动与主要碰撞"]
+    B --> C["SkeletalMeshComponent<br/>动画与视觉表现"]
+    C --> D["武器模型"]
+    C --> E["骨骼 Socket"]
+```
+
+假设某个模拟代理收到服务器更新。
+
+```cpp
+原逻辑位置 = 1000 cm
+
+新逻辑位置 = 950 cm
+```
+
+一种典型的平滑处理思路是：
+
+```cpp
+CapsuleLocation = 950;
+
+MeshTranslationOffset = 50;
+```
+
+那么当前模型仍然显示在：
+
+\[
+P_{visual}=P_{logic}+Offset
+\]
+
+\[
+P_{visual}=950+50=1000
+\]
+
+后续逐渐消除偏移。
+
+| 时间 | 胶囊体逻辑位置 | Mesh 偏移 | 最终视觉位置 |
+|---|---:|---:|---:|
+| 0 ms | 950 | 50 | 1000 |
+| 25 ms | 950 | 37.5 | 987.5 |
+| 50 ms | 950 | 25 | 975 |
+| 75 ms | 950 | 12.5 | 962.5 |
+| 100 ms | 950 | 0 | 950 |
+
+这是固定逻辑位置下的线性示例。实际 CMC 还会继续模拟角色移动，计算旋转、偏移限制和不同平滑模式。
+
+需要特别注意，**上述 Mesh 平滑主要描述模拟代理等适用路径。自主代理收到服务器纠正后，默认核心处理是恢复与重放，不能假定所有本地纠正都会自动获得相同的 Mesh 平滑过程。**
+
+---
+
+## 16.4 Linear 线性插值
+
+数学公式：
+
+\[
+P(t)=P_0+(P_1-P_0)\alpha
+\]
+
+其中：
+
+\[
+\alpha=\operatorname{Clamp}\left(\frac{t}{T},0,1\right)
+\]
+
+C++ 示例：
+
+```cpp
+float Alpha = FMath::Clamp(
+    ElapsedTime / SmoothDuration,
+    0.f,
+    1.f);
+
+FVector VisualPosition = FMath::Lerp(
+    StartPosition,
+    TargetPosition,
+    Alpha);
+```
+
+特点：
+
+- 容易控制时间。
+- 位移速度比较均匀。
+- 在固定目标下能按计划到达。
+- 目标不断变化时，需要正确管理起始点和时间。
+
+---
+
+## 16.5 Exponential 指数平滑
+
+一种数学模型：
+
+\[
+Offset(t)=Offset_0e^{-kt}
+\]
+
+示例：
+
+```cpp
+float Alpha =
+    1.f - FMath::Exp(-SmoothSpeed * DeltaTime);
+
+MeshOffset = FMath::Lerp(
+    MeshOffset,
+    FVector::ZeroVector,
+    Alpha);
+```
+
+特点：
+
+- 偏差大时恢复快。
+- 越接近目标越慢。
+- 表现比较柔和。
+- 通常需要设置很小的归零阈值。
+
+这是指数平滑的教学公式，UE CMC 的具体实现会使用自己的时间参数和离散更新公式。
+
+---
+
+## 16.6 插值与外推的区别
+
+### 插值 Interpolation
+
+已知两个历史位置。
+
+```cpp
+T1 = 100ms;
+P1 = 100;
+
+T2 = 150ms;
+P2 = 150;
+```
+
+求：
+
+```cpp
+T = 125ms;
+```
+
+结果：
+
+\[
+P=100+(150-100)\times0.5=125
+\]
+
+优点是稳定，缺点是需要保留历史状态，通常引入一定显示延迟。
+
+### 外推 Extrapolation
+
+已知当前位置和速度，预测接下来位置。
+
+\[
+P_{next}=P_{current}+V\Delta t
+\]
+
+```cpp
+FVector PredictedLocation =
+    LastLocation + LastVelocity * DeltaTime;
+```
+
+例如：
+
+```cpp
+LastLocation = 100;
+
+Velocity = 500 cm/s;
+
+DeltaTime = 0.05s;
+```
+
+预测：
+
+```cpp
+Location = 125;
+```
+
+优点是响应快，缺点是遇到突然转向、停下、闪避、击飞时可能预测错误。
+
+| 特性 | 插值 | 外推 |
+|---|---|---|
+| 使用信息 | 已知历史状态 | 当前状态与速度 |
+| 时间方向 | 过去两个状态之间 | 未来 |
+| 平滑性 | 高 | 依赖预测准确性 |
+| 额外显示延迟 | 通常存在 | 较低 |
+| 突然变向 | 较稳定 | 容易预测失败 |
+
+UE 默认 CMC 模拟代理包含根据最近状态继续模拟和视觉平滑的组合，它与一般意义上的固定延迟快照插值缓冲并不完全相同。
+
+---
+
+# 十七、逻辑位置 9.5 米，视觉位置 10 米，攻击检测用哪个？
+
+这个问题在中高级动作游戏面试中非常值得深入回答。
+
+假设：
+
+```cpp
+CapsuleLocation = 950 cm;
+
+MeshLocation = 1000 cm;
+```
+
+### 不同系统使用的位置
+
+| 系统 | 通常使用位置 |
+|---|---|
+| 角色移动碰撞 | 逻辑胶囊体 |
+| 地面检测 | 逻辑位置 |
+| 墙体阻挡 | 逻辑位置 |
+| 客户端动画表现 | 平滑后的 Mesh |
+| 武器拖尾 | 视觉武器 Socket |
+| 本地预测打击感 | 可以使用视觉轨迹 |
+| 服务器最终命中 | 权威碰撞状态或经过验证的历史状态 |
+| 服务器伤害 | 权威判定结果 |
+
+```mermaid
+flowchart TD
+    A["角色发生网络纠正"]
+
+    A --> B["逻辑位置 950 cm"]
+    A --> C["视觉位置 1000 cm"]
+
+    B --> D["移动碰撞"]
+    B --> E["服务器权威战斗判定"]
+
+    C --> F["动画与武器拖尾"]
+    C --> G["本地预测命中特效"]
+
+    E --> H["最终伤害结果"]
+    G --> I["等待确认或修正"]
+```
+
+## 一个容易踩的坑
+
+如果本地攻击检测使用：
+
+```cpp
+WeaponMesh->GetSocketLocation(
+    TEXT("SwordTip"));
+```
+
+这个 Socket 可能已经受到 Mesh 网络平滑偏移的影响。
+
+因此服务器和客户端获得的刀尖位置可能不同。
+
+商业动作游戏可以采用：
+
+1. 客户端使用视觉骨骼轨迹提前播放打击表现。
+2. 服务器使用权威骨骼轨迹或预烘焙攻击轨迹。
+3. 服务器通过合理的延迟补偿判断合法命中。
+4. 对表现与判定偏差设置可控容差。
+5. 服务器确认最终伤害。
+
+对于后续移动与碰撞，不应该为了视觉平滑而直接让权威逻辑胶囊体长时间停留在错误位置。
+
+另外，如果代码确实使用发生偏移的骨骼或物理资产做碰撞，那部分检测会受到真实组件变换影响。必须明确每一种检测读取的是哪一套 Transform。
+
+---
+
+# 十八、实战：自定义冲刺移动预测
+
+假设角色普通移动速度：
+
+```cpp
+MaxWalkSpeed = 600;
+```
+
+冲刺速度：
+
+```cpp
+SprintSpeed = 900;
+```
+
+很多初学者直接写：
+
+```cpp
+void StartSprint()
+{
+    GetCharacterMovement()->MaxWalkSpeed = 900;
+}
+```
+
+如果只修改客户端，服务器仍然按照 600 计算。
+
+结果：
+
+```cpp
+客户端移动 900
+
+服务器移动 600
+
+持续产生位置纠正
+```
+
+一种可靠的设计是将冲刺输入接入 SavedMove。
+
+---
+
+## 18.1 扩展 Compressed Flags
+
+`FSavedMove_Character` 提供自定义标志位。
+
+常用标志如下。
+
+```cpp
+FLAG_JumpPressed = 0x01;
+FLAG_WantsToCrouch = 0x02;
+
+FLAG_Custom_0 = 0x10;
+FLAG_Custom_1 = 0x20;
+FLAG_Custom_2 = 0x40;
+FLAG_Custom_3 = 0x80;
+```
+
+可以分配：
+
+| 标志 | 用途示例 |
+|---|---|
+| Custom_0 | 冲刺输入 |
+| Custom_1 | 滑铲输入 |
+| Custom_2 | 特殊移动请求 |
+| Custom_3 | 自定义运动状态 |
+
+---
+
+## 18.2 自定义 SavedMove
+
+```cpp
+class FSavedMove_Action
+    : public FSavedMove_Character
+{
+public:
+
+    bool bSavedSprint = false;
+
+    virtual void Clear() override
+    {
+        FSavedMove_Character::Clear();
+
+        // 防止对象池复用残留
+        bSavedSprint = false;
+    }
+
+    virtual void SetMoveFor(
+        ACharacter* Character,
+        float DeltaTime,
+        const FVector& NewAccel,
+        FNetworkPredictionData_Client_Character& Data
+    ) override
+    {
+        FSavedMove_Character::SetMoveFor(
+            Character,
+            DeltaTime,
+            NewAccel,
+            Data);
+
+        const auto* Movement =
+            CastChecked<UActionMovementComponent>(
+                Character->GetCharacterMovement());
+
+        // 保存当次移动的输入状态
+        bSavedSprint = Movement->bWantsSprint;
+    }
+
+    virtual uint8 GetCompressedFlags() const override
+    {
+        uint8 Flags =
+            FSavedMove_Character::GetCompressedFlags();
+
+        if (bSavedSprint)
+        {
+            Flags |= FLAG_Custom_0;
+        }
+
+        return Flags;
+    }
+};
+```
+
+---
+
+## 18.3 禁止跨冲刺状态合并
+
+```cpp
+virtual bool CanCombineWith(
+    const FSavedMovePtr& NewMove,
+    ACharacter* Character,
+    float MaxDelta
+) const override
+{
+    const auto* Other =
+        static_cast<const FSavedMove_Action*>(
+            NewMove.Get());
+
+    // 以前是普通行走，现在开始冲刺
+    // 不能把两段移动合并
+    if (bSavedSprint != Other->bSavedSprint)
+    {
+        return false;
+    }
+
+    return FSavedMove_Character::CanCombineWith(
+        NewMove,
+        Character,
+        MaxDelta);
+}
+```
+
+这里假设该移动组件所有 Move 都来自同一种自定义 Move 工厂。
+
+---
+
+## 18.4 服务器恢复冲刺标记
+
+```cpp
+void UActionMovementComponent::
+    UpdateFromCompressedFlags(uint8 Flags)
+{
+    Super::UpdateFromCompressedFlags(Flags);
+
+    bWantsSprint =
+        (Flags & FSavedMove_Character::FLAG_Custom_0)
+        != 0;
+}
+```
+
+服务器得到的是“玩家希望冲刺”的输入。
+
+是否允许冲刺仍然需要由权威逻辑判断。
+
+---
+
+## 18.5 双端使用相同速度规则
+
+```cpp
+float UActionMovementComponent::GetMaxSpeed() const
+{
+    const float BaseSpeed =
+        Super::GetMaxSpeed();
+
+    if (bWantsSprint &&
+        IsMovingOnGround() &&
+        !IsCrouching() &&
+        CanSprint())
+    {
+        return BaseSpeed * 1.5f;
+    }
+
+    return BaseSpeed;
+}
+```
+
+---
+
+## 18.6 Replay 时恢复历史冲刺状态
+
+```cpp
+virtual void PrepMoveFor(
+    ACharacter* Character
+) override
+{
+    FSavedMove_Character::PrepMoveFor(Character);
+
+    auto* Movement =
+        CastChecked<UActionMovementComponent>(
+            Character->GetCharacterMovement());
+
+    // 使用历史按键状态
+    Movement->bWantsSprint = bSavedSprint;
+}
+```
+
+还必须完成两个注册步骤：
+
+```cpp
+FNetworkPredictionData_Client_Character::
+    AllocateNewMove()
+```
+
+返回自定义 SavedMove。
+
+以及：
+
+```cpp
+UCharacterMovementComponent::
+    GetPredictionData_Client()
+```
+
+返回自定义客户端预测数据对象。
+
+附件中的 UE5 示例已经包含这两部分，以及重放完成后恢复本帧真实按键状态的处理。
+
+### 一个更深层的工程问题
+
+假设冲刺需要消耗体力，而服务器纠正到达时，当前体力已经与历史时刻不同。
+
+如果重放时读取当前体力：
+
+```cpp
+CanSprint()
+{
+    return CurrentStamina > 0;
+}
+```
+
+可能导致历史上能够冲刺的 Move 在重放时无法冲刺。
+
+这种情况下要考虑：
+
+- 将影响移动的必要历史状态纳入预测设计。
+- 使用明确的技能开始和结束时间。
+- 记录移动能力实例。
+- 让服务器权威状态与预测系统进行协调。
+- 避免在重放中重复消耗资源。
+
+---
+
+# 十九、自定义移动参数超过四个 bit 怎么办？
+
+例如闪避技能需要同步：
+
+```cpp
+DashDirection
+DashDistance
+DashDuration
+DashSkillID
+DashSequence
+```
+
+四个 `Custom Flags` 显然放不下。
+
+UE5 提供打包移动数据扩展机制。
+
+主要需要扩展：
+
+```cpp
+FSavedMove_Character
+
+FCharacterNetworkMoveData
+
+FCharacterNetworkMoveDataContainer
+```
+
+例如：
+
+```cpp
+struct FActionNetworkMoveData
+    : public FCharacterNetworkMoveData
+{
+    FVector_NetQuantizeNormal DashDirection =
+        FVector::ZeroVector;
+
+    uint16 DashSequence = 0;
+
+    virtual void ClientFillNetworkMoveData(
+        const FSavedMove_Character& ClientMove,
+        ENetworkMoveType MoveType
+    ) override
+    {
+        FCharacterNetworkMoveData::
+            ClientFillNetworkMoveData(
+                ClientMove,
+                MoveType);
+
+        const auto& ActionMove =
+            static_cast<const FSavedMove_Action&>(
+                ClientMove);
+
+        DashDirection = ActionMove.SavedDashDirection;
+        DashSequence = ActionMove.SavedDashSequence;
+    }
+};
+```
+
+还需实现：
+
+```cpp
+Serialize()
+```
+
+进行额外字段读写，并通过：
+
+```cpp
+SetNetworkMoveDataContainer()
+```
+
+注册包含自定义 NewMove、PendingMove 和 OldMove 数据对象的容器。
+
+服务器可在移动处理期间读取当前网络移动数据。
+
+需要注意，方向和请求序号可以作为输入，闪避最大距离、速度、无敌时间等规则应来自服务器可信配置。
+
+---
+
+# 二十、GAS PredictionKey 技能预测底层原理
+
+## 20.1 为什么有 CMC 预测还需要 GAS 预测？
+
+CMC 主要解决移动同步。
+
+GAS 则处理技能相关预测，例如：
+
+- 技能激活。
+- 技能消耗。
+- 部分 GameplayEffect。
+- GameplayTag。
+- GameplayCue。
+- 预测失败后的撤销。
+- 权威状态返回后的重复效果处理。
+
+| 系统 | 主要解决的问题 |
+|---|---|
+| CMC | 角色移动与移动纠正 |
+| GAS | 技能激活及可预测副作用 |
+| 历史回溯系统 | 延迟环境下的命中判定 |
+| 战斗表现系统 | 特效、伤害数字、震屏等 |
+
+---
+
+## 20.2 GAS 网络执行策略
+
+```cpp
+enum class EGameplayAbilityNetExecutionPolicy
+{
+    LocalPredicted,
+
+    LocalOnly,
+
+    ServerInitiated,
+
+    ServerOnly
+};
+```
+
+| 策略 | 中文 | 使用场景 |
+|---|---|---|
+| LocalPredicted | 本地预测 | 普攻、闪避、冲刺、玩家技能 |
+| LocalOnly | 仅本地 | 部分 UI、纯本地交互 |
+| ServerInitiated | 服务器发起 | 服务器决定并通知拥有者执行的技能 |
+| ServerOnly | 仅服务器 | 部分 AI、权威结算逻辑 |
+
+例如：
+
+```cpp
+UGA_Dodge::UGA_Dodge()
+{
+    NetExecutionPolicy =
+        EGameplayAbilityNetExecutionPolicy::
+        LocalPredicted;
+
+    InstancingPolicy =
+        EGameplayAbilityInstancingPolicy::
+        InstancedPerActor;
+}
+```
+
+---
+
+## 20.3 PredictionKey 是什么？
+
+`FPredictionKey` 是客户端预测操作与服务器对应操作之间的关联标识。
+
+例如：
+
+```cpp
+PredictionKey = 101;
+```
+
+客户端使用这次预测键激活闪避。
+
+```mermaid
+flowchart TD
+    A["预测键 101"]
+    A --> B["激活闪避技能"]
+    A --> C["预测扣除体力"]
+    A --> D["预测添加技能标签"]
+    A --> E["预测 GameplayCue"]
+    A --> F["关联预测 GameplayEffect"]
+```
+
+服务器收到技能请求时也获得对应的 PredictionKey。
+
+随后可以将服务器的处理结果与客户端此前创建的预测副作用关联起来。
+
+---
+
+## 20.4 PredictionKey 关键数据结构
+
+简化展示：
+
+```cpp
+struct FPredictionKey
+{
+    // 当前预测标识
+    int16 Current;
+
+    // 依赖的基础预测键
+    int16 Base;
+
+    // 是否由服务器发起
+    bool bIsServerInitiated;
+
+    bool IsValidKey() const;
+
+    bool IsValidForMorePrediction() const;
+
+    void GenerateDependentPredictionKey();
+
+    bool NetSerialize(...);
+};
+```
+
+其他关键结构：
+
+| 类型 | 作用 |
+|---|---|
+| `FPredictionKey` | 预测操作标识 |
+| `FScopedPredictionWindow` | 管理预测键有效作用域 |
+| `FPredictionKeyDelegates` | 拒绝、追赶等回调 |
+| `FReplicatedPredictionKeyMap` | 复制服务器已处理的预测键信息 |
+| `FGameplayAbilityActivationInfo` | 保存激活模式、激活预测键等 |
+| `FActiveGameplayEffect` | 保存生效中的 GE 及其预测信息 |
+
+对于客户端产生的 PredictionKey，服务器向下复制时通常只向原预测客户端提供有效的对应键，其他客户端不会获得相同的有效预测上下文。[Epic Developer Community](https://dev.epicgames.com/documentation/en-us/unreal-engine/API/Plugins/GameplayAbilities/FPredictionKey?application_version=5.5\&utm_source=chatgpt.com)
+
+---
+
+## 20.5 技能预测完整调用链
+
+以 LocalPredicted 技能为例。
+
+### 客户端
+
+```cpp
+UAbilitySystemComponent::TryActivateAbility()
+    ↓
+InternalTryActivateAbility()
+    ↓
+CanActivateAbility()
+    ↓
+建立预测上下文
+    ↓
+创建 PredictionKey
+    ↓
+CallServerTryActivateAbility()
+    ↓
+本地 CallActivateAbility()
+    ↓
+UGameplayAbility::ActivateAbility()
+    ↓
+CommitAbility()
+    ↓
+应用可预测消耗、冷却及表现
+```
+
+### 服务器
+
+```cpp
+ServerTryActivateAbility_Implementation()
+    ↓
+InternalServerTryActivateAbility()
+    ↓
+根据 AbilitySpecHandle 查找技能
+    ↓
+建立服务器对应预测上下文
+    ↓
+InternalTryActivateAbility()
+    ↓
+CanActivateAbility()
+    ↓
+权威激活或拒绝
+```
+
+部分步骤根据 RPC 批处理、事件触发、技能实例化策略和版本有所不同。
+
+---
+
+## 20.6 技能预测成功
+
+假设：
+
+```cpp
+初始体力 = 100
+
+闪避消耗 = 20
+
+PredictionKey = 101
+```
+
+```mermaid
+sequenceDiagram
+    participant C as 客户端 ASC
+    participant S as 服务器 ASC
+
+    C->>C: 创建预测键 101
+    C->>C: 本地激活闪避
+    C->>C: 预测体力 100 → 80
+    C->>S: TryActivateAbility + Key 101
+
+    S->>S: 校验技能、体力、状态
+    S->>S: 权威扣除体力
+    S-->>C: 激活成功
+    S-->>C: 复制属性和预测键处理进度
+
+    C->>C: 协调权威状态和预测副作用
+    C->>C: 最终体力保持 80
+```
+
+为什么不会重复扣除成 60？
+
+GAS 的属性预测采用增量修改与权威基础值协调的思路。
+
+例如：
+
+```cpp
+服务器已知基础体力 = 100;
+
+本地预测修改 = -20;
+
+客户端显示体力 = 80;
+```
+
+服务器确认后：
+
+```cpp
+服务器权威基础体力 = 80;
+
+清理本地预测修改 = 0;
+
+客户端最终显示体力 = 80;
+```
+
+GAS 会对适用的预测 GameplayEffect、属性聚合器及预测键状态进行处理。
+
+这里有一个非常重要的细节。
+
+**服务器通知技能激活成功，与服务器相关属性已经全部复制到客户端，是两个不同的时间点。**
+
+GAS 需要通过 PredictionKey 的 Catch Up 机制协调后续状态。
+
+---
+
+## 20.7 技能预测失败
+
+例如客户端认为自己还有体力，但是服务器已经处理了一次额外消耗。
+
+```mermaid
+sequenceDiagram
+    participant C as 客户端
+    participant S as 服务器
+
+    C->>C: 创建预测键 102
+    C->>C: 预测执行闪避
+    C->>S: 请求激活闪避
+
+    S->>S: 发现体力不足
+    S-->>C: ClientActivateAbilityFailed
+
+    C->>C: Reject PredictionKey 102
+    C->>C: 清理关联预测 GE
+    C->>C: 恢复可回滚的预测状态
+    C->>C: 处理技能取消与表现修正
+```
+
+GAS 中值得关注：
+
+```cpp
+FPredictionKeyDelegates
+
+NewRejectedDelegate()
+
+NewCaughtUpDelegate()
+
+NewRejectOrCaughtUpDelegate()
+```
+
+### 两种清理情况
+
+| 机制 | 含义 |
+|---|---|
+| Reject | 服务器拒绝客户端预测 |
+| Catch Up | 服务器权威状态已经追赶到这次预测 |
+
+二者都可能需要清理临时预测副作用，但业务含义不同。[Epic Developer Community](https://dev.epicgames.com/documentation/en-us/unreal-engine/API/Plugins/GameplayAbilities/FPredictionKey?application_version=5.5\&utm_source=chatgpt.com)
+
+---
+
+## 20.8 为什么预测期间不能随便生成 Actor？
+
+例如：
+
+```cpp
+void UGA_Fireball::ActivateAbility(...)
+{
+    GetWorld()->SpawnActor<AFireball>(...);
+}
+```
+
+如果客户端和服务器分别生成一个火球：
+
+- 客户端产生预测火球。
+- 服务器产生权威火球。
+- 权威火球复制给客户端。
+- 客户端可能看见两个火球。
+
+GAS PredictionKey 不会自动处理任意用户创建的 Actor、任意 C++ 变量和外部副作用。
+
+一种工程设计是：
+
+```cpp
+struct FPredictedProjectile
+{
+    int32 ProjectileSequence;
+
+    FPredictionKey PredictionKey;
+
+    TWeakObjectPtr<AActor> LocalVisualProjectile;
+};
+```
+
+收到服务器权威投射物后，根据可匹配的实例标识，让预测表现与权威投射物进行合并或切换。
+
+---
+
+## 20.9 PredictionWindow 预测窗口
+
+```cpp
+FScopedPredictionWindow PredictionWindow(
+    AbilitySystemComponent,
+    true);
+```
+
+它用于在适用的预测路径中建立或管理当前预测键作用域。
+
+一个容易出现的问题：
+
+```cpp
+ActivateAbility()
+{
+    // 此时存在初始预测窗口
+
+    ApplyPredictedEffect();
+
+    // 0.5 秒之后执行
+    StartDelayTask();
+}
+```
+
+0.5 秒后：
+
+```cpp
+OnDelayFinished()
+{
+    // 原来的预测窗口可能已经结束
+    ApplyAnotherEffect();
+}
+```
+
+此时不能假定最开始激活技能时的 PredictionKey 仍然适合继续预测。
+
+需要根据 AbilityTask 的同步机制建立新的预测上下文，并让服务器知道相应的操作及预测键。单纯在客户端创建一个新窗口并不能保证服务器自动执行这次业务逻辑。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/API/Plugins/GameplayAbilities/FScopedPredictionWindow/__ctor?utm_source=chatgpt.com)
+
+---
+
+## 20.10 哪些 GAS 行为适合预测？
+
+| 行为 | 建议 |
+|---|---|
+| 玩家技能激活 | 可以预测 |
+| 自身技能动画 | 可以预测 |
+| 自身体力消耗 | 可以预测 |
+| 部分属性 Modifier | 可以预测 |
+| GameplayTag 修改 | 可以预测 |
+| GameplayCue | 可以预测并处理重复 |
+| ExecutionCalculation 复杂结算 | 通常由服务器执行 |
+| Boss 最终掉血 | 服务器权威 |
+| 暴击结果 | 通常由服务器确认 |
+| 奖励掉落 | 服务器权威 |
+| 任意 SpawnActor | 需要额外预测管理 |
+
+GAS 内置预测有明确的能力边界，例如复杂 Execution 计算并不具备通用的内置预测支持。[Epic Developer Community](https://dev.epicgames.com/documentation/en-us/unreal-engine/API/Plugins/GameplayAbilities/FPredictionKey?application_version=5.5\&utm_source=chatgpt.com)
+
+---
+
+# 二十一、GAS 预测与 CMC 预测如何配合？
+
+假设玩家执行一次闪避。
+
+闪避涉及：
+
+```cpp
+技能激活
+
+消耗体力
+
+播放 Montage
+
+产生位移
+
+添加无敌状态
+
+播放残影特效
+```
+
+推荐职责划分如下。
+
+```mermaid
+flowchart TD
+    A["玩家按下闪避"]
+
+    A --> B["GAS 技能预测"]
+    A --> C["CMC 移动预测"]
+
+    B --> D["消耗、CD、Tag"]
+    B --> E["动画、GameplayCue"]
+
+    C --> F["移动输入与运动参数"]
+    C --> G["SavedMove、重放"]
+
+    D --> H["服务器权威技能校验"]
+    F --> I["服务器移动校验"]
+
+    H --> J["最终闪避结果"]
+    I --> J
+```
+
+## 一个非常常见的问题
+
+客户端同时发送：
+
+```cpp
+ServerTryActivateAbility();
+
+ServerMovePacked();
+```
+
+即使在客户端先调用了技能 RPC，也不能保证服务器在处理对应移动之前一定已经获得了预期的技能状态。
+
+尤其是：
+
+- ASC 在 PlayerState 上。
+- Character 移动位于另一个 ActorChannel。
+- 移动 RPC 可以丢失。
+- 存在移动合并。
+- 存在不同 RPC 可靠性。
+
+可能出现：
+
+```cpp
+客户端已经进入闪避移动
+
+服务器先处理移动
+
+服务器尚未激活对应闪避技能
+
+服务器按普通移动规则计算
+
+产生纠正
+```
+
+Epic 的网络移动技能实践也专门讨论了技能 RPC、移动合并及消息到达时机之间的问题。[Epic Developer Community](https://dev.epicgames.com/community/learning/tutorials/ywD1/unreal-engine-best-practices-for-networked-movement-abilities?utm_source=chatgpt.com)
+
+### 工程解决思路
+
+1. 将影响移动模拟的关键信息纳入 Move 数据。
+2. 对技能开始和结束边界禁止错误合并。
+3. 使用移动能力实例 ID 关联技能和移动。
+4. 必要时采用短暂、受限的等待或状态协调。
+5. 服务器独立检查技能合法性。
+6. 预测失败时同时清理技能状态和对应移动能力。
+
+对于 Root Motion Source，还需要考虑 Source 的身份匹配、时间进度、校正及重放，避免本地和服务器重复施加位移。
+
+---
+
+# 二十二、动作游戏攻击同步架构
+
+## 22.1 一次完整的普通攻击
+
+```mermaid
+sequenceDiagram
+    participant A as 攻击者客户端
+    participant S as 服务器
+    participant B as 其他客户端
+
+    A->>A: 本地预测攻击技能
+    A->>A: 播放 Montage 和刀光
+    A->>S: 攻击请求、方向、实例序号
+
+    S->>S: 验证技能合法性
+    S->>S: 建立权威攻击实例
+    S-->>B: 复制攻击状态
+
+    A->>A: 本地轨迹扫掠
+    A->>A: 预测打击表现
+
+    S->>S: 权威轨迹与命中检查
+    S->>S: 检查无敌、格挡、弹反
+    S->>S: GAS 伤害结算
+
+    S-->>A: 确认命中及权威属性
+    S-->>B: 受击状态与表现
+```
+
+---
+
+## 22.2 不建议同步每一帧动画骨骼
+
+假设一个角色有 150 根骨骼。
+
+每根骨骼包含位置、旋转、缩放。
+
+如果每帧同步所有骨骼，带宽开销非常大，而且不同客户端仍然需要处理插值和表现。
+
+正常情况下可以同步：
+
+```cpp
+USTRUCT()
+struct FRepAttackState
+{
+    GENERATED_BODY()
+
+    // 技能配置 ID
+    UPROPERTY()
+    int32 SkillID = 0;
+
+    // 本次攻击实例
+    UPROPERTY()
+    uint32 AttackSequence = 0;
+
+    // 连招段数
+    UPROPERTY()
+    uint8 ComboIndex = 0;
+
+    // 服务器开始时间
+    UPROPERTY()
+    double ServerStartTime = 0.0;
+
+    // 动画播放倍率
+    UPROPERTY()
+    float PlayRate = 1.f;
+};
+```
+
+远端客户端估算动画当前进度。
+
+```cpp
+double Now =
+    GetWorld()->GetGameState()
+        ->GetServerWorldTimeSeconds();
+
+double Elapsed =
+    Now - AttackState.ServerStartTime;
+
+float MontagePosition =
+    FMath::Max(0.0, Elapsed)
+    * AttackState.PlayRate;
+```
+
+`AGameStateBase::GetServerWorldTimeSeconds()` 提供客户端所维护的服务器世界时间估计，可用于这种跨端时间对齐。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/Engine/AGameStateBase?application_version=5.8\&utm_source=chatgpt.com)
+
+实际项目还需处理：
+
+- Montage Section 跳转。
+- 技能取消。
+- 攻速变化。
+- 暂停。
+- 命中停顿。
+- 连招切换。
+- Root Motion。
+- 动画资源尚未加载。
+
+---
+
+# 二十三、Lag Compensation 延迟补偿
+
+## 23.1 为什么需要延迟补偿？
+
+假设客户端看到怪物站在攻击范围内。
+
+```cpp
+玩家攻击距离 = 200 cm;
+
+客户端看到怪物距离 = 180 cm;
+```
+
+玩家挥刀后，请求经过网络发送给服务器。
+
+服务器收到时怪物已经移动到：
+
+```cpp
+怪物距离 = 230 cm;
+```
+
+如果服务器只使用当前碰撞状态，那么攻击就会判定失败。
+
+```mermaid
+sequenceDiagram
+    participant C as 客户端
+    participant S as 服务器
+
+    Note over C: 看到目标处于攻击范围
+    C->>S: 发送攻击请求
+    S->>S: 目标继续移动
+    Note over S: 收到请求，目标已离开范围
+    S->>S: 查询历史碰撞状态
+    S->>S: 根据允许的时间规则判断命中
+```
+
+延迟补偿系统的目标是结合玩家当时可见的历史状态，对服务器收到的动作进行合理判定。
+
+经典的延迟补偿研究也明确指出，除了网络传输延迟，还需要考虑客户端显示其他玩家时使用的插值延迟。[perso.univ-lyon1.fr](https://perso.univ-lyon1.fr/jean-claude.iehl/Public/educ/GAMA/2008/latency_compensating_methods.pdf?utm_source=chatgpt.com#page=12)
+
+---
+
+## 23.2 历史回溯时间如何计算？
+
+一种简化的估算模型：
+
+\[
+T_{query}
+=
+T_{receive}
+-
+D_{up}
+-
+D_{view}
+\]
+
+其中：
+
+| 符号 | 含义 |
+|---|---|
+| \(T_{receive}\) | 服务器收到攻击请求的时间 |
+| \(D_{up}\) | 客户端到服务器的上行耗时 |
+| \(D_{view}\) | 玩家出手时，目标画面相对服务器当时状态的年龄 |
+| \(T_{query}\) | 希望查询的历史目标时间 |
+
+例如：
+
+```cpp
+服务器收包时间 = 1100 ms;
+
+估计上行延迟 = 40 ms;
+
+目标画面年龄 = 60 ms;
+```
+
+计算：
+
+\[
+T_{query}=1100-40-60=1000ms
+\]
+
+服务器查询 1000 ms 时的目标碰撞状态。
+
+这里的 60 ms 已经包含目标状态下行传输与客户端展示延迟的估算，不能再次重复减去相同的下行延迟。
+
+### RTT 除以二准确吗？
+
+并不一定。
+
+```cpp
+上行延迟 ≈ RTT * 0.5
+```
+
+只在上下行比较对称时是一个合理近似。
+
+实际还存在：
+
+- 上下行不对称。
+- 排队延迟。
+- 网络抖动。
+- 客户端丢帧。
+- 服务器 Tick 等待。
+- 展示缓存变化。
+- 模拟代理外推。
+
+因此商业项目通常需要结合服务器维护的连接质量、客户端时间同步和攻击协议来限制查询时间。
+
+如果客户端已经提交了转换到服务器时间体系中的有效历史观察时间，就应进行验证而非重复减去网络延迟。
+
+---
+
+# 二十四、历史碰撞回溯 Server-side Rewind
+
+## 24.1 核心思想
+
+服务器保存最近一段时间内的角色碰撞快照。
+
+```mermaid
+flowchart LR
+    A["历史 900ms"] --> B["950ms"]
+    B --> C["1000ms"]
+    C --> D["1050ms"]
+    D --> E["当前 1100ms"]
+```
+
+当收到攻击请求后，查询相应时间的目标状态。
+
+UE 默认 CMC 的 SavedMove 并不会自动提供完整的服务器战斗历史回溯系统，这部分通常需要项目自行设计。
+
+---
+
+## 24.2 保存哪些历史数据？
+
+```cpp
+USTRUCT()
+struct FCombatHistoryFrame
+{
+    GENERATED_BODY()
+
+    // 统一服务器时间
+    double ServerTime = 0.0;
+
+    // 角色权威位置
+    FVector Location = FVector::ZeroVector;
+
+    // 角色旋转
+    FQuat Rotation = FQuat::Identity;
+
+    // 角色碰撞尺寸
+    float CapsuleRadius = 0.f;
+
+    float CapsuleHalfHeight = 0.f;
+
+    // 是否处于无敌状态
+    bool bInvincible = false;
+
+    // 是否处于格挡状态
+    bool bBlocking = false;
+
+    // 是否可以弹反
+    bool bParrying = false;
+
+    // 移动或生命周期版本
+    uint32 Epoch = 0;
+
+    // 关键受击碰撞体
+    TArray<FTransform> HitboxTransforms;
+};
+```
+
+实际工程中建议使用固定容量的环形缓冲区，并减少每帧动态内存分配。
+
+例如：
+
+```cpp
+static constexpr int32 HistoryCapacity = 32;
+
+FCombatHistoryFrame History[HistoryCapacity];
+
+int32 WriteIndex = 0;
+```
+
+写入：
+
+```cpp
+void SaveHistoryFrame(
+    const FCombatHistoryFrame& Frame)
+{
+    History[WriteIndex] = Frame;
+
+    WriteIndex =
+        (WriteIndex + 1) % HistoryCapacity;
+}
+```
+
+---
+
+## 24.3 保存多少帧比较合适？
+
+假设：
+
+```cpp
+服务器采样频率 = 30 Hz;
+
+最大回溯时间 = 200 ms;
+```
+
+理论上至少要覆盖：
+
+\[
+30\times0.2=6
+\]
+
+个采样间隔。
+
+为了保证插值两端可用并预留调度波动，可以保存更多快照，例如 10～16 帧。
+
+以下为设计示例。
+
+| 采样频率 | 单帧间隔 | 覆盖 200 ms 的间隔数 |
+|---|---:|---:|
+| 20 Hz | 50 ms | 4 |
+| 30 Hz | 33.33 ms | 6 |
+| 60 Hz | 16.67 ms | 12 |
+| 120 Hz | 8.33 ms | 24 |
+
+保存历史时间越长、采样越密，内存和 CPU 成本越高。
+
+---
+
+## 24.4 历史快照插值
+
+假设历史中保存：
+
+| 时间 | X 位置 |
+|---|---:|
+| 1000 ms | 100 |
+| 1050 ms | 150 |
+
+需要回溯：
+
+```cpp
+QueryTime = 1020 ms;
+```
+
+插值系数：
+
+\[
+\alpha=\frac{1020-1000}{1050-1000}=0.4
+\]
+
+结果：
+
+\[
+X=100+(150-100)\times0.4=120
+\]
+
+C++ 示例：
+
+```cpp
+bool InterpolateHistory(
+    const FCombatHistoryFrame& A,
+    const FCombatHistoryFrame& B,
+    double QueryTime,
+    FCombatHistoryFrame& OutFrame)
+{
+    // 不能跨越瞬移、复活等不连续状态
+    if (A.Epoch != B.Epoch)
+    {
+        return false;
+    }
+
+    if (B.ServerTime <= A.ServerTime)
+    {
+        return false;
+    }
+
+    if (QueryTime < A.ServerTime ||
+        QueryTime > B.ServerTime)
+    {
+        return false;
+    }
+
+    const double Alpha =
+        (QueryTime - A.ServerTime) /
+        (B.ServerTime - A.ServerTime);
+
+    OutFrame.ServerTime = QueryTime;
+
+    // 位置线性插值
+    OutFrame.Location = FMath::Lerp(
+        A.Location,
+        B.Location,
+        Alpha);
+
+    // 旋转使用四元数插值
+    OutFrame.Rotation = FQuat::Slerp(
+        A.Rotation,
+        B.Rotation,
+        Alpha);
+
+    return true;
+}
+```
+
+### 哪些状态不能简单插值？
+
+- 是否无敌。
+- 是否死亡。
+- 是否进入弹反窗口。
+- 是否霸体。
+- 是否已经发生瞬移。
+- 碰撞体是否开启。
+
+这些属于离散状态，应通过历史事件时间或明确的状态区间进行判断。
+
+例如：
+
+```cpp
+bool IsInvincibleAt(double QueryTime)
+{
+    return QueryTime >= InvincibleStartTime &&
+           QueryTime < InvincibleEndTime;
+}
+```
+
+如果只在 30 Hz 快照中记录一个 bool，可能无法准确还原一个非常短的完美闪避窗口。
+
+---
+
+# 二十五、历史碰撞检测如何实现？
+
+## 25.1 方案一：临时恢复历史碰撞体
+
+流程：
+
+1. 保存当前碰撞体状态。
+2. 将目标碰撞体恢复到历史位置。
+3. 执行 LineTrace、SphereSweep 等检测。
+4. 恢复目标当前状态。
+
+概念代码：
+
+```cpp
+bool ValidateHistoricalHit(...)
+{
+    // 保存当前状态
+    FHitboxSnapshot CurrentState =
+        CaptureCurrentHitboxes();
+
+    // 临时恢复历史状态
+    ApplyHistoricalHitboxes(HistoricalState);
+
+    // 执行历史碰撞检测
+    bool bHit = RunWeaponSweep();
+
+    // 恢复当前状态
+    RestoreHitboxes(CurrentState);
+
+    return bHit;
+}
+```
+
+优点：
+
+- 可以利用 UE 已有碰撞查询。
+- 比较直观。
+
+缺点：
+
+- 临时移动真实碰撞体可能影响其他查询。
+- 需要避免触发额外 Overlap 和物理副作用。
+- 多次查询、嵌套回溯容易出现恢复错误。
+- 并行查询需要处理线程安全。
+
+工程上如果选择这种方式，建议使用独立查询碰撞体，并通过作用域对象确保退出路径统一恢复。
+
+---
+
+## 25.2 方案二：独立历史碰撞数据
+
+推荐在战斗规模较大时考虑。
+
+不修改当前角色的实际世界位置。
+
+直接使用历史保存的几何数据进行数学检测。
+
+例如：
+
+```cpp
+struct FHistorySphere
+{
+    FVector Center;
+
+    float Radius;
+};
+```
+
+检测武器线段与历史球形碰撞体。
+
+```cpp
+bool CheckHistoricalSphereHit(
+    const FVector& WeaponStart,
+    const FVector& WeaponEnd,
+    float WeaponRadius,
+    const FHistorySphere& HistorySphere)
+{
+    // 找到武器线段上距离目标球心最近的点
+    const FVector ClosestPoint =
+        FMath::ClosestPointOnSegment(
+            HistorySphere.Center,
+            WeaponStart,
+            WeaponEnd);
+
+    const float RadiusSum =
+        WeaponRadius + HistorySphere.Radius;
+
+    // 平方距离比较，避免开方
+    return FVector::DistSquared(
+        ClosestPoint,
+        HistorySphere.Center)
+        <= FMath::Square(RadiusSum);
+}
+```
+
+数学原理是：
+
+\[
+D=\min_{t\in[0,1]}
+\left\|A+t(B-A)-C\right\|
+\]
+
+当：
+
+\[
+D\le R_{weapon}+R_{target}
+\]
+
+发生相交。
+
+### 示例
+
+武器扫掠半径：
+
+```cpp
+WeaponRadius = 10 cm;
+```
+
+目标碰撞半径：
+
+```cpp
+TargetRadius = 30 cm;
+```
+
+判定阈值：
+
+```cpp
+40 cm;
+```
+
+| 判定时刻 | 目标与刀路最短距离 | 结果 |
+|---|---:|---|
+| 当前收包时刻 | 70 cm | 未命中 |
+| 历史攻击时刻 | 20 cm | 命中 |
+
+附件中的独立 C++ 实验实现了这一过程。
+
+---
+
+## 25.3 动作游戏为什么比射击游戏更复杂？
+
+射击游戏的即时命中武器通常可以简化为一条射线或一次扫掠。
+
+动作游戏攻击可能包含：
+
+- 持续 200 ms 的挥刀轨迹。
+- 多段伤害。
+- 武器绕角色旋转。
+- 攻击者自身位移。
+- 目标持续移动。
+- 攻击窗口。
+- 格挡。
+- 弹反。
+- 无敌帧。
+- 位移技能打断。
+
+因此近战历史回溯通常需要检查整个有效攻击区间。
+
+```mermaid
+flowchart TD
+    A["获取权威攻击实例"]
+    A --> B["确定攻击有效窗口"]
+    B --> C["重建攻击者历史轨迹"]
+    C --> D["查询目标历史碰撞体"]
+    D --> E["分段扫掠检测"]
+    E --> F{"几何相交？"}
+    F -->|"否"| G["未命中"]
+    F -->|"是"| H["无敌、弹反、格挡检查"]
+    H --> I["伤害结算与去重"]
+```
+
+要避免仅回溯怪物位置，同时错误地使用攻击者当前刀尖位置。
+
+攻击者和目标的时间基准需要根据玩法规则明确设计。
+
+---
+
+# 二十六、完美闪避、弹反、霸体如何同步？
+
+## 26.1 完美闪避
+
+假设闪避技能配置：
+
+```cpp
+闪避开始时间 = 1000 ms;
+
+无敌开始时间 = 1050 ms;
+
+无敌结束时间 = 1250 ms;
+
+完美闪避窗口 = 1050~1120 ms;
+```
+
+Boss 的攻击在：
+
+```cpp
+HitTime = 1100 ms;
+```
+
+发生。
+
+那么：
+
+```cpp
+普通伤害 = 免疫
+
+完美闪避 = 触发
+```
+
+C++ 示例：
+
+```cpp
+EDodgeResult EvaluateDodge(
+    double HitTime,
+    const FDodgeHistory& Dodge)
+{
+    // 完美闪避优先
+    if (HitTime >= Dodge.PerfectStart &&
+        HitTime < Dodge.PerfectEnd)
+    {
+        return EDodgeResult::PerfectDodge;
+    }
+
+    // 普通无敌区间
+    if (HitTime >= Dodge.InvincibleStart &&
+        HitTime < Dodge.InvincibleEnd)
+    {
+        return EDodgeResult::Invincible;
+    }
+
+    return EDodgeResult::None;
+}
+```
+
+### 如果闪避请求比攻击判定晚到怎么办？
+
+这是商业战斗系统需要明确解决的时间冲突。
+
+可能采用：
+
+- 服务器短时间延迟确认关键伤害。
+- 请求时间经过验证后允许有限度回溯。
+- 对已经结算的伤害进行受控补偿。
+- 使用服务器当前状态进行严格判定。
+- 为 PvE 闪避设计一定宽容窗口。
+
+不同玩法可以使用不同策略。
+
+PvP 通常更重视双方公平性，PvE 可以适当侧重操作体验。
+
+历史数据只能提供证据，不能自动解决已经发生的死亡、掉落、连锁技能等不可轻易撤销的业务结果。
+
+---
+
+## 26.2 弹反 Parry
+
+弹反除了时间窗口，还可能需要检查攻击方向。
+
+```cpp
+bool CanParry(
+    const FVector& DefenderForward,
+    const FVector& DirectionToAttacker,
+    double HitTime)
+{
+    // 根据历史时间判断弹反窗口
+    if (!IsParryWindowActive(HitTime))
+    {
+        return false;
+    }
+
+    float Dot = FVector::DotProduct(
+        DefenderForward.GetSafeNormal(),
+        DirectionToAttacker.GetSafeNormal());
+
+    // 允许正前方左右各 60 度
+    return Dot >= 0.5f;
+}
+```
+
+数学依据：
+
+\[
+A\cdot B=\cos\theta
+\]
+
+\[
+\cos60^\circ=0.5
+\]
+
+服务器需要检查：
+
+- 是否处于弹反时间窗口。
+- 攻击是否允许弹反。
+- 攻击方向是否合法。
+- 是否满足体力要求。
+- 是否已经处理过该攻击段。
+
+---
+
+## 26.3 霸体 Super Armor
+
+霸体通常表示不会被常规攻击打断，具体规则由游戏设计决定。
+
+例如：
+
+```cpp
+void ResolveHit(const FHitContext& Hit)
+{
+    if (HasInvincible(Hit.Time))
+    {
+        return;
+    }
+
+    if (CanParry(Hit))
+    {
+        ExecuteParry();
+        return;
+    }
+
+    // 正常扣血
+    ApplyDamage(Hit.Damage);
+
+    // 霸体只影响受击打断
+    if (!HasSuperArmor(Hit.Time))
+    {
+        ApplyHitReaction();
+    }
+}
+```
+
+| 状态 | 是否扣血 | 是否被打断 |
+|---|---|---|
+| 普通状态 | 是 | 根据攻击决定 |
+| 无敌 | 否 | 否 |
+| 霸体 | 通常是 | 通常否 |
+| 格挡 | 可能减伤 | 根据规则 |
+| 弹反成功 | 通常否 | 通常否 |
+
+---
+
+# 二十七、如何防止一次攻击重复伤害？
+
+假设一次挥刀持续 10 帧。
+
+每帧都检测到同一个 Boss。
+
+不做处理就可能造成 10 次伤害。
+
+可以为攻击实例设计命中标识。
+
+```cpp
+struct FHitIdentity
+{
+    uint32 AttackSequence;
+
+    uint16 HitIndex;
+
+    uint32 TargetID;
+};
+```
+
+示例：
+
+```cpp
+bool TryApplyHit(
+    uint32 AttackSequence,
+    uint16 HitIndex,
+    AActor* Target)
+{
+    FHitKey Key(
+        AttackSequence,
+        HitIndex,
+        Target);
+
+    // 已经处理过本段攻击
+    if (ProcessedHits.Contains(Key))
+    {
+        return false;
+    }
+
+    // 服务器权威检查
+    if (!ValidateHit(Target))
+    {
+        return false;
+    }
+
+    ProcessedHits.Add(Key);
+
+    ApplyAuthoritativeDamage(Target);
+
+    return true;
+}
+```
+
+假设当前集合属于一个独立攻击者。
+
+| AttackSequence | HitIndex | Target | 允许伤害 |
+|---|---:|---|---|
+| 1001 | 0 | Boss | 是 |
+| 1001 | 0 | Boss | 否 |
+| 1001 | 1 | Boss | 是 |
+| 1002 | 0 | Boss | 是 |
+
+如果跨攻击者共用命中集合，还需要在 Key 中加入攻击者身份。
+
+这种设计也能处理客户端重复提交命中消息、RPC 重试和部分预测事件重复的问题。
+
+---
+
+# 二十八、弱网处理
+
+## 28.1 弱网主要有哪些问题？
+
+| 问题 | 英文 | 实际影响 |
+|---|---|---|
+| 高延迟 | Latency | 操作确认慢 |
+| 丢包 | Packet Loss | 移动缺失、RPC 丢失 |
+| 网络抖动 | Jitter | 远端角色时快时慢 |
+| 乱序 | Out of Order | 旧状态覆盖新状态的风险 |
+| 重复包 | Duplication | 重复业务请求 |
+| 带宽不足 | Bandwidth Saturation | 复制延迟、更新频率下降 |
+| 短暂断网 | Disconnection | 预测历史累积、状态失效 |
+
+---
+
+## 28.2 移动丢包
+
+假设：
+
+```cpp
+Move 101 发送成功
+
+Move 102 丢失
+
+Move 103 发送成功
+```
+
+如果 Move 102 是普通持续向前移动，后续输入和移动时间差可能已经能够部分恢复运动趋势。
+
+如果 Move 102 包含一个短暂跳跃或者特殊输入，则可能需要：
+
+- 重要 Move 冗余。
+- `IsImportantMove()`。
+- 禁止跨边界合并。
+- 持续状态标记。
+- 动作实例序号。
+- 必要的技能请求协议。
+
+```mermaid
+sequenceDiagram
+    participant C as 客户端
+    participant S as 服务器
+
+    C->>S: Move 101
+    C--xS: Move 102 跳跃
+    C->>S: OldMove 102 + NewMove 103
+    S->>S: 处理有效历史输入
+    S-->>C: 确认已处理进度
+```
+
+Important Move 冗余能够降低关键输入丢失概率，但不能替代所有需要可靠确认的业务协议。
+
+---
+
+## 28.3 乱序与旧状态覆盖
+
+自定义技能事件可以增加序号。
+
+```cpp
+uint16 LastProcessedSequence;
+```
+
+不能永远直接使用：
+
+```cpp
+if (NewSequence <= LastSequence)
+{
+    return;
+}
+```
+
+因为 `uint16` 到 65535 后会回绕为 0。
+
+可以采用模序号比较。
+
+```cpp
+bool IsNewerSequence(
+    uint16 NewSequence,
+    uint16 OldSequence)
+{
+    const uint16 Delta =
+        static_cast<uint16>(
+            NewSequence - OldSequence);
+
+    return Delta != 0 &&
+           Delta < 32768;
+}
+```
+
+这个比较依赖未决序号跨度小于半个序号空间，并且需要结合角色重生、重连和生命周期管理。
+
+---
+
+## 28.4 高延迟下的预测历史
+
+如果客户端每秒产生 60 次移动。
+
+RTT 为 200 ms。
+
+粗略估算未确认移动覆盖：
+
+\[
+60\times0.2=12
+\]
+
+约 12 个渲染帧对应的输入时间。
+
+实际 SavedMove 数量受移动合并、服务器确认频率和发送调度影响。
+
+当出现频繁纠正：
+
+```cpp
+每次纠正重放 12 段移动
+```
+
+就有可能额外执行大量：
+
+- 碰撞查询。
+- 地面检测。
+- 台阶检测。
+- 自定义物理。
+- Root Motion 计算。
+
+因此网络问题也可能转化为客户端 CPU 性能问题。
+
+---
+
+## 28.5 网络抖动如何处理？
+
+可以为自定义快照同步系统设计动态插值缓冲。
+
+例如：
+
+| 网络状态 | 展示缓冲示例 |
+|---|---:|
+| 稳定低延迟 | 50 ms |
+| 一般网络 | 80 ms |
+| 抖动明显 | 120 ms |
+| 严重抖动 | 150 ms |
+
+这些是调参示例，不是 UE 固定默认值。
+
+增加缓冲可以改善平滑性，也会增加视觉延迟。
+
+对于近战动作游戏，过大的缓冲可能导致玩家看到的敌人位置严重落后于服务器，需要与历史回溯方案共同设计。
+
+---
+
+## 28.6 断线重连
+
+重连后不建议无限重放断线过程中缓存的技能输入。
+
+通常应重新获取：
+
+- 玩家权威位置。
+- 血量、体力。
+- 当前 Buff。
+- 当前技能状态。
+- 技能 CD。
+- 当前关卡和战斗进度。
+- 当前 Boss 状态。
+- 当前移动能力。
+
+并清理失效的：
+
+- SavedMove。
+- 预测技能上下文。
+- 历史 PredictionKey。
+- 旧攻击实例。
+- 本地预测投射物。
+- 未确认的临时表现。
+
+对于购买、奖励结算等关键业务，应由独立业务层提供一致性与幂等处理。
+
+---
+
+# 二十九、网络同步性能优化
+
+## 29.1 NetUpdateFrequency
+
+```cpp
+NetUpdateFrequency = 30.f;
+
+MinNetUpdateFrequency = 10.f;
+```
+
+表示 Actor 参与网络更新调度的频率相关设置。
+
+注意：
+
+**NetUpdateFrequency 设置成 30，并不代表每秒一定收到 30 次完整属性更新。**
+
+还取决于：
+
+- 属性是否变化。
+- Actor 是否相关。
+- 是否休眠。
+- 网络连接是否饱和。
+- 服务器 Tick。
+- 对应复制系统的调度策略。
+
+---
+
+## 29.2 Relevancy 网络相关性
+
+服务器没有必要向所有玩家同步整个地图上的所有怪物。
+
+相关入口：
+
+```cpp
+AActor::IsNetRelevantFor()
+```
+
+常用配置：
+
+```cpp
+bAlwaysRelevant = true;
+
+bOnlyRelevantToOwner = true;
+
+bNetUseOwnerRelevancy = true;
+
+NetCullDistanceSquared = ...;
+```
+
+这些选项需要根据目标需求分别设置。
+
+例如：
+
+```cpp
+// 100 米内参与距离相关性判断
+NetCullDistanceSquared =
+    FMath::Square(10000.f);
+```
+
+服务器传统复制调度会根据候选 Actor、连接相关性、优先级和带宽情况决定复制对象。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/Engine/Engine/UNetDriver/ServerReplicateActors?application_version=5.5\&utm_source=chatgpt.com)
+
+---
+
+## 29.3 Dormancy 网络休眠
+
+适用于长期不变化的对象。
+
+例如：
+
+- 宝箱。
+- 场景机关。
+- 长时间不变化的交互物。
+- 已经静止的部分场景对象。
+
+```cpp
+SetNetDormancy(DORM_DormantAll);
+```
+
+状态发生变化时：
+
+```cpp
+FlushNetDormancy();
+
+bOpened = true;
+
+ForceNetUpdate();
+```
+
+休眠对象需要在修改复制状态时正确唤醒或刷新休眠，避免客户端长期看不到变化。
+
+---
+
+## 29.4 条件复制
+
+```cpp
+DOREPLIFETIME_CONDITION(
+    AMyCharacter,
+    Inventory,
+    COND_OwnerOnly);
+```
+
+| 条件 | 用途 |
+|---|---|
+| `COND_None` | 正常复制 |
+| `COND_OwnerOnly` | 只向所属连接复制 |
+| `COND_SkipOwner` | 跳过所属连接 |
+| `COND_SimulatedOnly` | 模拟代理 |
+| `COND_AutonomousOnly` | 自主代理 |
+| `COND_InitialOnly` | 初始复制 |
+| `COND_Custom` | 自定义条件 |
+
+例如：
+
+- 背包只需要同步给自己。
+- 远端移动表现状态可以复制给模拟代理。
+- 固定初始化信息可以使用 InitialOnly。
+
+---
+
+## 29.5 Replication Graph
+
+传统复制系统在大量 Actor 和大量连接下，可能产生较高的相关性筛选成本。
+
+例如：
+
+```cpp
+10000 个怪物
+
+100 个玩家
+```
+
+朴素的逐连接逐 Actor 检查理论上可能达到：
+
+\[
+10000\times100=1,000,000
+\]
+
+次候选检查。
+
+Replication Graph 通过持久化节点、空间划分和共享 Actor 列表等机制降低候选筛选成本。
+
+```mermaid
+flowchart TB
+    A["Replication Graph"]
+    A --> B["空间网格节点"]
+    A --> C["始终相关节点"]
+    A --> D["玩家专属节点"]
+    A --> E["休眠相关节点"]
+
+    B --> F["区域 A 怪物"]
+    B --> G["区域 B 怪物"]
+
+    F --> H["附近玩家连接"]
+    C --> H
+    D --> H
+```
+
+典型节点：
+
+```cpp
+UReplicationGraphNode_GridSpatialization2D
+
+UReplicationGraphNode_ActorList
+
+UReplicationGraphNode_AlwaysRelevant
+
+UReplicationGraphNode_AlwaysRelevant_ForConnection
+```
+
+Replication Graph 主要优化哪些 Actor 需要参与对应连接的复制。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/replication-graph-in-unreal-engine?lang=en-US\&utm_source=chatgpt.com)
+
+---
+
+## 29.6 Iris 与传统复制系统区别
+
+UE5 还提供 Iris 复制系统。
+
+| 模块 | 传统复制系统 | Iris |
+|---|---|---|
+| 属性复制描述 | FRepLayout | Replication State Descriptor |
+| 对象表示 | ActorChannel、ObjectReplicator 等 | NetRefHandle、Replication Bridge 等 |
+| 数据组织 | 属性变化列表 | 复制状态和 ChangeMask 等 |
+| 调度 | 传统复制调度 | Filtering、Prioritization 等机制 |
+| 序列化 | 传统属性网络序列化 | Iris NetSerializer 体系 |
+
+Iris 是可选择启用的复制系统。分析项目时必须先确认使用的复制后端，不能将所有传统 `FRepLayout` 调用链直接套到 Iris 上。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/iris-replication-system-in-unreal-engine?lang=en-US\&utm_source=chatgpt.com)
+
+---
+
+# 三十、如何调试 UE5 网络同步？
+
+## 30.1 模拟弱网
+
+可以在 PIE 的 Network Emulation 中配置，也可以使用控制台命令。
+
+```cpp
+// 模拟出站延迟 100 ms
+NetEmulation.PktLag 100
+```
+
+```cpp
+// 模拟 5% 出站丢包
+NetEmulation.PktLoss 5
+```
+
+```cpp
+// 模拟延迟抖动
+NetEmulation.PktLagVariance 30
+```
+
+```cpp
+// 模拟入站延迟范围
+NetEmulation.PktIncomingLagMin 30
+NetEmulation.PktIncomingLagMax 70
+```
+
+关闭：
+
+```cpp
+NetEmulation.PktLag 0
+NetEmulation.PktLoss 0
+NetEmulation.PktLagVariance 0
+NetEmulation.PktIncomingLagMin 0
+NetEmulation.PktIncomingLagMax 0
+```
+
+注意，`PktLag` 是出站延迟设置。如果客户端和服务器分别设置 100 ms 出站延迟，最终额外 RTT 可能接近 200 ms。官方网络模拟文档还列出了乱序、重复、入站丢包等配置。[Epic Developer Community](https://dev.epicgames.com/documentation/en-us/unreal-engine/using-network-emulation-in-unreal-engine?utm_source=chatgpt.com)
+
+---
+
+## 30.2 查看角色位置纠正
+
+常用调试命令：
+
+```cpp
+p.NetShowCorrections 1
+```
+
+```cpp
+p.NetCorrectionLifetime 4
+```
+
+```cpp
+stat net
+```
+
+可以结合移动日志观察角色位置修正与网络状态。部分调试命令依赖引擎版本和构建配置。
+
+---
+
+## 30.3 Networking Insights
+
+启动参数：
+
+```cpp
+-trace=net -NetTrace=1 -tracehost=localhost
+```
+
+可以查看：
+
+- 数据包大小。
+- RPC 开销。
+- Actor 复制。
+- 属性复制占用。
+- 包内容。
+- 网络事件与统计。
+
+Networking Insights 属于 Unreal Insights 的网络分析工具。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/networking-insights-in-unreal-engine?lang=en-US\&utm_source=chatgpt.com)
+
+---
+
+## 30.4 推荐源码断点
+
+| 调试目标 | 推荐断点 |
+|---|---|
+| 服务器复制哪些 Actor | `UNetDriver::ServerReplicateActors` |
+| Actor 是否发生复制 | `UActorChannel::ReplicateActor` |
+| 属性复制 | `FObjectReplicator::ReplicateProperties` |
+| 属性差异检测 | `FRepLayout::CompareProperties` |
+| RPC 发送 | `UNetDriver::ProcessRemoteFunction` |
+| RPC 接收 | `FObjectReplicator::ReceivedRPC` |
+| OnRep 回调 | `FObjectReplicator::CallRepNotifies` |
+| 客户端预测移动 | `ReplicateMoveToServer` |
+| 保存历史输入 | `FSavedMove_Character::SetMoveFor` |
+| 移动打包 | `CallServerMovePacked` |
+| 服务器移动重算 | `ServerMove_PerformMovement` |
+| 服务器误差检测 | `ServerCheckClientError` |
+| 服务器发送校正 | `ServerSendMoveResponse` |
+| 客户端处理校正 | `ClientHandleMoveResponse` |
+| Replay | `ClientUpdatePositionAfterServerUpdate` |
+| 网络平滑 | `SmoothCorrection` |
+| Mesh 更新 | `SmoothClientPosition_UpdateVisuals` |
+| GAS 激活 | `InternalTryActivateAbility` |
+| GAS 预测失败 | `ClientActivateAbilityFailed_Implementation` |
+| 预测追赶 | `FReplicatedPredictionKeyItem::OnRep` |
+
+---
+
+# 三十一、高频面试题及详细答案
+
+以下精选 25 道中高级 UE 游戏客户端岗位值得掌握的问题。
+
+## 1. UE 为什么采用 UDP？
+
+实时游戏需要低延迟通信。
+
+移动、朝向等高频状态具有时效性，旧数据重传可能增加等待。UE 可以在 UDP 上根据具体业务实现可靠、非可靠消息、确认、重传和顺序控制。
+
+关键操作使用可靠通信，高频状态可以采用更新覆盖、冗余发送和预测校正。
+
+---
+
+## 2. NetDriver、NetConnection、ActorChannel 有什么区别？
+
+- NetDriver 管理整个网络驱动和复制调度。
+- NetConnection 管理与一个远端的通信。
+- ActorChannel 管理某个 Actor 在某条连接上的复制生命周期和通信。
+- FObjectReplicator 负责具体对象的复制处理。
+
+三者属于不同管理层级。
+
+---
+
+## 3. 一个 Actor 对应几个 ActorChannel？
+
+传统复制系统中，一个 Actor 可以在多个相关网络连接上分别存在对应的 ActorChannel。
+
+因为不同连接的复制进度、相关性和确认情况不同。
+
+---
+
+## 4. UE 属性复制如何判断属性变化？
+
+传统复制系统使用反射生成 FRepLayout，通过属性比较、影子状态和变化列表确定需要复制的字段。
+
+同时维护共享变化历史与每连接发送状态。
+
+Push Model 可以通过主动标记属性 Dirty 减少部分轮询检测成本。
+
+---
+
+## 5. 属性复制和 RPC 有什么区别？
+
+属性复制主要表达持续状态，RPC 主要表达一次调用或事件。
+
+例如：
+
+- Boss 当前血量使用属性。
+- 玩家请求释放技能使用 Server RPC。
+- 短暂爆炸特效可以使用 Multicast RPC。
+
+后进入游戏的玩家需要知道当前重要状态，因此关键持续状态不能仅依靠一次瞬时 RPC。
+
+---
+
+## 6. 属性复制是否保证每一次变化？
+
+不保证。
+
+服务器在两次复制之间将血量从 100 修改为 90、80、70，客户端可能只收到 70。
+
+需要保留所有中间事件时，应额外设计事件传输机制。
+
+---
+
+## 7. Reliable RPC 是否绝对可靠？
+
+在有效连接和对应可靠通道生命周期内，UE 通过确认、重传和顺序处理提供可靠消息传输。
+
+如果连接断开、超时或发生严重错误，业务操作仍可能无法完成。
+
+可靠 RPC 也不提供跨 Actor 的全局顺序保证。
+
+---
+
+## 8. 为什么客户端不能直接对怪物调用 Server RPC？
+
+怪物通常不属于该客户端的 Owning Connection。
+
+客户端应通过自己拥有的 Actor 或组件向服务器提交请求，再由服务器验证目标和行为是否合法。
+
+---
+
+## 9. OnRep 是否一定按照属性声明顺序执行？
+
+不保证。
+
+存在相关性的多个字段可以组合为结构体，并统一通过一个 OnRep 处理。
+
+对更严格的状态一致性要求，可以增加版本号或整体序列化。
+
+---
+
+## 10. ServerMovePacked 为什么使用 Unreliable？
+
+角色移动属于高频通信。
+
+每帧使用可靠 RPC 会造成 重传、队头阻塞和可靠缓冲区压力。
+
+CMC 使用移动历史、时间戳、重要移动冗余、确认与纠正等机制处理移动一致性。
+
+---
+
+## 11. 客户端移动发送的是输入还是位置？
+
+两者都有。
+
+输入用于服务器重算，位置用于服务器误差校验。
+
+此外通常还包含时间戳、控制旋转、压缩输入标记、移动模式和移动基座等信息。
+
+---
+
+## 12. SavedMove 有什么作用？
+
+SavedMove 保存客户端历史移动输入和相关模拟状态，用于：
+
+- 移动合并。
+- 网络数据组织。
+- 重要移动冗余。
+- 服务器确认。
+- 客户端纠正重放。
+
+---
+
+## 13. 为什么不直接把整个 SavedMove 发给服务器？
+
+SavedMove 中存在大量仅用于本地重放、状态恢复和移动合并的数据。
+
+UE 使用 FCharacterNetworkMoveData 提取服务器所需的字段，再通过 Packed RPC 发送，降低网络开销。
+
+---
+
+## 14. 什么是客户端预测？
+
+客户端收到玩家输入后立即基于本地游戏状态执行移动或技能。
+
+服务器随后处理请求并返回权威结果。
+
+预测主要解决操作响应延迟，需要配合确认、纠正和失败恢复机制。
+
+---
+
+## 15. 服务器纠正后为什么需要 Replay？
+
+因为服务器返回的是一个历史移动对应的权威状态。
+
+客户端收到回复时已经执行了更多输入。
+
+因此需要恢复历史权威状态，再重新执行所有尚未确认的移动，得到新的当前预测状态。
+
+---
+
+## 16. Replay 如何避免重复扣血、重复扣体力？
+
+移动模拟逻辑应具备可重放性。
+
+一次性副作用交给独立技能系统和事件系统管理，通过预测键、攻击实例 ID 和事件序号进行去重。
+
+不要在每次可能被重放的物理模拟中直接执行不可重复业务逻辑。
+
+---
+
+## 17. 为什么客户端和服务器使用相同输入仍然会移动不一致？
+
+可能存在：
+
+- 不同移动时间步长。
+- 移动合并。
+- 浮点误差。
+- 加速度量化。
+- 动态障碍位置差异。
+- 移动基座差异。
+- 客户端与服务器技能状态不同。
+- Root Motion 进度差异。
+- 碰撞场景不同。
+
+UE CMC 的预测同步不要求完整游戏世界达到严格确定性。
+
+---
+
+## 18. 逻辑位置和视觉位置不一致时，攻击检测用哪个？
+
+移动与物理阻挡通常使用逻辑碰撞位置。
+
+客户端表现可以使用视觉骨骼位置。
+
+最终伤害使用服务器权威碰撞状态或经过合法性验证的历史回溯状态，并根据具体玩法处理显示偏差与延迟补偿。
+
+---
+
+## 19. 如何实现支持网络预测的自定义冲刺？
+
+关键步骤：
+
+1. 扩展 CharacterMovementComponent。
+2. 扩展 FSavedMove_Character。
+3. 使用 SetMoveFor 保存输入。
+4. 使用 GetCompressedFlags 编码。
+5. 使用 UpdateFromCompressedFlags 解码。
+6. 使用 CanCombineWith 保护移动边界。
+7. 使用 PrepMoveFor 恢复历史状态。
+8. 注册自定义客户端预测数据和 Move 工厂。
+9. 双端使用可协调的速度与能力规则。
+
+参数较多时扩展 `FCharacterNetworkMoveData`。
+
+---
+
+## 20. GAS PredictionKey 有什么作用？
+
+将客户端预测操作、服务器权威操作和客户端产生的预测副作用关联起来。
+
+主要用于：
+
+- 预测失败撤销。
+- 预测成功后的状态协调。
+- 避免重复应用效果。
+- 管理依赖预测。
+- 识别服务器复制回来的对应预测操作。
+
+---
+
+## 21. PredictionKey 和 SavedMove 有什么区别？
+
+| 对比 | PredictionKey | SavedMove |
+|---|---|---|
+| 所属系统 | GAS | CMC |
+| 主要内容 | 预测操作标识 | 历史移动输入和状态 |
+| 主要用途 | 关联预测副作用 | 重算移动 |
+| 失败处理 | Reject、清理预测状态 | 恢复权威状态并 Replay |
+| 成功处理 | Catch Up 等协调机制 | ACK 并清除已确认移动 |
+
+两者需要在动作技能位移中协同工作。
+
+---
+
+## 22. 什么是延迟补偿？
+
+服务器根据经过验证的历史时间查询目标曾经的碰撞状态，从而让命中检测合理考虑玩家出手时的可见状态。
+
+必须限制回溯范围，校验时间来源，并考虑遮挡、无敌、移动过程和公平性。
+
+---
+
+## 23. 如何实现服务器历史回溯？
+
+- 环形缓冲区保存服务器历史快照。
+- 将攻击请求时间转换到统一服务器时间体系。
+- 验证回溯时间是否合法。
+- 获取前后两帧。
+- 插值连续空间状态。
+- 查询离散战斗状态。
+- 执行历史轨迹检测。
+- 校验行为合法性并去重。
+- 由服务器结算伤害。
+
+---
+
+## 24. 怎么优化大量怪物的网络同步？
+
+主要从以下方向优化：
+
+- 空间相关性。
+- Replication Graph。
+- 根据距离和战斗状态调整复制频率。
+- Dormancy。
+- 属性条件复制。
+- 网络量化。
+- FastArray 增量复制。
+- 动画本地重建。
+- 低重要性怪物使用简化同步数据。
+- 限制高成本历史碰撞数据的使用范围。
+
+核心目标是减少需要参与复制的对象数量、复制频率和单次复制的数据量。
+
+---
+
+## 25. 如何排查角色频繁橡皮筋式回拉？
+
+建议按照以下顺序排查：
+
+1. 打开角色位置纠正显示。
+2. 确认客户端与服务器最大移动速度是否一致。
+3. 检查自定义移动输入是否进入 SavedMove。
+4. 检查 GetCompressedFlags 与 UpdateFromCompressedFlags。
+5. 检查移动合并是否跨越技能边界。
+6. 检查 Replay 是否恢复必要的历史状态。
+7. 检查 Root Motion 和移动基座。
+8. 检查 ASC 技能状态与 CMC 移动到达顺序。
+9. 检查服务器动态碰撞体是否不同步。
+10. 使用 Networking Insights 分析网络延迟与丢包。
+
+直接放大服务器允许误差可能暂时掩盖现象，但无法解决真正的预测逻辑不一致。
+
+---
+
+# 三十二、最终总结：一套商业动作游戏网络架构
+
+将本文所有知识组合起来，可以设计以下系统。
+
+```mermaid
+flowchart TB
+    I["玩家输入系统"]
+
+    I --> M["CMC 移动预测"]
+    I --> G["GAS 技能预测"]
+
+    M --> SM["SavedMove<br/>移动历史"]
+    G --> PK["PredictionKey<br/>预测操作关联"]
+
+    SM --> RPC["网络传输层<br/>RPC、属性、序列化"]
+    PK --> RPC
+
+    RPC --> S["服务器权威战斗系统"]
+
+    S --> MV["移动模拟与速度检查"]
+    S --> AV["技能合法性校验"]
+    S --> RW["历史碰撞回溯"]
+    S --> DM["伤害、受击、弹反结算"]
+
+    MV --> R["权威结果复制"]
+    AV --> R
+    RW --> R
+    DM --> R
+
+    R --> CR["自主代理<br/>Correction 与 Replay"]
+    R --> GS["GAS<br/>Reject 与 Catch Up"]
+    R --> NS["模拟代理<br/>网络平滑"]
+
+    CR --> V["客户端最终表现"]
+    GS --> V
+    NS --> V
+```
+
+最后建议重点记住下面七个核心概念。
+
+| 核心技术 | 解决的问题 |
+|---|---|
+| 客户端预测 Prediction | 输入后立即响应 |
+| SavedMove | 保存尚未确认的移动历史 |
+| 服务器校验 Validation | 保证规则与最终结果可信 |
+| Correction + Replay | 修复预测误差并保留后续输入 |
+| Network Smoothing | 缓解远端移动更新不连续 |
+| GAS PredictionKey | 管理技能预测及预测副作用 |
+| Server-side Rewind | 在延迟环境下合理还原历史碰撞判定 |
+
+**对于中高级 UE5 动作游戏客户端岗位，最值得深入阅读的三套源码是 `CharacterMovementComponent.cpp`、`GameplayPrediction.h` 以及 `DataReplication.cpp` 与 `RepLayout.cpp` 组成的传统复制链路。**
+
+真正掌握它们之后，再分析冲刺回拉、闪避穿伤、技能重复扣费、远端角色抖动、攻击命中不一致等问题，就能够从底层定位具体原因。
