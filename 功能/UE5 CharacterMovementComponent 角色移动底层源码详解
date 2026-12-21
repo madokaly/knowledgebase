@@ -1,0 +1,5958 @@
+# UE5 CharacterMovementComponent 角色移动底层源码详解
+
+`UCharacterMovementComponent`，简称 **CMC（角色移动组件）**，是 UE5 `Character` 角色体系中最核心的组件之一，也是动作游戏客户端中非常值得深入研究的引擎模块。
+
+例如，在类似《鸣潮》的开放世界动作游戏中，以下功能都会涉及角色移动系统。
+
+- 行走、奔跑、冲刺、急停、转向。
+- 跳跃、二段跳、空中控制、下落、落地。
+- 上下楼梯、斜坡移动、悬崖检测。
+- 碰撞滑动、墙角处理、穿透修正。
+- 闪避、击飞、击退、滑翔、攀爬、跑墙。
+- Root Motion（根运动）、Root Motion Source（根运动源）。
+- 客户端预测、服务器校验、位置纠正、移动回放。
+- 多人游戏中的角色网络平滑。
+
+本文以 **UE5.6 的传统同步 CMC 实现**为主要讲解口径，结合 UE5 相邻版本的公开 API、源码分析及 Epic 官方网络移动文档。不同 UE5 小版本在重力方向、根运动处理和网络移动等细节上存在差异。
+
+文中的引擎代码均为保留核心逻辑的教学简化版，方便理解源码。
+
+另外准备了一份带中文注释的 C++ 示例工程代码，包含自定义移动组件、疾跑、滑翔、SavedMove、网络预测和数学验证脚本。
+
+**配套代码下载**：UE5_CMC_Lab.zip[UE5_CMC_Lab.zip](sandbox:/workspace/scratch/d30f1294f893/UE5_CMC_Lab.zip)
+
+数学验证脚本已运行通过。当前环境没有 UE5 编辑器，C++ 部分尚未进行引擎编译及多人联机实测。
+
+---
+
+# 一、CharacterMovementComponent 整体架构
+
+## 1.1 类继承关系
+
+```mermaid
+flowchart TD
+    A["UObject<br/>UE对象基础类"] --> B["UActorComponent<br/>Actor组件"]
+    B --> C["UMovementComponent<br/>移动组件基类"]
+    C --> D["UNavMovementComponent<br/>导航移动组件"]
+    D --> E["UPawnMovementComponent<br/>Pawn移动组件"]
+    E --> F["UCharacterMovementComponent<br/>角色移动组件"]
+    F --> G["UMyCharacterMovementComponent<br/>项目自定义移动组件"]
+
+    style F fill:#2563eb,color:#fff
+    style G fill:#16865c,color:#fff
+```
+
+各层职责如下。
+
+| 类 | 主要职责 |
+|---|---|
+| `UActorComponent` | 组件生命周期、Tick、注册和销毁 |
+| `UMovementComponent` | 基础位移、Sweep 检测、碰撞滑动、穿透修正 |
+| `UNavMovementComponent` | 导航移动、寻路相关接口 |
+| `UPawnMovementComponent` | Pawn 输入向量管理 |
+| `UCharacterMovementComponent` | 行走、跳跃、重力、地面检测、网络预测 |
+| 自定义移动组件 | 滑翔、攀爬、冲刺、跑墙等项目逻辑 |
+
+这里有一个面试常考点。
+
+**碰撞滑动和安全移动的基础实现，很多位于 `UMovementComponent` 中。**
+
+CMC 在继承这些能力的基础上，增加了角色专属处理，例如限制陡坡、防止滑动产生异常向上速度等。
+
+---
+
+## 1.2 Character 与 CMC 的关系
+
+```mermaid
+flowchart TD
+    PC["PlayerController<br/>玩家控制器"] --> A["ACharacter<br/>角色"]
+    A --> B["CapsuleComponent<br/>胶囊体·根组件"]
+    A --> C["CharacterMovementComponent<br/>角色移动逻辑"]
+    A --> D["SkeletalMeshComponent<br/>骨骼网格体"]
+    A --> E["AbilitySystemComponent<br/>项目可选的技能系统"]
+
+    C -->|"UpdatedComponent"| B
+    B -->|"附着关系"| D
+    D --> F["AnimInstance<br/>动画实例"]
+    F -->|"根运动数据"| C
+    E -->|"技能位移、击飞等请求"| C
+
+    style C fill:#2563eb,color:#fff
+    style B fill:#d97706,color:#fff
+```
+
+标准 `ACharacter` 中有三个非常重要的对象。
+
+| 对象 | 作用 |
+|---|---|
+| CapsuleComponent | 决定角色主体碰撞和逻辑位置 |
+| SkeletalMeshComponent | 决定角色模型和动画表现 |
+| CharacterMovementComponent | 计算速度、处理碰撞并移动胶囊体 |
+
+CMC 中有一个非常关键的变量。
+
+```cpp
+USceneComponent* UpdatedComponent;
+```
+
+表示当前移动组件负责移动的组件。
+
+对于标准 Character，通常有以下关系。
+
+```cpp
+CharacterMovement->UpdatedComponent
+    == Character->GetCapsuleComponent();
+```
+
+所以角色移动的基本过程是：
+
+```mermaid
+flowchart TD
+    A["玩家输入"] --> B["计算加速度"]
+    B --> C["计算速度"]
+    C --> D["计算期望位移"]
+    D --> E["移动胶囊体并进行碰撞检测"]
+    E --> F{"发生阻挡？"}
+    F -->|"否"| G["完成移动"]
+    F -->|"是"| H["台阶、滑动、落地、穿透处理"]
+    H --> G
+    G --> I["骨骼网格体跟随胶囊体"]
+```
+
+### 为什么角色通常使用胶囊体？
+
+主要有以下原因。
+
+- 碰撞检测成本较低。
+- 绕竖直轴旋转时碰撞形状不变。
+- 圆滑底部适合处理地面和斜坡。
+- 不容易被微小的墙角和凸起卡住。
+- 网络同步只需要维护相对简单的主体碰撞形状。
+
+角色的手、脚、武器等骨骼动画一般不会直接决定角色主胶囊体的移动碰撞。
+
+战斗系统可以另外使用 Physics Asset（物理资产）、HitBox（命中盒）、武器轨迹 Sweep 等方式进行攻击判定。
+
+---
+
+## 1.3 CMC 属于什么类型的物理模拟？
+
+CMC 的标准移动属于 **运动学角色控制器（Kinematic Character Controller）**。
+
+角色的速度、位移和碰撞响应主要由移动组件主动计算。
+
+例如：
+
+```cpp
+// 计算速度
+Velocity += Acceleration * DeltaTime;
+
+// 计算期望位移
+FVector Delta = Velocity * DeltaTime;
+
+// 通过碰撞查询执行移动
+SafeMoveUpdatedComponent(
+    Delta,
+    UpdatedComponent->GetComponentQuat(),
+    true,
+    Hit
+);
+```
+
+与常规刚体物理模拟的区别如下。
+
+| 对比项 | CMC 角色移动 | Chaos 刚体模拟 |
+|---|---|---|
+| 位置更新 | 移动组件主动控制 | 物理求解器计算 |
+| 重力 | CMC 根据移动模式处理 | 物理引擎积分 |
+| 碰撞响应 | Sweep、滑动、台阶等规则 | 接触约束、冲量求解 |
+| 角色控制 | 容易实现精确手感 | 受质量和物理响应影响 |
+| 网络预测 | 内置 Character 移动预测 | 需要对应的物理网络方案 |
+| 常见用途 | 玩家、NPC、怪物 | 箱子、碎片、物理道具 |
+
+这也是为什么角色开启胶囊体的 `Simulate Physics` 后，常规 CMC 移动可能失效。
+
+---
+
+# 二、源码位置及核心变量
+
+## 2.1 重点源码文件
+
+以下路径相对于 UE 引擎根目录。
+
+| 源码文件 | 重点内容 |
+|---|---|
+| `Engine/Source/Runtime/Engine/Private/Components/CharacterMovementComponent.cpp` | 移动、地面检测、网络预测等核心实现 |
+| `Engine/Source/Runtime/Engine/Classes/GameFramework/CharacterMovementComponent.h` | 参数、移动模式、SavedMove 等声明 |
+| `Engine/Source/Runtime/Engine/Private/Components/MovementComponent.cpp` | 安全移动、滑动、穿透修正 |
+| `Engine/Source/Runtime/Engine/Private/Components/PawnMovementComponent.cpp` | 输入处理 |
+| `Engine/Source/Runtime/Engine/Private/Character.cpp` | 跳跃、落地、移动 RPC、角色状态 |
+| `Engine/Source/Runtime/Engine/Private/Pawn.cpp` | 移动输入累积 |
+| `Engine/Source/Runtime/Engine/Private/Components/PrimitiveComponent.cpp` | MoveComponent、碰撞查询 |
+
+建议第一次阅读时，优先从 `TickComponent` 和 `PerformMovement` 开始，遇到具体移动模式再进入相应的 `PhysXXX`。
+
+---
+
+## 2.2 高频核心变量
+
+### 速度和输入
+
+| 变量 | 中文含义 | 单位 |
+|---|---|---|
+| `Velocity` | 当前移动速度 | cm/s |
+| `Acceleration` | 当前输入加速度 | cm/s² |
+| `MaxAcceleration` | 最大输入加速度 | cm/s² |
+| `MaxWalkSpeed` | 最大行走速度 | cm/s |
+| `MaxWalkSpeedCrouched` | 最大蹲伏速度 | cm/s |
+| `MinAnalogWalkSpeed` | 最小模拟输入移动速度 | cm/s |
+| `AnalogInputModifier` | 摇杆等模拟输入强度 | 0～1 |
+
+### 摩擦和制动
+
+| 变量 | 中文含义 |
+|---|---|
+| `GroundFriction` | 地面摩擦系数，影响转向及默认制动 |
+| `BrakingFriction` | 独立制动摩擦系数 |
+| `BrakingFrictionFactor` | 制动摩擦倍率 |
+| `BrakingDecelerationWalking` | 地面固定制动减速度 |
+| `BrakingDecelerationFalling` | 空中固定制动减速度 |
+| `bUseSeparateBrakingFriction` | 是否使用独立制动摩擦 |
+| `BrakingSubStepTime` | 制动计算的子步时间 |
+
+### 地面和跳跃
+
+| 变量 | 中文含义 |
+|---|---|
+| `CurrentFloor` | 当前地面检测结果 |
+| `MaxStepHeight` | 最大可跨越台阶高度 |
+| `WalkableFloorAngle` | 最大可行走坡度角 |
+| `WalkableFloorZ` | 可行走地面法线阈值 |
+| `PerchRadiusThreshold` | 边缘站立半径阈值 |
+| `GravityScale` | 重力倍率 |
+| `JumpZVelocity` | 起跳速度 |
+| `AirControl` | 空中控制系数 |
+| `FallingLateralFriction` | 空中横向摩擦系数 |
+
+### 移动模拟和网络
+
+| 变量 | 中文含义 |
+|---|---|
+| `MovementMode` | 当前移动模式 |
+| `CustomMovementMode` | 自定义移动子模式 |
+| `MaxSimulationTimeStep` | 单次模拟的目标最大时间步长 |
+| `MaxSimulationIterations` | 最大模拟迭代次数 |
+| `bJustTeleported` | 是否发生不应计入常规速度的位移修正 |
+| `NetworkSmoothingMode` | 网络平滑模式 |
+| `ClientPredictionData` | 客户端预测数据 |
+| `ServerPredictionData` | 服务器预测相关数据 |
+
+这些参数及函数的详细声明可以在 CMC 的 API 和 UE5.6 头文件索引中查阅。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/Engine/GameFramework/UCharacterMovementComponent?application_version=5.5\&utm_source=chatgpt.com)
+
+---
+
+# 三、角色移动完整源码调用链
+
+这是整篇文章最重要的一张图，建议先掌握整体流程。
+
+```mermaid
+flowchart TD
+    A["Enhanced Input<br/>玩家操作"] --> B["AddMovementInput<br/>累积移动输入"]
+    B --> C["TickComponent<br/>移动组件每帧更新"]
+    C --> D["ConsumeInputVector<br/>消费输入"]
+    D --> E{"本地角色或模拟代理？"}
+
+    E -->|"本地控制"| F["ControlledCharacterMove"]
+    E -->|"模拟代理"| G["SimulatedTick"]
+    G --> H["SimulateMovement"]
+    H --> I["SmoothClientPosition"]
+
+    F --> J["CheckJumpInput<br/>处理跳跃"]
+    J --> K["计算 Acceleration"]
+    K --> L{"网络角色"}
+
+    L -->|"Authority"| M["PerformMovement"]
+    L -->|"AutonomousProxy"| N["ReplicateMoveToServer"]
+    N --> M
+
+    M --> O["处理平台、外力、角色状态、根运动"]
+    O --> P["StartNewPhysics"]
+
+    P --> Q["PhysWalking"]
+    P --> R["PhysFalling"]
+    P --> S["PhysSwimming / PhysFlying"]
+    P --> T["PhysCustom"]
+
+    Q --> U["CalcVelocity"]
+    U --> V["MoveAlongFloor"]
+    V --> W["SafeMoveUpdatedComponent"]
+    W --> X["StepUp / SlideAlongSurface"]
+    X --> Y["FindFloor / AdjustFloorHeight"]
+
+    R --> Z["空中控制、重力、碰撞、落地"]
+
+    style C fill:#2563eb,color:#fff
+    style M fill:#2563eb,color:#fff
+    style P fill:#2563eb,color:#fff
+    style Q fill:#16865c,color:#fff
+    style R fill:#16865c,color:#fff
+```
+
+注意，这张图展示的是主要执行路径。服务器对于远程玩家的移动，还会从移动 RPC 进入 `MoveAutonomous`，后面会详细分析。
+
+Epic 官方也将 `PerformMovement` 和 `StartNewPhysics` 作为角色移动模拟的核心入口。[Epic Developer Community](https://dev.epicgames.com/documentation/en-us/unreal-engine/understanding-networked-movement-in-the-character-movement-component-for-unreal-engine?application_version=5.6\&utm_source=chatgpt.com)
+
+---
+
+# 四、AddMovementInput 输入是如何变成速度的？
+
+## 4.1 AddMovementInput
+
+以第三人称游戏为例。
+
+```cpp
+void AMyCharacter::Move(const FInputActionValue& Value)
+{
+    // 获取二维输入
+    const FVector2D Input = Value.Get<FVector2D>();
+
+    // 获取控制器旋转
+    const FRotator ControlRotation =
+        Controller->GetControlRotation();
+
+    // 只保留水平旋转
+    const FRotator YawRotation(
+        0.f,
+        ControlRotation.Yaw,
+        0.f
+    );
+
+    // 获取摄像机水平前方
+    const FVector Forward =
+        FRotationMatrix(YawRotation)
+        .GetUnitAxis(EAxis::X);
+
+    // 获取摄像机水平右方
+    const FVector Right =
+        FRotationMatrix(YawRotation)
+        .GetUnitAxis(EAxis::Y);
+
+    AddMovementInput(Forward, Input.Y);
+    AddMovementInput(Right, Input.X);
+}
+```
+
+很多初学者认为调用 `AddMovementInput` 时角色就发生了位移。
+
+实际上，这一步主要负责累积移动请求。
+
+简化源码如下。
+
+```cpp
+void APawn::Internal_AddMovementInput(
+    FVector WorldAccel,
+    bool bForce)
+{
+    if (bForce || !IsMoveInputIgnored())
+    {
+        // 累积本帧输入
+        ControlInputVector += WorldAccel;
+    }
+}
+```
+
+例如当前角色朝向世界坐标 X 轴。
+
+| 输入 | 累积输入向量 |
+|---|---|
+| W | `(1, 0, 0)` |
+| S | `(-1, 0, 0)` |
+| D | `(0, 1, 0)` |
+| A | `(0, -1, 0)` |
+| W+D | `(1, 1, 0)` |
+| W+S | `(0, 0, 0)` |
+
+---
+
+## 4.2 ConsumeInputVector
+
+在移动组件 Tick 时，取出并清空累积输入。
+
+```cpp
+FVector APawn::Internal_ConsumeMovementInputVector()
+{
+    // 保存本帧最后一次输入
+    LastControlInputVector = ControlInputVector;
+
+    // 清空当前输入
+    ControlInputVector = FVector::ZeroVector;
+
+    return LastControlInputVector;
+}
+```
+
+对应两个常用接口。
+
+```cpp
+// 当前尚未消费的输入
+GetPendingMovementInputVector();
+
+// 最近一次消费的输入
+GetLastMovementInputVector();
+```
+
+---
+
+## 4.3 输入如何转换为加速度？
+
+主要经过两个函数。
+
+```cpp
+Acceleration = ScaleInputAcceleration(
+    ConstrainInputAcceleration(InputVector)
+);
+```
+
+### 第一步：ConstrainInputAcceleration
+
+约束输入加速度。
+
+普通地面和空中移动通常会移除重力方向上的输入分量。
+
+在默认 Z 轴朝上的情况下，可以简化为：
+
+```cpp
+FVector Result = InputVector;
+
+if (IsMovingOnGround() || IsFalling())
+{
+    Result.Z = 0.f;
+}
+
+return Result;
+```
+
+UE5 支持自定义重力方向的版本中，通常需要按重力所在平面进行投影。
+
+### 第二步：ScaleInputAcceleration
+
+限制输入长度并乘以最大加速度。
+
+```cpp
+FVector UCharacterMovementComponent::
+ScaleInputAcceleration(
+    const FVector& InputAcceleration) const
+{
+    return GetMaxAcceleration()
+        * InputAcceleration.GetClampedToMaxSize(1.f);
+}
+```
+
+数学公式：
+
+\[
+\vec a =
+a_{\max}
+\frac{\vec I}{\max(1,\|\vec I\|)}
+\]
+
+其中：
+
+- \(\vec I\) 为输入向量。
+- \(a_{\max}\) 为最大加速度。
+- \(\vec a\) 为最终输入加速度。
+
+### 为什么 W+D 不会比单独 W 跑得更快？
+
+假设：
+
+```cpp
+MaxAcceleration = 2048.f;
+```
+
+按 W：
+
+\[
+I=(1,0)
+\]
+
+\[
+a=(2048,0)
+\]
+
+按 W+D：
+
+\[
+I=(1,1)
+\]
+
+原始向量长度为：
+
+\[
+\sqrt{1^2+1^2}=\sqrt2
+\]
+
+限制长度之后：
+
+\[
+I'=(0.7071,0.7071)
+\]
+
+最终加速度：
+
+\[
+a=(1448.15,1448.15)
+\]
+
+加速度总长度仍然为：
+
+\[
+\|a\|=2048
+\]
+
+因此斜向移动不会天然获得约 41% 的额外加速度。
+
+**这里使用限制最大长度，可以保留摇杆输入 0.3、0.5 等小于 1 的输入强度。**
+
+---
+
+# 五、TickComponent 详解
+
+## 5.1 TickComponent 的职责
+
+`TickComponent` 是整个角色移动系统每帧运行的重要入口。
+
+主要负责：
+
+1. 获取并消费输入。
+2. 检查组件有效性。
+3. 处理客户端收到的服务器位置纠正。
+4. 根据角色网络身份选择移动路径。
+5. 处理本地移动或模拟代理。
+6. 处理部分物理交互。
+
+核心逻辑简化如下。
+
+```cpp
+void UCharacterMovementComponent::TickComponent(
+    float DeltaTime,
+    ELevelTick TickType,
+    FActorComponentTickFunction* ThisTickFunction)
+{
+    // 1. 获取并清空本帧移动输入
+    const FVector InputVector = ConsumeInputVector();
+
+    // 2. 检查是否可以更新
+    if (!HasValidData() ||
+        ShouldSkipUpdate(DeltaTime))
+    {
+        return;
+    }
+
+    Super::TickComponent(
+        DeltaTime,
+        TickType,
+        ThisTickFunction
+    );
+
+    // 3. 如果胶囊体使用刚体物理模拟
+    // 常规角色移动路径不再继续
+    if (UpdatedComponent->IsSimulatingPhysics())
+    {
+        return;
+    }
+
+    const ENetRole Role =
+        CharacterOwner->GetLocalRole();
+
+    if (Role > ROLE_SimulatedProxy)
+    {
+        // 4. 本地自主代理处理服务器纠正
+        if (Role == ROLE_AutonomousProxy)
+        {
+            ClientUpdatePositionAfterServerUpdate();
+        }
+
+        // 5. 本地控制角色
+        if (CharacterOwner->IsLocallyControlled())
+        {
+            ControlledCharacterMove(
+                InputVector,
+                DeltaTime
+            );
+        }
+
+        // 此处省略服务器远程玩家、
+        // 无控制器角色、平台等特殊分支
+    }
+    else if (Role == ROLE_SimulatedProxy)
+    {
+        // 6. 其他玩家的角色
+        SimulatedTick(DeltaTime);
+    }
+}
+```
+
+---
+
+## 5.2 不同网络身份的执行差异
+
+| 网络身份 | 中文含义 | 主要移动路径 |
+|---|---|---|
+| Authority | 权威端，本地控制角色或 AI | PerformMovement |
+| Authority | 服务器上的远程玩家 | ServerMove → MoveAutonomous |
+| AutonomousProxy | 客户端自己控制的角色 | ReplicateMoveToServer |
+| SimulatedProxy | 客户端看到的其他玩家 | SimulatedTick |
+
+### 高频面试问题
+
+**所有角色都会在 TickComponent 中直接调用 PerformMovement 吗？**
+
+不会。
+
+例如服务器上的远程玩家，其主要移动模拟通常由客户端发送的移动 RPC 驱动。
+
+其他客户端看到的模拟代理，主要根据最近接收到的同步状态进行模拟和网络平滑。
+
+这几条路径在源码中必须分开理解。[Epic Developer Community](https://dev.epicgames.com/documentation/en-us/unreal-engine/understanding-networked-movement-in-the-character-movement-component-for-unreal-engine?application_version=5.6\&utm_source=chatgpt.com)
+
+---
+
+## 5.3 ControlledCharacterMove
+
+这是本地角色从输入进入实际移动模拟的重要函数。
+
+```cpp
+void UCharacterMovementComponent::ControlledCharacterMove(
+    const FVector& InputVector,
+    float DeltaSeconds)
+{
+    // 1. 先判断是否需要跳跃
+    CharacterOwner->CheckJumpInput(DeltaSeconds);
+
+    // 2. 计算本次移动的加速度
+    Acceleration = ScaleInputAcceleration(
+        ConstrainInputAcceleration(InputVector)
+    );
+
+    // 3. 计算模拟输入强度
+    AnalogInputModifier =
+        ComputeAnalogInputModifier();
+
+    // 4. 根据网络角色执行移动
+    if (CharacterOwner->GetLocalRole()
+        == ROLE_Authority)
+    {
+        PerformMovement(DeltaSeconds);
+    }
+    else if (CharacterOwner->GetLocalRole()
+             == ROLE_AutonomousProxy)
+    {
+        ReplicateMoveToServer(
+            DeltaSeconds,
+            Acceleration
+        );
+    }
+}
+```
+
+### 为什么先处理跳跃？
+
+因为跳跃可能立即改变当前移动模式。
+
+例如：
+
+```cpp
+MOVE_Walking → MOVE_Falling
+```
+
+如果当前帧玩家按下跳跃，就应该尽早切换到空中运动逻辑，避免额外等待一帧。
+
+---
+
+# 六、PerformMovement 详解
+
+⭐⭐⭐⭐⭐ 面试核心
+
+`PerformMovement` 可以理解为 CMC 一次完整移动模拟的总调度函数。
+
+它负责组织本次移动需要处理的各种数据。
+
+## 6.1 核心执行流程
+
+```mermaid
+flowchart TD
+    A["PerformMovement"] --> B["有效性和物理状态检查"]
+    B --> C["MaybeUpdateBasedMovement<br/>更新移动平台"]
+    C --> D["保存旧位置和旧速度"]
+    D --> E["ApplyAccumulatedForces<br/>处理累积外力"]
+    E --> F["处理蹲伏、角色状态和待执行的 Launch"]
+    F --> G["准备 Root Motion / Root Motion Source"]
+    G --> H["StartNewPhysics<br/>执行当前移动模式"]
+    H --> I["UpdateCharacterStateAfterMovement"]
+    I --> J["PhysicsRotation<br/>旋转处理"]
+    J --> K["处理根运动旋转"]
+    K --> L["OnMovementUpdated"]
+    L --> M["保存平台、位置、速度等结果"]
+
+    style H fill:#2563eb,color:#fff
+```
+
+不同版本中，部分前置状态、根运动和 Launch 的处理顺序会有调整。
+
+## 6.2 简化源码
+
+```cpp
+void UCharacterMovementComponent::PerformMovement(
+    float DeltaSeconds)
+{
+    if (!HasValidData())
+    {
+        return;
+    }
+
+    // 1. 处理移动平台
+    MaybeUpdateBasedMovement(DeltaSeconds);
+
+    // 2. 保存移动前状态
+    const FVector OldLocation =
+        UpdatedComponent->GetComponentLocation();
+
+    const FVector OldVelocity = Velocity;
+
+    // 3. 处理冲量和外力
+    ApplyAccumulatedForces(DeltaSeconds);
+
+    // 4. 更新移动前角色状态
+    // 例如蹲伏、自定义移动模式切换
+    UpdateCharacterStateBeforeMovement(DeltaSeconds);
+
+    // 5. 处理 LaunchCharacter 请求
+    HandlePendingLaunch();
+
+    // 6. 准备动画根运动和根运动源
+    // 此处省略根运动提取和转换代码
+
+    // 7. 进入实际移动物理模拟
+    StartNewPhysics(DeltaSeconds, 0);
+
+    // 8. 更新移动后角色状态
+    UpdateCharacterStateAfterMovement(DeltaSeconds);
+
+    // 9. 处理角色朝向
+    // 实际源码会判断根运动等条件
+    PhysicsRotation(DeltaSeconds);
+
+    // 10. 通知移动更新
+    OnMovementUpdated(
+        DeltaSeconds,
+        OldLocation,
+        OldVelocity
+    );
+
+    // 11. 更新组件速度
+    UpdateComponentVelocity();
+}
+```
+
+---
+
+## 6.3 AddForce、AddImpulse、LaunchCharacter 的区别
+
+这三个接口在动作战斗游戏中经常使用。
+
+### AddForce —— 持续施加力
+
+```cpp
+Movement->AddForce(
+    FVector(100000.f, 0.f, 0.f)
+);
+```
+
+根据牛顿第二定律：
+
+\[
+F=ma
+\]
+
+\[
+a=\frac{F}{m}
+\]
+
+速度变化：
+
+\[
+\Delta v=\frac{F}{m}\Delta t
+\]
+
+适用于：
+
+- 持续吸引。
+- 风场。
+- 持续推力。
+- 旋涡技能。
+
+如果需要持续施力，通常需要在持续期间反复调用。
+
+### AddImpulse —— 瞬间施加冲量
+
+```cpp
+Movement->AddImpulse(
+    FVector(1000.f, 0.f, 300.f),
+    true
+);
+```
+
+冲量公式：
+
+\[
+J=m\Delta v
+\]
+
+\[
+\Delta v=\frac{J}{m}
+\]
+
+第二个参数 `bVelocityChange` 为 `true` 时，输入直接作为速度变化量，忽略质量。
+
+适用于：
+
+- 爆炸冲击。
+- 瞬间击退。
+- 受击弹开。
+
+### LaunchCharacter —— 设置发射速度
+
+```cpp
+Character->LaunchCharacter(
+    FVector(1000.f, 0.f, 600.f),
+    true,   // 覆盖水平速度
+    true    // 覆盖垂直速度
+);
+```
+
+内部会保存待执行的发射速度，在移动更新时应用，并进入 Falling 模式。
+
+适用于：
+
+- 击飞。
+- 弹射。
+- 空中挑飞。
+- 跳板。
+
+| 对比项 | AddForce | AddImpulse | LaunchCharacter |
+|---|---|---|---|
+| 输入类型 | 力 | 冲量或速度变化 | 发射速度 |
+| 受质量影响 | 是 | 可选择 | 否 |
+| 受时间步长影响 | 是 | 单次冲量无需乘时间 | 无需乘时间 |
+| 强制进入 Falling | 不一定 | 不一定 | 正常执行时会 |
+| 常见用途 | 持续作用 | 瞬间冲击 | 击飞和弹射 |
+
+---
+
+## 6.4 移动平台为什么可以带着角色一起运动？
+
+CMC 中存在一个重要概念。
+
+**MovementBase（移动基座）**。
+
+例如角色站在电梯、移动平台或旋转平台上。
+
+角色没有任何输入，但是平台移动时，角色仍然会跟随移动。
+
+其核心数学原理是保存角色相对于平台的局部位置。
+
+假设：
+
+- \(T_{old}\) 为平台上一帧变换。
+- \(T_{new}\) 为平台当前帧变换。
+- \(P_{old}\) 为角色原世界位置。
+
+首先计算角色的平台局部位置：
+
+\[
+P_{local}=T_{old}^{-1}P_{old}
+\]
+
+再转换到平台当前世界空间：
+
+\[
+P_{new}=T_{new}P_{local}
+\]
+
+最终：
+
+\[
+P_{new}=T_{new}T_{old}^{-1}P_{old}
+\]
+
+简化 C++：
+
+```cpp
+// 角色相对于旧平台的局部位置
+FVector LocalPosition =
+    OldBaseTransform.InverseTransformPosition(
+        CharacterPosition
+    );
+
+// 使用平台新变换还原世界位置
+FVector NewPosition =
+    NewBaseTransform.TransformPosition(
+        LocalPosition
+    );
+
+// 平台带来的位移
+FVector BaseDelta =
+    NewPosition - CharacterPosition;
+```
+
+实际 CMC 还需要处理胶囊体脚底位置、旋转继承、碰撞、基座速度和物理平台更新时机。
+
+核心函数包括：
+
+```cpp
+MaybeUpdateBasedMovement();
+UpdateBasedMovement();
+SetBaseFromFloor();
+SaveBaseLocation();
+GetImpartedMovementBaseVelocity();
+```
+
+---
+
+# 七、StartNewPhysics 与移动模式
+
+## 7.1 MovementMode
+
+CMC 的移动模式使用枚举表示。
+
+```cpp
+enum EMovementMode
+{
+    MOVE_None,        // 禁用常规移动
+    MOVE_Walking,     // 地面行走
+    MOVE_NavWalking,  // 导航地面行走
+    MOVE_Falling,     // 空中运动
+    MOVE_Swimming,    // 游泳
+    MOVE_Flying,      // 飞行
+    MOVE_Custom,      // 自定义移动
+    MOVE_MAX
+};
+```
+
+移动模式也可以理解为一套角色移动状态机。
+
+```mermaid
+stateDiagram-v2
+    [*] --> Walking
+
+    Walking --> Falling: 跳跃或离开地面
+    Falling --> Walking: 有效落地
+
+    Walking --> Swimming: 进入水体
+    Swimming --> Falling: 离开水体
+
+    Falling --> Flying: 开启飞行
+    Flying --> Falling: 结束飞行
+
+    Walking --> Custom: 攀爬或特殊移动
+    Falling --> Custom: 滑翔或跑墙
+    Custom --> Falling: 离开墙面或结束滑翔
+    Custom --> Walking: 返回地面
+```
+
+注意：
+
+**角色从起跳开始一直到落地之前，通常都处于 `MOVE_Falling`。**
+
+因此：
+
+```cpp
+Movement->IsFalling()
+```
+
+返回 `true` 并不一定代表角色正在向下运动。
+
+角色处于上升阶段时也会返回 `true`。
+
+需要进一步判断：
+
+```cpp
+if (Movement->IsFalling())
+{
+    if (Movement->Velocity.Z > 0.f)
+    {
+        // 正在上升
+    }
+    else
+    {
+        // 正在下降
+    }
+}
+```
+
+这里假设默认重力沿世界负 Z 轴。
+
+---
+
+## 7.2 StartNewPhysics 源码
+
+```cpp
+void UCharacterMovementComponent::StartNewPhysics(
+    float DeltaTime,
+    int32 Iterations)
+{
+    // 剩余时间太少，停止计算
+    if (DeltaTime < MIN_TICK_TIME)
+    {
+        return;
+    }
+
+    // 防止迭代次数失控
+    if (Iterations >= MaxSimulationIterations)
+    {
+        return;
+    }
+
+    switch (MovementMode)
+    {
+        case MOVE_None:
+            break;
+
+        case MOVE_Walking:
+            PhysWalking(DeltaTime, Iterations);
+            break;
+
+        case MOVE_NavWalking:
+            PhysNavWalking(DeltaTime, Iterations);
+            break;
+
+        case MOVE_Falling:
+            PhysFalling(DeltaTime, Iterations);
+            break;
+
+        case MOVE_Swimming:
+            PhysSwimming(DeltaTime, Iterations);
+            break;
+
+        case MOVE_Flying:
+            PhysFlying(DeltaTime, Iterations);
+            break;
+
+        case MOVE_Custom:
+            PhysCustom(DeltaTime, Iterations);
+            break;
+    }
+}
+```
+
+### 为什么需要传入 Iterations？
+
+因为一次游戏帧可能发生多次移动模式切换。
+
+例如角色走出悬崖。
+
+```mermaid
+flowchart TD
+    A["本帧总时间 16 ms"] --> B["PhysWalking"]
+    B --> C["行走消耗 6 ms"]
+    C --> D["检测到离开地面"]
+    D --> E["SetMovementMode Falling"]
+    E --> F["StartNewPhysics 剩余 10 ms"]
+    F --> G["PhysFalling"]
+    G --> H["继续模拟 10 ms 空中运动"]
+```
+
+如果直接等到下一帧再计算下落，角色可能在悬崖边短暂悬空，低帧率时尤其明显。
+
+因此 CMC 支持在同一帧内重新分发剩余时间。
+
+---
+
+## 7.3 为什么要使用 SetMovementMode？
+
+推荐：
+
+```cpp
+Movement->SetMovementMode(MOVE_Falling);
+```
+
+不推荐直接赋值：
+
+```cpp
+Movement->MovementMode = MOVE_Falling;
+```
+
+因为 `SetMovementMode` 最终会触发移动模式改变处理。
+
+```cpp
+OnMovementModeChanged(
+    PreviousMovementMode,
+    PreviousCustomMode
+);
+```
+
+相关逻辑包括：
+
+- 更新或清理地面信息。
+- 处理 MovementBase。
+- 处理地面速度和垂直速度。
+- 处理离开平台时的继承速度。
+- 通知 Character 移动模式变化。
+- 更新自定义移动模式。
+
+直接修改枚举可能造成内部状态不一致。
+
+---
+
+# 八、移动子步 Substep 详解
+
+⭐⭐⭐⭐⭐ 高频面试题
+
+## 8.1 为什么需要移动子步？
+
+假设角色速度为：
+
+```cpp
+Velocity = 1200 cm/s;
+```
+
+不同帧率的单帧移动距离如下。
+
+| 帧率 | DeltaTime | 单帧移动距离 |
+|---|---:|---:|
+| 120 FPS | 8.33 ms | 10 cm |
+| 60 FPS | 16.67 ms | 20 cm |
+| 30 FPS | 33.33 ms | 40 cm |
+| 15 FPS | 66.67 ms | 80 cm |
+| 10 FPS | 100 ms | 120 cm |
+
+如果发生卡顿，一帧时间达到 200 ms，角色可能需要移动 240 cm。
+
+虽然 Sweep 能检测直线路径上的阻挡，但较大的时间步长仍然会降低以下计算的精度。
+
+- 重力积分。
+- 跳跃最高点。
+- 地面状态切换。
+- 台阶检测。
+- 连续碰撞响应。
+- 快速转向。
+
+因此 CMC 会在部分移动模式内部拆分时间步。
+
+---
+
+## 8.2 GetSimulationTimeStep
+
+常见参数：
+
+```cpp
+MaxSimulationTimeStep = 0.05f;
+MaxSimulationIterations = 8;
+```
+
+核心逻辑简化如下。
+
+```cpp
+float GetSimulationTimeStep(
+    float RemainingTime,
+    int32 Iterations)
+{
+    if (RemainingTime > MaxSimulationTimeStep)
+    {
+        if (Iterations < MaxSimulationIterations)
+        {
+            RemainingTime = FMath::Min(
+                MaxSimulationTimeStep,
+                RemainingTime * 0.5f
+            );
+        }
+    }
+
+    return FMath::Max(
+        MIN_TICK_TIME,
+        RemainingTime
+    );
+}
+```
+
+注意这里有一个非常容易忽略的细节。
+
+源码通常采用剩余时间的一半与最大时间步长取较小值。最后一次迭代会尽可能消耗剩余时间，因此可能超过 `MaxSimulationTimeStep`。[uepp.dev](https://uepp.dev/5.6/GameFramework/CharacterMovementComponent/?utm_source=chatgpt.com)
+
+### 举例一：一帧 80 ms
+
+最大时间步为 50 ms。
+
+第一次：
+
+\[
+\min(50,80/2)=40ms
+\]
+
+第二次：
+
+\[
+40ms
+\]
+
+最终拆分为两个 40 ms 子步。
+
+### 举例二：一帧 120 ms
+
+| 迭代 | 剩余时间 | 本次时间步 | 计算后剩余 |
+|---|---:|---:|---:|
+| 1 | 120 ms | 50 ms | 70 ms |
+| 2 | 70 ms | 35 ms | 35 ms |
+| 3 | 35 ms | 35 ms | 0 ms |
+
+### 举例三：迭代次数不足
+
+假设：
+
+```cpp
+MaxSimulationTimeStep = 0.05f;
+MaxSimulationIterations = 2;
+DeltaTime = 0.12f;
+```
+
+| 迭代 | 时间步 |
+|---|---:|
+| 第一次 | 50 ms |
+| 第二次 | 70 ms |
+
+第二次已经达到最大迭代次数，因此会使用剩余的 70 ms。
+
+### 为什么不能无限拆分？
+
+假设游戏出现严重卡顿，某一帧耗时 1 秒。
+
+如果角色不停地拆分子步，移动计算量会突然增加，进一步加重卡顿。
+
+最大迭代次数可以约束计算成本。
+
+---
+
+## 8.3 PhysWalking 和 PhysFalling 的子步结构
+
+```cpp
+float RemainingTime = DeltaTime;
+
+while (
+    RemainingTime >= MIN_TICK_TIME &&
+    Iterations < MaxSimulationIterations)
+{
+    ++Iterations;
+
+    // 计算当前子步
+    const float TimeTick =
+        GetSimulationTimeStep(
+            RemainingTime,
+            Iterations
+        );
+
+    // 扣除本次模拟时间
+    RemainingTime -= TimeTick;
+
+    // 使用 TimeTick 计算速度
+    // 使用 TimeTick 计算位移
+    // 执行碰撞和地面检测
+}
+```
+
+### CMC 子步和 Chaos 物理子步的区别
+
+| 对比项 | CMC 移动子步 | Chaos 物理子步 |
+|---|---|---|
+| 作用对象 | 角色移动组件 | 刚体物理世界 |
+| 主要目的 | 提升角色运动及碰撞处理精度 | 提升物理求解稳定性 |
+| 执行位置 | PhysWalking、PhysFalling 等 | 物理模拟系统 |
+| 是否严格固定时间步 | 否 | 取决于物理设置 |
+| 是否自动作用于 PhysCustom | 需要自行实现 | 不直接管理 CMC 自定义逻辑 |
+
+另外，`ApplyVelocityBraking` 还有自己的制动子步计算，不能与上述移动子步混为一谈。
+
+---
+
+# 九、CalcVelocity 速度计算原理
+
+⭐⭐⭐⭐⭐ 角色移动手感的核心
+
+很多人认为角色速度计算就是：
+
+```cpp
+Velocity += Acceleration * DeltaTime;
+```
+
+CMC 还需要处理大量额外逻辑。
+
+- 输入加速度。
+- 最大速度。
+- 摇杆输入强度。
+- 地面摩擦。
+- 转向。
+- 制动。
+- AI 请求速度。
+- 流体阻力。
+- 超速恢复。
+
+`CalcVelocity` 本身不负责施加重力，重力主要由具体移动模式处理。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/Engine/GameFramework/UCharacterMovementComponent/CalcVelocity?application_version=5.5\&utm_source=chatgpt.com)
+
+---
+
+## 9.1 函数参数
+
+```cpp
+void CalcVelocity(
+    float DeltaTime,           // 模拟时间
+    float Friction,            // 摩擦系数
+    bool bFluid,               // 是否处于流体
+    float BrakingDeceleration  // 固定制动减速度
+);
+```
+
+地面行走时通常调用：
+
+```cpp
+CalcVelocity(
+    TimeTick,
+    GroundFriction,
+    false,
+    GetMaxBrakingDeceleration()
+);
+```
+
+空中运动时通常使用：
+
+```cpp
+CalcVelocity(
+    TimeTick,
+    FallingLateralFriction,
+    false,
+    GetMaxBrakingDeceleration()
+);
+```
+
+空中调用时还会额外分离垂直速度，避免地面式摩擦处理直接影响重力方向的运动。
+
+---
+
+## 9.2 核心流程
+
+```mermaid
+flowchart TD
+    A["CalcVelocity"] --> B["获取最大速度和最大加速度"]
+    B --> C["处理 AI 请求移动"]
+    C --> D{"无移动加速度或已经超速？"}
+    D -->|"是"| E["ApplyVelocityBraking<br/>制动"]
+    D -->|"否"| F["使用摩擦改变速度方向"]
+    E --> G{"处于流体？"}
+    F --> G
+    G -->|"是"| H["计算流体阻力"]
+    G -->|"否"| I["叠加输入加速度"]
+    H --> I
+    I --> J["限制速度"]
+    J --> K["处理请求加速度等额外逻辑"]
+```
+
+简化源码：
+
+```cpp
+void CalcVelocity(
+    float Dt,
+    float Friction,
+    bool bFluid,
+    float BrakingDeceleration)
+{
+    const float MaxSpeed = GetMaxSpeed();
+
+    const bool bZeroAcceleration =
+        Acceleration.IsNearlyZero();
+
+    const bool bOverMaxSpeed =
+        Velocity.SizeSquared() >
+        FMath::Square(MaxSpeed);
+
+    // 1. 无输入或速度超过上限
+    if (bZeroAcceleration || bOverMaxSpeed)
+    {
+        ApplyVelocityBraking(
+            Dt,
+            Friction,
+            BrakingDeceleration
+        );
+    }
+    else
+    {
+        // 2. 利用摩擦改变速度方向
+        const FVector AccelDir =
+            Acceleration.GetSafeNormal();
+
+        const float Speed = Velocity.Size();
+
+        const float Alpha =
+            FMath::Min(Dt * Friction, 1.f);
+
+        Velocity -=
+            (Velocity - AccelDir * Speed) * Alpha;
+    }
+
+    // 3. 计算流体阻力
+    if (bFluid)
+    {
+        Velocity *= 1.f -
+            FMath::Min(Friction * Dt, 1.f);
+    }
+
+    // 4. 输入加速度积分
+    if (!bZeroAcceleration)
+    {
+        const float SpeedLimit =
+            FMath::Max(MaxSpeed, Velocity.Size());
+
+        Velocity += Acceleration * Dt;
+
+        Velocity =
+            Velocity.GetClampedToMaxSize(SpeedLimit);
+    }
+}
+```
+
+实际源码还会处理请求加速度、模拟输入对应的速度上限、独立制动摩擦和超速状态等分支。
+
+---
+
+## 9.3 加速的数学原理
+
+假设：
+
+```cpp
+MaxWalkSpeed = 600.f;
+MaxAcceleration = 2048.f;
+```
+
+从静止开始持续向前移动。
+
+速度公式：
+
+\[
+v_{new}=v_{old}+a\Delta t
+\]
+
+达到最大速度需要：
+
+\[
+t=\frac{v_{max}}{a}
+\]
+
+代入：
+
+\[
+t=\frac{600}{2048}
+\approx0.293s
+\]
+
+忽略碰撞和其他影响，从静止加速到最大速度大约需要 0.293 秒。
+
+| 时间 | 理论速度 |
+|---|---:|
+| 0 s | 0 cm/s |
+| 0.05 s | 102.4 cm/s |
+| 0.10 s | 204.8 cm/s |
+| 0.15 s | 307.2 cm/s |
+| 0.20 s | 409.6 cm/s |
+| 0.25 s | 512 cm/s |
+| 0.293 s | 600 cm/s |
+| 0.40 s | 600 cm/s |
+
+因此：
+
+- `MaxAcceleration` 决定起步加速的快慢。
+- `MaxWalkSpeed` 决定常规行走目标速度上限。
+
+动作游戏中，如果需要角色操作更跟手，通常需要调整最大加速度、转向摩擦和制动参数。
+
+---
+
+## 9.4 GroundFriction 为什么影响转向？
+
+这是一个非常经典的面试问题。
+
+假设角色当前速度为：
+
+\[
+V=(600,0)
+\]
+
+此时玩家突然按下右方向，新的加速度方向为：
+
+\[
+D=(0,1)
+\]
+
+目标方向速度：
+
+\[
+V_{target}=D\cdot\|V\|=(0,600)
+\]
+
+CMC 中的核心计算为：
+
+\[
+\alpha=\min(Friction\cdot\Delta t,1)
+\]
+
+\[
+V'=V+(V_{target}-V)\alpha
+\]
+
+可以理解为当前速度向目标方向速度进行线性插值。
+
+假设：
+
+```cpp
+GroundFriction = 8.f;
+DeltaTime = 1.f / 60.f;
+```
+
+则：
+
+\[
+\alpha=8\times\frac1{60}
+=0.1333
+\]
+
+计算：
+
+\[
+V'=(600,0)+((-600,600)\times0.1333)
+\]
+
+\[
+V'=(520,80)
+\]
+
+再叠加输入加速度：
+
+\[
+V_{new}=(520,80)+(0,2048)\times\frac1{60}
+\]
+
+\[
+V_{new}\approx(520,114.13)
+\]
+
+角色逐渐从原来的 X 方向转向 Y 方向。
+
+源码中的方向修正采用这一类计算。[GitHub](https://gist.github.com/NoirMorilec/1ebe1a6f742c193101265a928b90c897?utm_source=chatgpt.com)
+
+| GroundFriction | 转向表现 |
+|---|---|
+| 0 | 保留较强的原方向惯性 |
+| 2 | 转向较慢，有滑行感 |
+| 8 | 转向较灵敏 |
+| 20 | 转向非常迅速 |
+| 足够大 | 单次模拟中接近直接切换速度方向 |
+
+注意，**角色移动方向变化和角色模型朝向变化属于两套相关但独立的逻辑**。
+
+模型朝向还与以下参数有关。
+
+```cpp
+bOrientRotationToMovement
+bUseControllerDesiredRotation
+RotationRate
+bUseControllerRotationYaw
+```
+
+---
+
+## 9.5 ApplyVelocityBraking 制动原理
+
+当玩家松开方向键时，角色需要减速。
+
+制动一般由两部分组成。
+
+### 第一部分：与当前速度相关的摩擦减速
+
+\[
+a_f=-kv
+\]
+
+速度越大，摩擦造成的减速度越大。
+
+### 第二部分：固定减速度
+
+\[
+a_b=-b
+\]
+
+例如：
+
+```cpp
+BrakingDecelerationWalking = 2048.f;
+```
+
+综合公式：
+
+\[
+\frac{dv}{dt}=-kv-b
+\]
+
+离散形式：
+
+\[
+v_{new}=v_{old}-(kv_{old}+b)\Delta t
+\]
+
+对应简化源码：
+
+```cpp
+const FVector ReverseAcceleration =
+    -BrakingDeceleration *
+    Velocity.GetSafeNormal();
+
+Velocity +=
+    (-Friction * Velocity + ReverseAcceleration)
+    * DeltaTime;
+```
+
+实际计算中还会考虑：
+
+```cpp
+BrakingFrictionFactor
+```
+
+例如没有启用独立制动摩擦时：
+
+\[
+k=GroundFriction\times BrakingFrictionFactor
+\]
+
+启用独立制动摩擦时：
+
+\[
+k=BrakingFriction\times BrakingFrictionFactor
+\]
+
+Epic 的参数说明也明确区分了制动摩擦倍率和固定制动减速度。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/Engine/GameFramework/UCharacterMovementComponent/BrakingFrictionF-?application_version=5.5\&utm_source=chatgpt.com)
+
+### 物理意义
+
+假设：
+
+```cpp
+Velocity = 600.f;
+GroundFriction = 8.f;
+BrakingFrictionFactor = 2.f;
+BrakingDecelerationWalking = 2048.f;
+```
+
+初始制动减速度为：
+
+\[
+a=-(16\times600+2048)
+\]
+
+\[
+a=-11648cm/s^2
+\]
+
+随着速度下降，摩擦项会逐渐减小。
+
+如果使用连续数学模型，停止时间为：
+
+\[
+t_{stop}
+=
+\frac1k
+\ln\left(1+\frac{kv_0}{b}\right)
+\]
+
+代入可以得到约：
+
+\[
+t_{stop}\approx0.109s
+\]
+
+实际引擎使用离散子步、速度阈值以及防止反向运动等处理，因此实测不会严格等于这个理论值。
+
+---
+
+## 9.6 动作游戏移动手感应该调整哪些参数？
+
+| 需求 | 优先调整 |
+|---|---|
+| 起步更快 | 增大 MaxAcceleration |
+| 奔跑更快 | 增大 MaxWalkSpeed |
+| 转向更灵敏 | 增大 GroundFriction |
+| 松手立即停止 | 增大 BrakingDecelerationWalking 或制动摩擦 |
+| 松手后继续滑行 | 降低制动摩擦和固定减速度 |
+| 冰面移动 | 降低 GroundFriction，同时降低制动 |
+| 空中可以灵活改变方向 | 增大 AirControl |
+| 空中保留更多惯性 | 降低 FallingLateralFriction |
+| 转向灵敏但松手后保留滑行 | 启用独立制动摩擦，分别调节 |
+
+---
+
+# 十、PhysWalking 地面移动详解
+
+⭐⭐⭐⭐⭐ 必须重点掌握
+
+`PhysWalking` 是地面移动最核心的函数。
+
+它负责：
+
+- 地面速度计算。
+- 斜坡移动。
+- 碰撞检测。
+- 台阶处理。
+- 地面检查。
+- 悬崖检测。
+- 移动基座更新。
+- 从地面切换到空中。
+
+## 10.1 完整执行流程
+
+```mermaid
+flowchart TD
+    A["PhysWalking"] --> B{"有剩余模拟时间？"}
+    B -->|"否"| Z["结束"]
+    B -->|"是"| C["计算 TimeTick 子步"]
+    C --> D["保存旧位置、速度、地面"]
+    D --> E["MaintainHorizontalGroundVelocity"]
+    E --> F["CalcVelocity"]
+    F --> G["ApplyRootMotionToVelocity"]
+    G --> H["MoveAlongFloor"]
+    H --> I["复用台阶结果或 FindFloor"]
+    I --> J{"地面可行走？"}
+    J -->|"是"| K["AdjustFloorHeight"]
+    K --> L["SetBaseFromFloor"]
+    L --> M["根据实际位移重新计算速度"]
+    M --> B
+
+    J -->|"否"| N{"允许走出悬崖？"}
+    N -->|"是"| O["StartFalling"]
+    O --> P["StartNewPhysics"]
+    N -->|"否"| Q["尝试沿边缘移动或恢复位置"]
+    Q --> B
+
+    style H fill:#2563eb,color:#fff
+    style I fill:#2563eb,color:#fff
+    style O fill:#d97706,color:#fff
+```
+
+## 10.2 简化源码
+
+```cpp
+void UCharacterMovementComponent::PhysWalking(
+    float DeltaTime,
+    int32 Iterations)
+{
+    float RemainingTime = DeltaTime;
+
+    while (
+        RemainingTime >= MIN_TICK_TIME &&
+        Iterations < MaxSimulationIterations)
+    {
+        ++Iterations;
+
+        // 1. 计算当前子步时间
+        const float TimeTick =
+            GetSimulationTimeStep(
+                RemainingTime,
+                Iterations
+            );
+
+        RemainingTime -= TimeTick;
+
+        // 2. 保存移动前信息
+        const FVector OldLocation =
+            UpdatedComponent->GetComponentLocation();
+
+        const FFindFloorResult OldFloor =
+            CurrentFloor;
+
+        bJustTeleported = false;
+
+        // 3. 处理地面水平速度
+        MaintainHorizontalGroundVelocity();
+
+        // 4. 普通移动速度计算
+        if (!HasAnimRootMotion() &&
+            !CurrentRootMotion.HasOverrideVelocity())
+        {
+            CalcVelocity(
+                TimeTick,
+                GroundFriction,
+                false,
+                GetMaxBrakingDeceleration()
+            );
+        }
+
+        // 5. 应用根运动速度
+        ApplyRootMotionToVelocity(TimeTick);
+
+        // 6. 沿地面移动
+        FStepDownResult StepDownResult;
+
+        MoveAlongFloor(
+            Velocity,
+            TimeTick,
+            &StepDownResult
+        );
+
+        // 7. 获取新的地面结果
+        if (StepDownResult.bComputedFloor)
+        {
+            CurrentFloor =
+                StepDownResult.FloorResult;
+        }
+        else
+        {
+            FindFloor(
+                UpdatedComponent->GetComponentLocation(),
+                CurrentFloor,
+                false
+            );
+        }
+
+        // 8. 是否仍然处于有效地面
+        if (CurrentFloor.IsWalkableFloor())
+        {
+            AdjustFloorHeight();
+
+            SetBaseFromFloor(CurrentFloor);
+        }
+        else
+        {
+            // 实际源码还会执行悬崖检测、
+            // 移动回退和剩余时间计算
+
+            StartFalling(
+                Iterations,
+                RemainingTime,
+                TimeTick,
+                Velocity * TimeTick,
+                OldLocation
+            );
+
+            return;
+        }
+
+        // 9. 根据实际移动结果更新速度
+        if (!bJustTeleported &&
+            !HasAnimRootMotion() &&
+            !CurrentRootMotion.HasOverrideVelocity())
+        {
+            Velocity =
+                (UpdatedComponent->GetComponentLocation()
+                 - OldLocation)
+                / TimeTick;
+
+            MaintainHorizontalGroundVelocity();
+        }
+    }
+}
+```
+
+实际 `PhysWalking` 还存在控制器检查、进入水体、模式改变、无法前进、边缘回退等分支。[博客园](https://www.cnblogs.com/Jay-Auditore/p/20087390?utm_source=chatgpt.com)
+
+---
+
+## 10.3 为什么移动完成后还要重新计算 Velocity？
+
+假设：
+
+```cpp
+Velocity = FVector(600.f, 0.f, 0.f);
+DeltaTime = 0.1f;
+```
+
+理论位移：
+
+\[
+\Delta P=600\times0.1=60cm
+\]
+
+但是前方 20 cm 处有一堵墙。
+
+最终实际只移动了 20 cm。
+
+如果仍然保留速度 600 cm/s，那么速度和实际运动情况就不一致。
+
+因此可以通过实际位移反推速度：
+
+\[
+V_{actual}=
+\frac{P_{new}-P_{old}}{\Delta t}
+\]
+
+得到：
+
+\[
+V_{actual}=\frac{20}{0.1}=200cm/s
+\]
+
+后续如果持续顶墙且无法产生位移，对应方向的实际速度会进一步趋于零。
+
+这样能够让移动组件速度更加符合真实移动结果。
+
+### 为什么有 bJustTeleported 判断？
+
+假设角色因为穿透修正瞬间移动了 100 cm。
+
+当前帧时间为：
+
+\[
+\Delta t=0.016s
+\]
+
+如果直接反推速度：
+
+\[
+V=\frac{100}{0.016}=6250cm/s
+\]
+
+角色将凭空获得一个非常大的速度。
+
+因此，对于瞬移、部分台阶调整、穿透修正等不应计入真实运动速度的位移，需要跳过相应速度反推。
+
+---
+
+# 十一、MoveAlongFloor 斜坡移动原理
+
+## 11.1 为什么上坡需要单独计算？
+
+假设角色在水平地面向前移动。
+
+```cpp
+Delta = FVector(100, 0, 0);
+```
+
+前方出现一个 30° 的斜坡。
+
+如果一直水平向前移动，胶囊体会不断撞击斜坡。
+
+因此需要将水平移动向量转换为沿斜坡表面的移动向量。
+
+相关函数：
+
+```cpp
+ComputeGroundMovementDelta();
+```
+
+---
+
+## 11.2 数学原理
+
+设地面单位法向量为：
+
+\[
+N=(N_x,N_y,N_z)
+\]
+
+角色的水平期望位移为：
+
+\[
+D=(D_x,D_y,0)
+\]
+
+希望得到沿坡面的位移：
+
+\[
+D'=(D_x,D_y,D_z)
+\]
+
+因为移动方向位于坡面上，所以它与地面法向量垂直：
+
+\[
+N\cdot D'=0
+\]
+
+展开：
+
+\[
+N_xD_x+N_yD_y+N_zD_z=0
+\]
+
+得到：
+
+\[
+\boxed{
+D_z=-\frac{N_xD_x+N_yD_y}{N_z}
+}
+\]
+
+对应简化代码：
+
+```cpp
+FVector ComputeGroundMovementDelta(
+    const FVector& Delta,
+    const FVector& FloorNormal)
+{
+    // 水平移动与坡面法线的点积
+    const float FloorDotDelta =
+        FVector::DotProduct(
+            FloorNormal,
+            Delta
+        );
+
+    // 求出沿坡移动所需的高度变化
+    FVector RampMovement(
+        Delta.X,
+        Delta.Y,
+        -FloorDotDelta / FloorNormal.Z
+    );
+
+    return RampMovement;
+}
+```
+
+实际运行前需要检查坡面是否可行走、法线是否有效以及检测结果类型。
+
+### 举例：30° 斜坡
+
+角色水平向前移动 10 cm。
+
+需要上升：
+
+\[
+H=10\tan30^\circ
+\]
+
+\[
+H\approx5.77cm
+\]
+
+沿坡移动距离：
+
+\[
+L=\sqrt{10^2+5.77^2}
+\]
+
+\[
+L\approx11.55cm
+\]
+
+---
+
+## 11.3 bMaintainHorizontalGroundVelocity
+
+这个参数决定斜坡移动时保持哪一种速度。
+
+### 开启
+
+```cpp
+bMaintainHorizontalGroundVelocity = true;
+```
+
+保持水平速度。
+
+假设：
+
+```cpp
+MaxWalkSpeed = 600.f;
+```
+
+在 30° 斜坡上：
+
+\[
+V_{slope}=\frac{600}{\cos30^\circ}
+\]
+
+\[
+V_{slope}\approx692.82cm/s
+\]
+
+角色沿斜坡的实际移动速度会更快。
+
+### 关闭
+
+```cpp
+bMaintainHorizontalGroundVelocity = false;
+```
+
+保持沿坡面的移动速度大小。
+
+\[
+V_{horizontal}=600\cos30^\circ
+\]
+
+\[
+V_{horizontal}\approx519.62cm/s
+\]
+
+| 对比 | 开启 | 关闭 |
+|---|---:|---:|
+| 坡度 | 30° | 30° |
+| 水平速度 | 600 | 519.62 |
+| 沿坡速度 | 692.82 | 600 |
+| 表现 | 上坡水平推进速度稳定 | 上坡水平推进速度降低 |
+
+这是面试中很容易被忽略的细节。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/Engine/GameFramework/UCharacterMovementComponent/bMaintainHorizon-?application_version=5.5\&utm_source=chatgpt.com)
+
+---
+
+# 十二、FindFloor 地面检测详解
+
+⭐⭐⭐⭐⭐ 高频面试题
+
+## 12.1 为什么不能只向下发射一条射线？
+
+假设角色站在悬崖边缘。
+
+胶囊体中心可能已经离开地面，但底部的一部分仍然被平台支撑。
+
+如果仅从中心向下发射射线，就可能错误判断角色已经掉落。
+
+反过来，一根极细的柱子恰好位于中心射线下，也不一定意味着角色能够稳定站立。
+
+因此 CMC 会综合使用：
+
+- Capsule Sweep（胶囊体扫掠）。
+- Line Trace（射线检测）。
+- 可行走坡度判断。
+- 边缘容差。
+- Perch（边缘站立）判断。
+- 地面缓存。
+
+---
+
+## 12.2 FindFloor 函数
+
+```cpp
+void FindFloor(
+    const FVector& CapsuleLocation,
+    FFindFloorResult& OutFloorResult,
+    bool bCanUseCachedLocation,
+    const FHitResult* DownwardSweepResult = nullptr
+) const;
+```
+
+| 参数 | 作用 |
+|---|---|
+| CapsuleLocation | 胶囊体当前位置 |
+| OutFloorResult | 输出地面检测信息 |
+| bCanUseCachedLocation | 是否允许复用缓存结果 |
+| DownwardSweepResult | 已有的向下 Sweep 结果，可避免重复检测 |
+
+---
+
+## 12.3 地面检测调用链
+
+```mermaid
+flowchart TD
+    A["FindFloor"] --> B{"允许并满足缓存复用条件？"}
+    B -->|"是"| C["复用 CurrentFloor"]
+    B -->|"否"| D["ComputeFloorDist"]
+
+    D --> E{"可复用向下 Sweep？"}
+    E -->|"否"| F["FloorSweepTest"]
+    E -->|"是"| G["分析已有碰撞结果"]
+
+    F --> H{"初始穿透或命中胶囊边缘？"}
+    H -->|"是"| I["缩小检测形状重新 Sweep"]
+    H -->|"否"| G
+    I --> G
+
+    G --> J{"获得有效可行走地面？"}
+    J -->|"是"| K["保存地面结果"]
+    J -->|"否，且满足补充检测条件"| L["LineTrace 补充判断"]
+    J -->|"完全未命中"| M["无有效地面"]
+
+    L --> K
+    K --> N{"需要边缘站立判断？"}
+    N -->|"是"| O["ComputePerchResult"]
+    N -->|"否"| P["返回 FFindFloorResult"]
+    O --> P
+    C --> P
+```
+
+`ComputeFloorDist` 主要计算胶囊体底部与地面的距离，`FindFloor` 还会负责缓存、碰撞有效性和边缘站立等判断。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/Engine/UCharacterMovementComponent/ComputeFloorDist?application_version=5.8\&utm_source=chatgpt.com)
+
+需要注意，胶囊体 Sweep 完全没有命中时，源码在部分条件下会直接返回，并非每次 Sweep 失败都一定继续发射射线。
+
+---
+
+## 12.4 FFindFloorResult
+
+地面检测结果保存在：
+
+```cpp
+FFindFloorResult CurrentFloor;
+```
+
+简化结构：
+
+```cpp
+struct FFindFloorResult
+{
+    // 是否检测到阻挡
+    bool bBlockingHit;
+
+    // 是否为可行走地面
+    bool bWalkableFloor;
+
+    // 是否依赖射线检测结果
+    bool bLineTrace;
+
+    // 胶囊扫掠得到的地面距离
+    float FloorDist;
+
+    // 射线得到的地面距离
+    float LineDist;
+
+    // 具体碰撞结果
+    FHitResult HitResult;
+};
+```
+
+实际使用：
+
+```cpp
+const FFindFloorResult& Floor =
+    GetCharacterMovement()->CurrentFloor;
+
+if (Floor.IsWalkableFloor())
+{
+    // 获取地面法线
+    FVector Normal =
+        Floor.HitResult.ImpactNormal;
+
+    // 获取地面距离
+    float Distance =
+        Floor.GetDistanceToFloor();
+
+    // 获取地面组件
+    UPrimitiveComponent* GroundComponent =
+        Floor.HitResult.GetComponent();
+}
+```
+
+---
+
+## 12.5 IsWalkable 如何判断坡度？
+
+设：
+
+- \(N\) 为地面单位法向量。
+- \(U\) 为角色向上方向。
+- \(\theta\) 为坡度角。
+
+两者点积：
+
+\[
+N\cdot U=\cos\theta
+\]
+
+假设角色最大可行走坡度为 45°：
+
+\[
+WalkableFloorZ=\cos45^\circ
+\]
+
+\[
+WalkableFloorZ=0.7071
+\]
+
+默认重力方向下：
+
+```cpp
+bool IsWalkable(const FHitResult& Hit)
+{
+    if (!Hit.IsValidBlockingHit())
+    {
+        return false;
+    }
+
+    const float NormalZ = Hit.ImpactNormal.Z;
+
+    return NormalZ >= WalkableFloorZ;
+}
+```
+
+对于任意重力方向，可以使用：
+
+```cpp
+const FVector UpDirection =
+    -GetGravityDirection();
+
+const float UpDot =
+    FVector::DotProduct(
+        Hit.ImpactNormal,
+        UpDirection
+    );
+
+return UpDot >= WalkableFloorZ;
+```
+
+不同坡度对应的结果：
+
+| 坡度 | 法线向上分量 | 最大坡度45°时能否行走 |
+|---:|---:|---|
+| 0° | 1.000 | 可以 |
+| 15° | 0.966 | 可以 |
+| 30° | 0.866 | 可以 |
+| 45° | 0.707 | 可以 |
+| 60° | 0.500 | 不可以 |
+| 80° | 0.174 | 不可以 |
+| 90° | 0.000 | 不可以 |
+
+实际源码还会考虑组件自身的：
+
+```cpp
+FWalkableSlopeOverride
+```
+
+因此相同坡度的两个物体，也可能具有不同的可行走结果。
+
+---
+
+## 12.6 为什么胶囊体不会完全贴紧地面？
+
+CMC 通常会让胶囊体与地面保持一个很小的距离范围。
+
+常见源码常量：
+
+```cpp
+MIN_FLOOR_DIST = 1.9f;
+MAX_FLOOR_DIST = 2.4f;
+```
+
+单位为 cm。
+
+当距离不在合理范围内时，通过：
+
+```cpp
+AdjustFloorHeight();
+```
+
+进行修正。
+
+目标距离通常接近：
+
+\[
+\frac{1.9+2.4}{2}=2.15cm
+\]
+
+这样做有几个作用。
+
+- 避免胶囊体与地面反复发生微小穿透。
+- 减少浮点误差引起的抖动。
+- 增强上下坡和台阶检测的稳定性。
+- 给地面检测保留一定容差。
+
+因此调试时发现胶囊体底部和地面存在约 2 cm 间隙，通常属于正常现象。
+
+---
+
+## 12.7 Perch 边缘站立机制
+
+假设：
+
+```cpp
+CapsuleRadius = 42.f;
+PerchRadiusThreshold = 12.f;
+```
+
+有效站立检测半径近似为：
+
+\[
+R_{valid}=R_{capsule}-Threshold
+\]
+
+\[
+R_{valid}=42-12=30cm
+\]
+
+当胶囊体边缘碰到平台时，CMC 可以使用更小的有效半径重新判断是否存在足够的地面支撑。
+
+| 参数 | 作用 |
+|---|---|
+| `PerchRadiusThreshold` | 控制胶囊体边缘允许站立的范围 |
+| `PerchAdditionalHeight` | 边缘判断可额外检测的高度 |
+| `bCanWalkOffLedges` | 是否允许走出悬崖 |
+| `bCanWalkOffLedgesWhenCrouching` | 蹲伏时是否允许走出悬崖 |
+| `bUseFlatBaseForFloorChecks` | 使用近似平底的地面检测方式 |
+
+通常 `PerchRadiusThreshold` 越大，角色越不容易仅靠胶囊体边缘站立。
+
+设置为 0 时，额外的 Perch 半径检测通常不会启用。
+
+---
+
+# 十三、StepUp 台阶处理源码详解
+
+⭐⭐⭐⭐⭐ 高频面试题
+
+## 13.1 为什么角色能够自动上楼梯？
+
+假设地面前方存在一个 30 cm 高的台阶。
+
+```cpp
+MaxStepHeight = 45.f;
+```
+
+如果只使用普通水平 Sweep，胶囊体可能直接撞在台阶的竖直侧面。
+
+CMC 会尝试执行 `StepUp`。
+
+核心思想非常简单：
+
+**向上移动、向前移动、向下移动，并验证最终落脚位置。**
+
+```mermaid
+flowchart TD
+    A["水平移动撞到台阶"] --> B{"CanStepUp 是否允许？"}
+    B -->|"否"| C["尝试沿障碍物滑动"]
+    B -->|"是"| D["保存当前移动状态"]
+
+    D --> E["向上 Sweep<br/>检查头顶空间"]
+    E --> F["向前 Sweep<br/>跨越台阶侧面"]
+    F --> G["向下 Sweep<br/>寻找新地面"]
+
+    G --> H{"高度、坡度和边缘是否合法？"}
+    H -->|"是"| I["提交移动结果"]
+    H -->|"否"| J["RevertMove 恢复原位置"]
+    J --> C
+
+    style E fill:#2563eb,color:#fff
+    style F fill:#2563eb,color:#fff
+    style G fill:#2563eb,color:#fff
+```
+
+---
+
+## 13.2 StepUp 简化源码
+
+```cpp
+bool UCharacterMovementComponent::StepUp(
+    const FVector& GravDir,
+    const FVector& Delta,
+    const FHitResult& Hit,
+    FStepDownResult* OutStepDownResult)
+{
+    if (!CanStepUp(Hit) || MaxStepHeight <= 0.f)
+    {
+        return false;
+    }
+
+    // 使用作用域移动，失败时可恢复位置
+    FScopedMovementUpdate ScopedMove(
+        UpdatedComponent,
+        EScopedUpdate::DeferredUpdates
+    );
+
+    const FQuat Rotation =
+        UpdatedComponent->GetComponentQuat();
+
+    FHitResult UpHit;
+    FHitResult ForwardHit;
+    FHitResult DownHit;
+
+    // 1. 向上移动
+    MoveUpdatedComponent(
+        -GravDir * MaxStepHeight,
+        Rotation,
+        true,
+        &UpHit
+    );
+
+    if (UpHit.bStartPenetrating)
+    {
+        ScopedMove.RevertMove();
+        return false;
+    }
+
+    // 2. 向前移动
+    MoveUpdatedComponent(
+        Delta,
+        Rotation,
+        true,
+        &ForwardHit
+    );
+
+    if (ForwardHit.bStartPenetrating)
+    {
+        ScopedMove.RevertMove();
+        return false;
+    }
+
+    // 3. 向下寻找地面
+    MoveUpdatedComponent(
+        GravDir * (MaxStepHeight + 5.f),
+        Rotation,
+        true,
+        &DownHit
+    );
+
+    // 教学版仅接受有效可行走落点
+    if (!DownHit.IsValidBlockingHit() ||
+        !IsWalkable(DownHit))
+    {
+        ScopedMove.RevertMove();
+        return false;
+    }
+
+    // 实际源码还需要验证：
+    // 最终台阶高度、胶囊边缘、
+    // 是否允许作为基座、是否产生有效前进等
+
+    return true;
+}
+```
+
+实际源码还会根据原来的 `FloorDist` 修正上升距离，在前进被阻挡时尝试滑动，并处理部分特殊的落点情况。
+
+---
+
+## 13.3 为什么要使用 FScopedMovementUpdate？
+
+这是引擎源码中非常有价值的一种设计。
+
+假设角色执行 StepUp：
+
+1. 向上移动成功。
+2. 向前移动成功。
+3. 向下检测发现无法站立。
+
+此时需要将角色恢复到原来的位置。
+
+```cpp
+ScopedMove.RevertMove();
+```
+
+`FScopedMovementUpdate` 可以在作用域中组织一系列位移，支持失败回退，同时延迟部分重叠事件和位置更新的处理。
+
+它能够避免部分无效中间状态产生额外的更新成本。
+
+StepUp 的接口与作用域移动处理可以在引擎声明和参考实现中看到。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/Engine/GameFramework/UCharacterMovementComponent/StepUp?application_version=5.5\&utm_source=chatgpt.com)
+
+---
+
+## 13.4 为什么台阶高度小于 MaxStepHeight 仍然上不去？
+
+常见原因如下。
+
+| 原因 | 说明 |
+|---|---|
+| 头顶空间不足 | 胶囊体无法获得足够的抬升空间 |
+| 台阶顶部坡度太大 | 最终落点无法行走 |
+| 台阶太窄 | 无法获得有效支撑 |
+| 碰撞体设置不正确 | 碰撞面与视觉模型不一致 |
+| `CanCharacterStepUpOn` 禁止 | 该组件不允许角色登上 |
+| 最终检测高度超限 | 实际脚底高差超过 MaxStepHeight |
+| 胶囊体半径过大 | 向前移动时受到其他阻挡 |
+| 处于不支持上台阶的模式 | 例如 Falling |
+
+因此不能仅通过修改 `MaxStepHeight` 解决所有台阶问题。
+
+---
+
+# 十四、碰撞检测与碰撞滑动
+
+⭐⭐⭐⭐⭐ 数学和源码重点
+
+## 14.1 SafeMoveUpdatedComponent
+
+这是 UE 移动组件中非常核心的接口。
+
+```cpp
+FHitResult Hit;
+
+SafeMoveUpdatedComponent(
+    Delta,                          // 期望位移
+    UpdatedComponent->GetComponentQuat(),
+    true,                           // 开启 Sweep
+    Hit                             // 输出碰撞结果
+);
+```
+
+主要职责：
+
+1. 尝试移动 UpdatedComponent。
+2. 对移动路径执行 Sweep。
+3. 如果初始位置存在穿透，尝试进行穿透修正。
+4. 修正成功后重新尝试移动。
+
+简化代码：
+
+```cpp
+bool SafeMoveUpdatedComponent(
+    const FVector& Delta,
+    const FQuat& Rotation,
+    bool bSweep,
+    FHitResult& Hit)
+{
+    bool bResult = MoveUpdatedComponent(
+        Delta,
+        Rotation,
+        bSweep,
+        &Hit
+    );
+
+    // 开始移动时就已经发生穿透
+    if (Hit.bStartPenetrating)
+    {
+        // 计算脱离穿透所需的位移
+        const FVector Adjustment =
+            GetPenetrationAdjustment(Hit);
+
+        // 尝试解决穿透
+        if (ResolvePenetration(
+                Adjustment,
+                Hit,
+                Rotation))
+        {
+            // 修正完成，再次尝试原位移
+            bResult = MoveUpdatedComponent(
+                Delta,
+                Rotation,
+                bSweep,
+                &Hit
+            );
+        }
+    }
+
+    return bResult;
+}
+```
+
+注意：
+
+**SafeMoveUpdatedComponent 并不会自动完成所有贴墙滑动逻辑。**
+
+普通阻挡发生后，通常由具体移动模式调用 `SlideAlongSurface` 或其他碰撞响应函数。
+
+---
+
+## 14.2 FHitResult 高频字段
+
+| 字段 | 中文含义 |
+|---|---|
+| `bBlockingHit` | 是否命中阻挡物 |
+| `bStartPenetrating` | 是否在初始位置已经穿透 |
+| `Time` | 沿本次 Sweep 的命中比例，范围通常为 0～1 |
+| `Distance` | 本次查询得到的移动距离 |
+| `Location` | 扫掠形状在命中时所在的位置 |
+| `ImpactPoint` | 实际接触点 |
+| `Normal` | 针对被扫掠形状的碰撞法线 |
+| `ImpactNormal` | 被命中表面的法线 |
+| `PenetrationDepth` | 穿透深度 |
+| `TraceStart` | 检测起点 |
+| `TraceEnd` | 检测终点 |
+
+### Normal 和 ImpactNormal 有什么区别？
+
+对于射线检测，两者通常相同。
+
+对于球体、胶囊体等形状 Sweep，在碰撞棱角等位置时，两者可能不同。
+
+- `ImpactNormal` 更适合描述被撞表面的朝向，例如地面坡度。
+- `Normal` 常用于胶囊体的碰撞响应和滑动方向计算。
+
+---
+
+## 14.3 Hit.Time 的意义
+
+假设角色本次希望移动 100 cm。
+
+在移动到 40 cm 时撞墙。
+
+则：
+
+```cpp
+Hit.Time = 0.4f;
+```
+
+已经完成的位移：
+
+\[
+D_{used}=D\times0.4
+\]
+
+尚未完成的位移：
+
+\[
+D_{remaining}=D\times(1-0.4)
+\]
+
+尚未使用的时间：
+
+\[
+t_{remaining}=\Delta t\times(1-0.4)
+\]
+
+这也是后续碰撞滑动和模式切换时，计算剩余运动时间的重要依据。
+
+---
+
+## 14.4 SlideAlongSurface 滑动原理
+
+假设玩家斜着向墙壁移动。
+
+期望位移：
+
+\[
+D=(10,6,0)
+\]
+
+墙壁法向量：
+
+\[
+N=(-1,0,0)
+\]
+
+原始位移可以拆分为两个部分。
+
+### 法线方向分量
+
+\[
+D_n=(D\cdot N)N
+\]
+
+### 切线方向分量
+
+\[
+D_t=D-D_n
+\]
+
+因此滑动公式为：
+
+\[
+\boxed{
+D_{slide}=D-(D\cdot N)N
+}
+\]
+
+这实际上就是将移动向量投影到碰撞平面上。
+
+代入：
+
+\[
+D\cdot N=-10
+\]
+
+\[
+D_n=(10,0,0)
+\]
+
+\[
+D_{slide}=(10,6,0)-(10,0,0)
+\]
+
+\[
+D_{slide}=(0,6,0)
+\]
+
+角色无法继续向墙内移动，但仍然可以沿着墙壁向右移动。
+
+如果本次碰撞发生在 40% 的位置：
+
+\[
+D_{slide}=(0,6,0)\times0.6
+\]
+
+\[
+D_{slide}=(0,3.6,0)
+\]
+
+最终：
+
+| 阶段 | 位移 |
+|---|---|
+| 原始计划 | `(10, 6, 0)` |
+| 碰撞前实际移动 | `(4, 2.4, 0)` |
+| 碰撞后滑动 | `(0, 3.6, 0)` |
+| 最终实际移动 | `(4, 6, 0)` |
+
+---
+
+## 14.5 C++ 实现碰撞滑动
+
+```cpp
+FVector ComputeSlideVector(
+    const FVector& Delta,
+    float RemainingPercent,
+    const FVector& Normal)
+{
+    // 将原始移动向量投影到碰撞平面
+    FVector SlideDelta =
+        FVector::VectorPlaneProject(
+            Delta,
+            Normal
+        );
+
+    // 乘以尚未使用的时间比例
+    return SlideDelta * RemainingPercent;
+}
+```
+
+使用引擎原生接口：
+
+```cpp
+FHitResult Hit;
+
+const FVector Delta =
+    Velocity * DeltaTime;
+
+SafeMoveUpdatedComponent(
+    Delta,
+    UpdatedComponent->GetComponentQuat(),
+    true,
+    Hit
+);
+
+if (Hit.IsValidBlockingHit())
+{
+    // 通知角色发生碰撞
+    HandleImpact(Hit, DeltaTime, Delta);
+
+    // 使用剩余移动比例进行滑动
+    SlideAlongSurface(
+        Delta,
+        1.f - Hit.Time,
+        Hit.Normal,
+        Hit,
+        true
+    );
+}
+```
+
+注意不要既提前将 `Delta` 乘以剩余比例，又把剩余比例传入 `SlideAlongSurface`，否则会重复缩小位移。
+
+---
+
+## 14.6 TwoWallAdjust 两面墙的处理
+
+角色贴着第一堵墙滑动时，可能再次撞上第二堵墙。
+
+```mermaid
+flowchart TD
+    A["期望移动"] --> B["撞到第一堵墙"]
+    B --> C["ComputeSlideVector"]
+    C --> D["沿第一堵墙滑动"]
+    D --> E{"遇到第二堵墙？"}
+    E -->|"否"| F["完成移动"]
+    E -->|"是"| G["TwoWallAdjust"]
+    G --> H{"存在允许继续的方向？"}
+    H -->|"是"| I["沿允许方向移动"]
+    H -->|"否"| J["停止本次移动"]
+```
+
+设两堵墙的法线分别为：
+
+\[
+N_1,N_2
+\]
+
+两平面的交线方向为：
+
+\[
+L=N_1\times N_2
+\]
+
+单位化：
+
+\[
+\hat L=\frac{L}{\|L\|}
+\]
+
+原本的移动向量可投影到交线方向：
+
+\[
+D'=(D\cdot\hat L)\hat L
+\]
+
+这是处理某些墙角约束的基本数学原理。
+
+例如两堵垂直墙形成直角：
+
+\[
+N_1=(1,0,0)
+\]
+
+\[
+N_2=(0,1,0)
+\]
+
+叉积：
+
+\[
+N_1\times N_2=(0,0,1)
+\]
+
+交线沿竖直方向。
+
+对于普通地面行走，水平输入无法继续向墙角内部前进，因此角色会停下。
+
+实际源码会根据两次碰撞法线的夹角选择交线移动、重新投影等不同策略。`SlideAlongSurface` 本身也负责通过 `TwoWallAdjust` 处理连续碰撞。[Epic Developer Community](https://dev.epicgames.com/documentation/en-us/unreal-engine/API/Runtime/Engine/UMovementComponent/SlideAlongSurface?utm_source=chatgpt.com)
+
+---
+
+## 14.7 为什么角色不能通过贴斜坡滑动飞上天？
+
+普通平面投影可能导致水平运动转化为向上的运动。
+
+例如空中角色高速撞到向上的斜坡，就可能产生较大的向上滑动分量。
+
+CMC 针对 Falling 模式提供特殊处理。
+
+```cpp
+ComputeSlideVector();
+HandleSlopeBoosting();
+```
+
+`HandleSlopeBoosting` 会限制滑动结果中不合理的向上运动分量，防止通过撞击斜坡获得额外的异常上升速度。[uepp.dev](https://uepp.dev/5.6/GameFramework/CharacterMovementComponent/?utm_source=chatgpt.com)
+
+---
+
+# 十五、PhysFalling 空中运动详解
+
+⭐⭐⭐⭐⭐ 高频面试题
+
+## 15.1 PhysFalling 主要职责
+
+- 处理重力。
+- 计算空中横向速度。
+- 处理 AirControl。
+- 处理跳跃持续时间。
+- 计算跳跃最高点。
+- 限制最大下落速度。
+- 处理空中碰撞滑动。
+- 判断能否落地。
+- 从 Falling 切换到 Walking 等模式。
+
+---
+
+## 15.2 跳跃源码调用链
+
+```mermaid
+flowchart TD
+    A["ACharacter::Jump"] --> B["设置 bPressedJump"]
+    B --> C["CheckJumpInput"]
+    C --> D["CanJump"]
+    D --> E["UCharacterMovementComponent::DoJump"]
+    E --> F["设置 JumpZVelocity"]
+    F --> G["SetMovementMode Falling"]
+    G --> H["PhysFalling"]
+    H --> I["重力改变垂直速度"]
+    I --> J["到达跳跃最高点"]
+    J --> K["开始向下运动"]
+    K --> L["IsValidLandingSpot"]
+    L --> M["ProcessLanded"]
+    M --> N["Walking 或其他落地模式"]
+```
+
+简化代码：
+
+```cpp
+bool UCharacterMovementComponent::DoJump(
+    bool bReplayingMoves)
+{
+    if (CharacterOwner &&
+        CharacterOwner->CanJump())
+    {
+        // 默认重力方向下设置起跳速度
+        Velocity.Z = FMath::Max(
+            Velocity.Z,
+            JumpZVelocity
+        );
+
+        SetMovementMode(MOVE_Falling);
+
+        return true;
+    }
+
+    return false;
+}
+```
+
+实际实现还会处理平面约束和自定义重力等条件。
+
+---
+
+## 15.3 重力运动数学原理
+
+经典匀加速运动：
+
+\[
+v_t=v_0+gt
+\]
+
+\[
+s=v_0t+\frac12gt^2
+\]
+
+假设：
+
+```cpp
+JumpZVelocity = 420.f;
+GravityScale = 1.f;
+GravityZ = -980.f;
+```
+
+### 到达最高点需要多久？
+
+最高点垂直速度为 0。
+
+\[
+0=v_0+gt
+\]
+
+\[
+t=\frac{420}{980}
+\]
+
+\[
+t\approx0.4286s
+\]
+
+### 最大跳跃高度是多少？
+
+\[
+H=\frac{v_0^2}{2|g|}
+\]
+
+代入：
+
+\[
+H=\frac{420^2}{2\times980}
+\]
+
+\[
+H=90cm
+\]
+
+### 完整滞空时间是多少？
+
+假设起跳和落地高度相同：
+
+\[
+T=\frac{2v_0}{|g|}
+\]
+
+\[
+T\approx0.8571s
+\]
+
+### 跳跃轨迹
+
+| 时间 | 垂直速度 | 相对起跳高度 |
+|---|---:|---:|
+| 0 s | 420 cm/s | 0 cm |
+| 0.1 s | 322 cm/s | 37.1 cm |
+| 0.2 s | 224 cm/s | 64.4 cm |
+| 0.3 s | 126 cm/s | 81.9 cm |
+| 0.4 s | 28 cm/s | 89.6 cm |
+| 0.4286 s | 0 cm/s | 90 cm |
+| 0.5 s | -70 cm/s | 87.5 cm |
+| 0.6 s | -168 cm/s | 75.6 cm |
+| 0.7 s | -266 cm/s | 53.9 cm |
+| 0.8 s | -364 cm/s | 22.4 cm |
+| 0.8571 s | -420 cm/s | 0 cm |
+
+以上计算假设重力恒定，没有额外跳跃保持、碰撞、根运动或其他外力。
+
+---
+
+## 15.4 PhysFalling 为什么使用平均速度计算位移？
+
+假设：
+
+```cpp
+OldVelocity.Z = 420.f;
+DeltaTime = 0.1f;
+GravityZ = -980.f;
+```
+
+更新后的速度：
+
+\[
+V_{new}=420-980\times0.1=322
+\]
+
+如果直接使用更新后的速度计算位移：
+
+\[
+S=322\times0.1=32.2cm
+\]
+
+而真实匀加速运动位移：
+
+\[
+S=420\times0.1-\frac12\times980\times0.1^2
+\]
+
+\[
+S=37.1cm
+\]
+
+已经产生了 4.9 cm 的误差。
+
+使用平均速度：
+
+\[
+V_{avg}=\frac{V_{old}+V_{new}}2
+\]
+
+\[
+S=\frac{420+322}{2}\times0.1
+\]
+
+\[
+S=37.1cm
+\]
+
+因此 `PhysFalling` 的主要运动路径会采用类似梯形积分的方法。
+
+```cpp
+const FVector OldVelocity = Velocity;
+
+// 应用重力
+Velocity = NewFallVelocity(
+    Velocity,
+    Gravity,
+    TimeTick
+);
+
+// 使用平均速度计算位移
+const FVector Adjusted =
+    0.5f * (OldVelocity + Velocity)
+    * TimeTick;
+```
+
+对于恒定加速度，这种方法可以得到精确的理论位移。
+
+不过碰撞后的速度重算和滑动分支可能引入额外误差。Epic 的 UE-218125 问题记录就分析过部分 UE5 版本中贴墙跳跃高度与帧率相关的情况。[issues.unrealengine.com](https://issues.unrealengine.com/issue/UE-218125?utm_source=chatgpt.com)
+
+---
+
+## 15.5 PhysFalling 简化源码
+
+```cpp
+void UCharacterMovementComponent::PhysFalling(
+    float DeltaTime,
+    int32 Iterations)
+{
+    float RemainingTime = DeltaTime;
+
+    // 获得经过空中控制修正的横向加速度
+    const FVector FallAcceleration =
+        GetFallingLateralAcceleration(DeltaTime);
+
+    while (
+        RemainingTime >= MIN_TICK_TIME &&
+        Iterations < MaxSimulationIterations)
+    {
+        ++Iterations;
+
+        const float TimeTick =
+            GetSimulationTimeStep(
+                RemainingTime,
+                Iterations
+            );
+
+        RemainingTime -= TimeTick;
+
+        const FVector OldVelocity = Velocity;
+
+        // 1. 单独处理水平速度
+        {
+            const double OldVelocityZ =
+                Velocity.Z;
+
+            Velocity.Z = 0.f;
+
+            // 临时替换输入加速度
+            TGuardValue<FVector> RestoreAccel(
+                Acceleration,
+                FallAcceleration
+            );
+
+            CalcVelocity(
+                TimeTick,
+                FallingLateralFriction,
+                false,
+                GetMaxBrakingDeceleration()
+            );
+
+            // 恢复垂直速度
+            Velocity.Z = OldVelocityZ;
+        }
+
+        // 2. 计算重力
+        const FVector Gravity(
+            0.f,
+            0.f,
+            GetGravityZ()
+        );
+
+        // 3. 更新速度
+        Velocity = NewFallVelocity(
+            Velocity,
+            Gravity,
+            TimeTick
+        );
+
+        // 4. 平均速度积分
+        const FVector Delta =
+            (OldVelocity + Velocity)
+            * 0.5f * TimeTick;
+
+        // 5. 移动并检测碰撞
+        FHitResult Hit;
+
+        SafeMoveUpdatedComponent(
+            Delta,
+            UpdatedComponent->GetComponentQuat(),
+            true,
+            Hit
+        );
+
+        // 6. 处理阻挡
+        if (Hit.bBlockingHit)
+        {
+            if (IsValidLandingSpot(
+                UpdatedComponent->GetComponentLocation(),
+                Hit))
+            {
+                // 本次子步尚未使用的时间
+                RemainingTime +=
+                    TimeTick * (1.f - Hit.Time);
+
+                ProcessLanded(
+                    Hit,
+                    RemainingTime,
+                    Iterations
+                );
+
+                return;
+            }
+
+            // 教学简化：空中碰撞滑动
+            HandleImpact(Hit, TimeTick, Delta);
+
+            SlideAlongSurface(
+                Delta,
+                1.f - Hit.Time,
+                Hit.Normal,
+                Hit,
+                true
+            );
+        }
+    }
+}
+```
+
+实际 `PhysFalling` 会更细致地处理空中控制限制、第二次碰撞、跳跃最高点、根运动、坡面滑动和特殊落地情况。
+
+---
+
+## 15.6 AirControl 空中控制原理
+
+假设：
+
+```cpp
+MaxAcceleration = 2048.f;
+AirControl = 0.2f;
+```
+
+普通情况下，空中输入加速度近似为：
+
+\[
+a_{air}=a_{input}\times AirControl
+\]
+
+得到：
+
+\[
+a_{air}=2048\times0.2=409.6cm/s^2
+\]
+
+在 0.5 秒内可以改变的速度约为：
+
+\[
+\Delta v=409.6\times0.5=204.8cm/s
+\]
+
+| AirControl | 表现 |
+|---|---|
+| 0 | 常规输入无法主动改变空中横向速度 |
+| 0.05 | 空中控制较弱 |
+| 0.2 | 可以进行一定的空中修正 |
+| 0.5 | 空中控制较强 |
+| 1 | 可以使用接近完整的横向输入加速度 |
+
+实际还受到以下参数影响。
+
+```cpp
+AirControlBoostMultiplier
+AirControlBoostVelocityThreshold
+FallingLateralFriction
+BrakingDecelerationFalling
+```
+
+例如角色横向速度较小时，可以通过 AirControl Boost 增强空中起步的控制能力。
+
+---
+
+## 15.7 Jump Apex 跳跃最高点子步
+
+假设某一帧开始时：
+
+```cpp
+Velocity.Z = 10.f;
+GravityZ = -980.f;
+DeltaTime = 0.016f;
+```
+
+帧末速度：
+
+\[
+V_{new}=10-980\times0.016=-5.68
+\]
+
+意味着本帧内经过了跳跃最高点。
+
+真正到达最高点的时间为：
+
+\[
+t_{apex}=\frac{10}{980}
+\]
+
+\[
+t_{apex}\approx0.0102s
+\]
+
+剩余时间为：
+
+\[
+0.016-0.0102=0.0058s
+\]
+
+CMC 可以在满足条件时，将这次移动拆分为：
+
+| 子步 | 时间 | 状态 |
+|---|---:|---|
+| 第一次 | 10.2 ms | 上升至最高点 |
+| 第二次 | 5.8 ms | 从最高点开始下降 |
+
+这样能够更加准确地处理跳跃最高点和相关事件。
+
+涉及参数和逻辑包括：
+
+```cpp
+MaxJumpApexAttemptsPerSimulation
+NotifyJumpApex()
+OnReachedJumpApex
+```
+
+---
+
+# 十六、落地检测与掉落伤害
+
+## 16.1 为什么碰到物体不一定意味着落地？
+
+假设角色在空中撞到：
+
+- 墙壁。
+- 天花板。
+- 斜坡。
+- 台阶边缘。
+- 其他角色。
+
+这些都可能产生 `BlockingHit`。
+
+因此还需要判断：
+
+```cpp
+IsValidLandingSpot();
+```
+
+主要考虑：
+
+- 是否产生有效阻挡。
+- 表面法线是否满足可行走条件。
+- 碰撞位置是否位于合理的胶囊底部区域。
+- 是否超出边缘容差。
+- 下方是否存在有效地面。
+
+---
+
+## 16.2 ProcessLanded
+
+落地主要调用链如下。
+
+```mermaid
+flowchart TD
+    A["PhysFalling"] --> B["检测到碰撞"]
+    B --> C{"IsValidLandingSpot"}
+    C -->|"否"| D["处理滑动与后续碰撞"]
+    C -->|"是"| E["ProcessLanded"]
+    E --> F["CharacterOwner.Landed"]
+    F --> G["SetPostLandedPhysics"]
+    G --> H["切换 Walking 或其他模式"]
+    H --> I["StartNewPhysics 剩余时间"]
+```
+
+### 一个非常重要的细节
+
+在标准落地路径中，执行：
+
+```cpp
+ACharacter::Landed()
+```
+
+时，移动模式通常仍然是：
+
+```cpp
+MOVE_Falling
+```
+
+此时能够获取落地瞬间的速度。
+
+Epic 官方文档明确说明了这一点。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/Engine/GameFramework/ACharacter/Landed?application_version=5.5\&utm_source=chatgpt.com)
+
+因此该函数非常适合获取掉落冲击速度。
+
+---
+
+## 16.3 掉落伤害 C++ 示例
+
+```cpp
+void AMyCharacter::Landed(
+    const FHitResult& Hit)
+{
+    // 默认世界重力沿 -Z
+    const float FallSpeed =
+        FMath::Max(
+            0.f,
+            -GetCharacterMovement()->Velocity.Z
+        );
+
+    Super::Landed(Hit);
+
+    // 多人游戏只允许服务器结算伤害
+    if (!HasAuthority())
+    {
+        return;
+    }
+
+    // 安全落地速度
+    constexpr float SafeSpeed = 900.f;
+
+    // 最大伤害对应速度
+    constexpr float DeadlySpeed = 1800.f;
+
+    // 最大伤害
+    constexpr float MaxDamage = 100.f;
+
+    if (FallSpeed <= SafeSpeed)
+    {
+        return;
+    }
+
+    // 将落地速度映射到 0~1
+    const float Alpha =
+        FMath::GetMappedRangeValueClamped(
+            FVector2D(SafeSpeed, DeadlySpeed),
+            FVector2D(0.f, 1.f),
+            FallSpeed
+        );
+
+    // 使用平方曲线，使高速下落伤害增加更快
+    const float Damage =
+        MaxDamage * Alpha * Alpha;
+
+    UGameplayStatics::ApplyDamage(
+        this,
+        Damage,
+        nullptr,
+        nullptr,
+        UDamageType::StaticClass()
+    );
+}
+```
+
+示例数值：
+
+| 落地速度 | 掉落伤害 |
+|---:|---:|
+| 600 cm/s | 0 |
+| 900 cm/s | 0 |
+| 1200 cm/s | 11.11 |
+| 1350 cm/s | 25 |
+| 1500 cm/s | 44.44 |
+| 1800 cm/s | 100 |
+
+商业动作游戏还需要额外考虑：
+
+- 滑翔状态。
+- 水面落地。
+- 空中下砸技能。
+- 击飞和受击状态。
+- 无敌标签。
+- 移动平台的相对速度。
+- 碰撞法线方向。
+
+例如落在高速向上运动的平台上，可以使用相对速度在地面法线方向的分量计算冲击程度。
+
+\[
+V_{impact}
+=
+\max(0,-(V_{character}-V_{platform})\cdot N)
+\]
+
+---
+
+# 十七、角色移动与 Root Motion 的关系
+
+## 17.1 普通移动
+
+普通移动由输入和速度计算产生。
+
+```cpp
+Acceleration
+    → CalcVelocity
+    → Velocity
+    → Delta
+```
+
+## 17.2 Root Motion
+
+Root Motion（根运动）使用动画根骨骼中提取的位移和旋转数据。
+
+例如一段闪避动画：
+
+```cpp
+动画时长 = 0.5 秒
+根骨骼位移 = 300 cm
+```
+
+平均移动速度为：
+
+\[
+V=\frac{300}{0.5}=600cm/s
+\]
+
+在每个动画更新区间，CMC 会根据提取出的根运动位移计算对应速度，并通过移动组件执行实际移动及碰撞处理。
+
+```mermaid
+flowchart TD
+    A["Animation Montage"] --> B["提取根骨骼位移和旋转"]
+    B --> C["转换为世界空间"]
+    C --> D["计算 Root Motion Velocity"]
+    D --> E["CharacterMovementComponent"]
+    E --> F["PhysWalking / PhysFalling 等"]
+    F --> G["碰撞检测"]
+    G --> H["移动角色胶囊体"]
+```
+
+因此，动画根骨骼前移 300 cm，并不意味着角色一定能实际前移 300 cm。
+
+如果前方有墙体，仍可能被阻挡。
+
+---
+
+## 17.3 Root Motion Source
+
+Root Motion Source，简称 RMS，由程序生成移动贡献。
+
+例如：
+
+```cpp
+FRootMotionSource_ConstantForce
+FRootMotionSource_MoveToForce
+FRootMotionSource_JumpForce
+```
+
+可以实现：
+
+- 冲刺。
+- 指定目标点位移。
+- 击退。
+- 击飞。
+- 跳跃攻击。
+- 技能牵引。
+
+| 对比项 | Root Motion | Root Motion Source |
+|---|---|---|
+| 位移来源 | 动画根骨骼 | 程序生成 |
+| 是否要求播放动画 | 通常需要 | 不需要 |
+| 能否同时播放动画 | 可以 | 可以 |
+| 轨迹控制 | 由动画主导 | 由程序主导 |
+| 持续时间 | 动画决定或受播放控制 | 程序参数决定 |
+| 网络支持 | CMC 提供相关支持 | CMC 提供相关支持 |
+| 常见用途 | 攻击、翻滚、处决 | 冲刺、击退、程序化技能位移 |
+
+### 为什么有 Root Motion 时 CalcVelocity 可能被跳过？
+
+观察地面移动中的判断：
+
+```cpp
+if (!HasAnimRootMotion() &&
+    !CurrentRootMotion.HasOverrideVelocity())
+{
+    CalcVelocity(...);
+}
+
+ApplyRootMotionToVelocity(TimeTick);
+```
+
+当动画根运动或覆盖型根运动源已经控制速度时，常规输入速度计算可能被跳过。
+
+RMS 也支持 Additive（叠加）模式，在原有移动速度上增加额外速度。
+
+实际优先级还会受到动画根运动、RMS 类型和当前移动模式影响。
+
+---
+
+# 十八、自定义 MovementMode 实战
+
+⭐⭐⭐⭐⭐ 中高级 UE 客户端面试重点
+
+假设需要实现以下功能。
+
+- 滑翔。
+- 攀爬。
+- 跑墙。
+- 空中冲刺。
+- 滑铲。
+- 特殊浮空状态。
+
+这些功能如果改变了角色原有的重力、碰撞、速度约束和移动规则，可以考虑自定义移动模式。
+
+---
+
+## 18.1 如何选择实现方案？
+
+| 功能 | 推荐优先考虑 |
+|---|---|
+| 普通疾跑 | 重写 GetMaxSpeed |
+| 冰面滑行 | 修改摩擦和制动参数 |
+| 二段跳 | JumpMaxCount 或扩展跳跃逻辑 |
+| 普通击飞 | LaunchCharacter |
+| 瞬间击退 | AddImpulse |
+| 固定时长冲刺 | Root Motion Source |
+| 动画翻滚 | Root Motion |
+| 攻击吸附 | Motion Warping、RMS |
+| 滑翔 | MOVE_Custom |
+| 攀爬 | MOVE_Custom |
+| 跑墙 | MOVE_Custom |
+
+---
+
+## 18.2 创建自定义移动组件
+
+```cpp
+UCLASS()
+class MYGAME_API UMyMovementComponent
+    : public UCharacterMovementComponent
+{
+    GENERATED_BODY()
+
+public:
+
+    virtual float GetMaxSpeed() const override;
+
+protected:
+
+    virtual void PhysCustom(
+        float DeltaTime,
+        int32 Iterations
+    ) override;
+
+    void PhysGlide(
+        float DeltaTime,
+        int32 Iterations
+    );
+};
+```
+
+自定义移动子模式：
+
+```cpp
+UENUM(BlueprintType)
+enum class ECustomMovementMode : uint8
+{
+    None,
+
+    Glide,      // 滑翔
+
+    Climb,      // 攀爬
+
+    WallRun,    // 跑墙
+
+    Slide       // 滑铲
+};
+```
+
+---
+
+## 18.3 替换 Character 默认的移动组件
+
+```cpp
+AMyCharacter::AMyCharacter(
+    const FObjectInitializer& ObjectInitializer)
+    : Super(
+        ObjectInitializer
+        .SetDefaultSubobjectClass<UMyMovementComponent>(
+            ACharacter::CharacterMovementComponentName
+        )
+    )
+{
+}
+```
+
+这是替换标准 CharacterMovementComponent 非常常用的方式。
+
+它会在 Character 构造过程中，让默认移动子对象使用自定义类型。
+
+获取组件：
+
+```cpp
+UMyMovementComponent* Movement =
+    CastChecked<UMyMovementComponent>(
+        GetCharacterMovement()
+    );
+```
+
+通常没有必要再额外创建一个新的 CharacterMovementComponent，否则容易出现多个移动组件同时控制同一角色的问题。
+
+---
+
+## 18.4 自定义疾跑
+
+疾跑通常不需要改变移动模式。
+
+```cpp
+float UMyMovementComponent::GetMaxSpeed() const
+{
+    if (MovementMode == MOVE_Walking &&
+        bWantsToSprint &&
+        !IsCrouching())
+    {
+        // 疾跑时最大速度增加50%
+        return Super::GetMaxSpeed() * 1.5f;
+    }
+
+    return Super::GetMaxSpeed();
+}
+```
+
+这样仍然可以复用：
+
+- PhysWalking。
+- FindFloor。
+- StepUp。
+- 斜坡移动。
+- 碰撞滑动。
+- 原有制动逻辑。
+
+多人游戏中还需要让 `bWantsToSprint` 参与移动预测和服务器重算，后面会介绍。
+
+---
+
+## 18.5 进入自定义滑翔模式
+
+```cpp
+SetMovementMode(
+    MOVE_Custom,
+    static_cast<uint8>(
+        ECustomMovementMode::Glide
+    )
+);
+```
+
+查询：
+
+```cpp
+bool UMyMovementComponent::IsGliding() const
+{
+    return MovementMode == MOVE_Custom &&
+        CustomMovementMode ==
+        static_cast<uint8>(
+            ECustomMovementMode::Glide
+        );
+}
+```
+
+---
+
+## 18.6 PhysCustom 分发
+
+```cpp
+void UMyMovementComponent::PhysCustom(
+    float DeltaTime,
+    int32 Iterations)
+{
+    switch (
+        static_cast<ECustomMovementMode>(
+            CustomMovementMode
+        ))
+    {
+        case ECustomMovementMode::Glide:
+        {
+            PhysGlide(DeltaTime, Iterations);
+            return;
+        }
+
+        case ECustomMovementMode::Climb:
+        {
+            PhysClimb(DeltaTime, Iterations);
+            return;
+        }
+
+        case ECustomMovementMode::WallRun:
+        {
+            PhysWallRun(DeltaTime, Iterations);
+            return;
+        }
+
+        default:
+        {
+            Super::PhysCustom(
+                DeltaTime,
+                Iterations
+            );
+
+            return;
+        }
+    }
+}
+```
+
+注意，自定义模式不会自动继承 `PhysWalking` 的地面检测、`PhysFalling` 的重力和落地计算。
+
+这些行为需要自己设计和实现。
+
+---
+
+## 18.7 自定义滑翔移动
+
+假设设计需求如下。
+
+- 水平速度上限 700 cm/s。
+- 水平允许玩家进行转向。
+- 垂直方向固定以 160 cm/s 下沉。
+- 碰到地面后退出滑翔。
+- 撞墙后切回正常空中运动。
+- 支持移动子步。
+
+简化实现：
+
+```cpp
+void UMyMovementComponent::PhysGlide(
+    float DeltaTime,
+    int32 Iterations)
+{
+    float RemainingTime = DeltaTime;
+
+    while (
+        RemainingTime >= MIN_TICK_TIME &&
+        Iterations < MaxSimulationIterations)
+    {
+        ++Iterations;
+
+        const float Dt =
+            GetSimulationTimeStep(
+                RemainingTime,
+                Iterations
+            );
+
+        RemainingTime -= Dt;
+
+        // 1. 水平速度单独计算
+        Velocity.Z = 0.f;
+
+        {
+            TGuardValue<FVector> RestoreAcceleration(
+                Acceleration,
+                FVector(
+                    Acceleration.X,
+                    Acceleration.Y,
+                    0.f
+                )
+            );
+
+            CalcVelocity(
+                Dt,
+                2.f,      // 转向摩擦
+                false,
+                120.f     // 制动减速度
+            );
+        }
+
+        // 2. 固定下沉速度
+        Velocity.Z = -160.f;
+
+        // 3. 计算本次位移
+        const FVector Delta = Velocity * Dt;
+
+        FHitResult Hit;
+
+        // 4. 碰撞移动
+        SafeMoveUpdatedComponent(
+            Delta,
+            UpdatedComponent->GetComponentQuat(),
+            true,
+            Hit
+        );
+
+        if (!Hit.bBlockingHit)
+        {
+            continue;
+        }
+
+        // 5. 计算剩余时间
+        const float TimeLeft =
+            RemainingTime + Dt * (1.f - Hit.Time);
+
+        // 6. 本例撞墙或落地时退出滑翔
+        SetMovementMode(MOVE_Falling);
+
+        // 7. 尝试落地
+        if (Hit.IsValidBlockingHit() &&
+            IsValidLandingSpot(
+                UpdatedComponent->GetComponentLocation(),
+                Hit))
+        {
+            ProcessLanded(
+                Hit,
+                TimeLeft,
+                Iterations
+            );
+
+            return;
+        }
+
+        // 8. 撞墙后交给 Falling 继续计算
+        HandleImpact(Hit, Dt, Delta);
+
+        StartNewPhysics(TimeLeft, Iterations);
+
+        return;
+    }
+}
+```
+
+还需要在 `GetMaxSpeed()` 中返回滑翔速度上限。
+
+```cpp
+if (IsGliding())
+{
+    return 700.f;
+}
+```
+
+配套代码中提供了更完整的状态切换、有效性判断和网络预测实现。
+
+这个教学示例采用按住滑翔、撞墙中断当前 Move、后续仍按住时允许重新进入滑翔的规则。实际商业项目还应处理体力、技能权限、水体、根运动以及撞墙后是否需要重新按键等机制。
+
+---
+
+# 十九、CMC 网络预测整体架构
+
+⭐⭐⭐⭐⭐ 中高级面试必考
+
+这是 CharacterMovementComponent 中最复杂的部分之一。
+
+## 19.1 为什么需要客户端预测？
+
+假设玩家网络延迟为：
+
+```cpp
+RTT = 100ms;
+```
+
+如果所有移动都等待服务器确认后才执行：
+
+```mermaid
+sequenceDiagram
+    participant C as 客户端
+    participant S as 服务器
+
+    C->>S: 玩家按下W
+    Note over C,S: 约50ms上行延迟
+    S->>S: 计算角色移动
+    S-->>C: 返回移动结果
+    Note over C,S: 约50ms下行延迟
+    C->>C: 角色开始移动
+```
+
+玩家操作后大约需要等待 100 ms，再加上处理和发送调度时间，才能看到移动结果。
+
+这对于动作游戏而言会产生明显的操作延迟。
+
+因此 UE 使用客户端预测。
+
+```mermaid
+sequenceDiagram
+    participant C as 客户端
+    participant S as 服务器
+
+    C->>C: 输入后立即预测移动
+    C->>C: 保存本次 SavedMove
+    C->>S: 发送移动请求
+
+    Note over C: 持续进行后续预测
+
+    S->>S: 使用移动数据重新模拟
+    S->>S: 比较移动结果
+
+    alt 结果符合要求
+        S-->>C: ACK 确认
+        C->>C: 清理已确认历史
+    else 误差超过允许范围
+        S-->>C: 权威位置及状态纠正
+        C->>C: 恢复服务器状态
+        C->>C: 重放未确认的移动
+    end
+```
+
+---
+
+## 19.2 三种网络角色
+
+假设有玩家 A 和玩家 B。
+
+| 运行环境 | 玩家 A 角色 | 玩家 B 角色 |
+|---|---|---|
+| 专用服务器 | Authority | Authority |
+| 客户端 A | AutonomousProxy | SimulatedProxy |
+| 客户端 B | SimulatedProxy | AutonomousProxy |
+
+### Authority
+
+服务器权威角色。
+
+- 执行移动模拟。
+- 校验移动请求。
+- 判断位置误差。
+- 向其他客户端同步状态。
+
+### AutonomousProxy
+
+客户端自己控制的角色。
+
+- 接收本地输入。
+- 立即预测。
+- 保存移动历史。
+- 将移动请求发送给服务器。
+- 收到纠正后执行回放。
+
+### SimulatedProxy
+
+客户端看到的其他玩家角色。
+
+- 接收服务器状态。
+- 使用最近的同步数据进行模拟。
+- 执行网络平滑。
+
+---
+
+# 二十、ReplicateMoveToServer 与 SavedMove
+
+## 20.1 客户端预测调用链
+
+```mermaid
+flowchart TD
+    A["TickComponent"] --> B["ClientUpdatePositionAfterServerUpdate"]
+    B --> C["ControlledCharacterMove"]
+    C --> D["ReplicateMoveToServer"]
+    D --> E["获取 ClientPredictionData"]
+    E --> F["创建或复用 SavedMove"]
+    F --> G["SetMoveFor 保存初始状态"]
+    G --> H{"能否与 PendingMove 合并？"}
+    H -->|"是"| I["CombineWith"]
+    H -->|"否"| J["PerformMovement"]
+    I --> J
+    J --> K["PostUpdate 保存移动结果"]
+    K --> L["加入 SavedMoves"]
+    L --> M{"是否延迟发送？"}
+    M -->|"是"| N["保存为 PendingMove"]
+    M -->|"否"| O["CallServerMovePacked"]
+    O --> P["发送 ServerMovePacked RPC"]
+
+    style D fill:#2563eb,color:#fff
+    style J fill:#16865c,color:#fff
+    style L fill:#d97706,color:#fff
+```
+
+`ReplicateMoveToServer` 在本地移动模拟前后维护移动历史、合并请求，并准备发送给服务器的数据。[Epic Developer Community](https://dev.epicgames.com/documentation/en-us/unreal-engine/understanding-networked-movement-in-the-character-movement-component-for-unreal-engine?application_version=5.6\&utm_source=chatgpt.com)
+
+---
+
+## 20.2 FSavedMove_Character 是什么？
+
+`FSavedMove_Character` 表示客户端保存的一次历史移动记录。
+
+可以将它理解为：
+
+> 某个时间点，玩家使用了什么输入、角色处于什么移动状态、经过多长时间的模拟，以及移动完成后得到什么结果。
+
+简化结构：
+
+```cpp
+class FSavedMove_Character
+{
+public:
+
+    // 本次移动时间戳
+    float TimeStamp;
+
+    // 本次移动消耗的时间
+    float DeltaTime;
+
+    // 输入加速度
+    FVector Acceleration;
+
+    // 移动前位置
+    FVector StartLocation;
+
+    // 移动前速度
+    FVector StartVelocity;
+
+    // 移动完成位置
+    FVector SavedLocation;
+
+    // 移动完成速度
+    FVector SavedVelocity;
+
+    // 是否按下跳跃
+    bool bPressedJump;
+
+    // 是否希望蹲伏
+    bool bWantsToCrouch;
+
+    // 还包含移动模式、基座、
+    // 根运动、控制旋转等相关数据
+};
+```
+
+真实结构比这里复杂得多。
+
+这里需要区分两个概念。
+
+| 数据结构 | 作用 |
+|---|---|
+| `FSavedMove_Character` | 客户端保存较完整的移动历史，用于预测和回放 |
+| `FCharacterNetworkMoveData` | 选择必要字段，用于网络序列化和发送 |
+
+整个 SavedMove 对象并不会原样发送到服务器。
+
+---
+
+## 20.3 FNetworkPredictionData_Client_Character
+
+客户端移动预测数据中有几个重要成员。
+
+```cpp
+TArray<FSavedMovePtr> SavedMoves;
+
+FSavedMovePtr PendingMove;
+
+FSavedMovePtr LastAckedMove;
+```
+
+| 成员 | 作用 |
+|---|---|
+| SavedMoves | 尚未被服务器确认的移动历史 |
+| PendingMove | 等待与后续移动合并或发送的记录 |
+| LastAckedMove | 最近一次已确认移动 |
+| FreeMoves | 可复用的历史移动对象 |
+| bUpdatePosition | 是否需要处理纠正后的移动回放 |
+
+假设客户端产生了 5 次移动。
+
+| Move | 时间戳 | 输入 | 预测位置 |
+|---|---:|---|---:|
+| M1 | 0.016 | W | 10 |
+| M2 | 0.032 | W | 20 |
+| M3 | 0.048 | W | 30 |
+| M4 | 0.064 | W | 40 |
+| M5 | 0.080 | W | 50 |
+
+如果服务器确认了 M3：
+
+- M1、M2、M3 可以从等待确认队列中移除。
+- M4、M5 继续保留。
+- 后续收到针对 M3 的状态纠正时，可以根据保留的后续 Move 执行回放。
+
+---
+
+## 20.4 为什么需要合并移动？
+
+假设客户端帧率是 120 FPS。
+
+如果每帧都单独发送一个移动 RPC，就可能达到每秒 120 次。
+
+很多连续移动具有相同的输入和状态，具备合并条件。
+
+例如：
+
+| Move | 输入 | 时间 |
+|---|---|---:|
+| M1 | W | 8 ms |
+| M2 | W | 8 ms |
+| M3 | W | 8 ms |
+
+可以在满足条件时合并为更长时间的一次移动请求，减少发送开销。
+
+关键函数：
+
+```cpp
+CanCombineWith();
+CombineWith();
+```
+
+但是以下情况通常不能随意合并：
+
+- 跳跃状态变化。
+- 蹲伏状态变化。
+- 疾跑按键发生变化。
+- 移动模式不一致。
+- 加速度方向差异过大。
+- 根运动状态不一致。
+- 合并后超过允许的时间范围。
+
+`CanCombineWith` 的核心要求是合并不能破坏移动行为。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/Engine/GameFramework/FSavedMove_Character/CanCombineWith?application_version=5.5\&utm_source=chatgpt.com)
+
+例如：
+
+| Move | 疾跑状态 | 最大速度 |
+|---|---|---:|
+| M1 | false | 600 |
+| M2 | true | 900 |
+
+如果把它们合并成全程疾跑，服务器计算结果就可能与客户端预测产生偏差。
+
+这也是为什么自定义移动预测经常需要重写 `CanCombineWith`。
+
+---
+
+# 二十一、ServerMovePacked 服务器移动重算
+
+## 21.1 客户端到底发送了什么？
+
+客户端通常会发送：
+
+- 移动时间戳。
+- 量化后的输入加速度。
+- 压缩输入标志。
+- 控制器旋转。
+- 客户端报告的移动结束位置。
+- 移动模式。
+- 移动基座及相关信息。
+- 项目扩展的必要移动参数。
+
+一个非常常见的误区是认为客户端只发 WASD，或者只发送最终坐标。
+
+实际上 CMC 会发送重建移动所需的数据，以及用于误差校验的客户端移动结果。
+
+---
+
+## 21.2 UE5 Packed RPC 调用链
+
+```mermaid
+flowchart TD
+    A["CallServerMovePacked"] --> B["FCharacterNetworkMoveDataContainer"]
+    B --> C["ClientFillNetworkMoveData"]
+    C --> D["Serialize 序列化"]
+    D --> E["ServerMovePacked_ClientSend"]
+    E --> F["ACharacter::ServerMovePacked"]
+    F --> G["ServerMovePacked_ServerReceive"]
+    G --> H["ServerMove_HandleMoveData"]
+    H --> I["ServerMove_PerformMovement"]
+    I --> J["VerifyClientTimeStamp"]
+    J --> K["计算服务器移动时间"]
+    K --> L["MoveAutonomous"]
+    L --> M["PerformMovement"]
+    M --> N["ServerMoveHandleClientError"]
+    N --> O{"误差是否合法？"}
+    O -->|"是"| P["确认移动"]
+    O -->|"否"| Q["准备服务器纠正"]
+```
+
+UE5 的 Packed 移动路径会把多个不同用途的移动记录序列化到一个可变长度的比特流中。服务器解包后，可以依次处理旧的重要 Move、PendingMove 和 NewMove。[Epic Developer Community](https://dev.epicgames.com/documentation/en-us/unreal-engine/understanding-networked-movement-in-the-character-movement-component-for-unreal-engine?application_version=5.6\&utm_source=chatgpt.com)
+
+---
+
+## 21.3 MoveAutonomous
+
+这是服务器重建客户端移动的重要函数，同时客户端回放历史 Move 时也会使用。
+
+```cpp
+void UCharacterMovementComponent::MoveAutonomous(
+    float ClientTimeStamp,
+    float DeltaTime,
+    uint8 CompressedFlags,
+    const FVector& NewAcceleration)
+{
+    // 1. 解压跳跃、蹲伏、自定义输入标志
+    UpdateFromCompressedFlags(
+        CompressedFlags
+    );
+
+    // 2. 处理跳跃
+    CharacterOwner->CheckJumpInput(DeltaTime);
+
+    // 3. 约束客户端发送的输入加速度
+    Acceleration =
+        ConstrainInputAcceleration(
+            NewAcceleration
+        );
+
+    // 4. 限制最大加速度
+    Acceleration =
+        Acceleration.GetClampedToMaxSize(
+            GetMaxAcceleration()
+        );
+
+    // 5. 更新模拟输入强度
+    AnalogInputModifier =
+        ComputeAnalogInputModifier();
+
+    // 6. 使用相同移动代码进行模拟
+    PerformMovement(DeltaTime);
+}
+```
+
+### 服务器从哪里开始模拟？
+
+服务器从自己保存的权威角色状态开始计算。
+
+例如：
+
+```cpp
+服务器位置 = 100;
+客户端报告起点 = 110;
+客户端报告终点 = 120;
+```
+
+服务器不会直接把自己的起点改为 110，再按照客户端输入移动。
+
+它会基于自己的位置 100、经过校验的时间和移动输入重新计算。
+
+这也是服务器权威移动的核心。[Epic Developer Community](https://dev.epicgames.com/documentation/en-us/unreal-engine/understanding-networked-movement-in-the-character-movement-component-for-unreal-engine?application_version=5.6\&utm_source=chatgpt.com)
+
+---
+
+## 21.4 服务器的 DeltaTime 从哪里来？
+
+对于远程玩家，服务器主要根据移动时间戳及服务器预测数据计算该次移动模拟时间。
+
+简化理解：
+
+```cpp
+DeltaTime =
+    CurrentClientTimeStamp
+    - LastProcessedClientTimeStamp;
+```
+
+实际还需要：
+
+- 校验时间戳是否合法。
+- 判断数据是否过期。
+- 处理时间戳重置。
+- 限制允许的移动时间。
+- 处理客户端与服务器时间偏差。
+
+相关函数：
+
+```cpp
+VerifyClientTimeStamp();
+
+GetServerMoveDeltaTime();
+
+ProcessClientTimeStampForTimeDiscrepancy();
+```
+
+这样，即使服务器 Tick 频率和客户端帧率不一致，也可以按照收到的 Move 数据执行相应模拟。
+
+---
+
+## 21.5 为什么 ServerMove 使用 Unreliable RPC？
+
+⭐⭐⭐⭐⭐ 高频面试题
+
+角色移动数据发送频率非常高。
+
+如果全部使用 Reliable（可靠 RPC），严重丢包时可能导致：
+
+- 大量旧移动等待重传。
+- 可靠消息积压。
+- 后续消息受到阻塞。
+- 可靠通信缓存压力过大。
+
+CMC 采用不可靠移动 RPC，同时维护自己的移动历史、确认和重要移动补发机制。
+
+例如某次关键跳跃移动没有被确认，后续移动包可以携带较旧的重要 Move。
+
+客户端也可以根据最后一次确认的时间戳清理历史。
+
+因此，CMC 能够结合移动数据的时效性，执行专门的丢包处理。Epic 官方文档也明确说明了移动 RPC 使用 Unreliable 的原因。[Epic Developer Community](https://dev.epicgames.com/documentation/en-us/unreal-engine/understanding-networked-movement-in-the-character-movement-component-for-unreal-engine?application_version=5.6\&utm_source=chatgpt.com)
+
+---
+
+# 二十二、服务器纠正与 Replay 回放
+
+⭐⭐⭐⭐⭐ 网络同步最核心的部分
+
+## 22.1 服务器如何判断预测错误？
+
+主要涉及：
+
+```cpp
+ServerMoveHandleClientError();
+
+ServerCheckClientError();
+
+ServerExceedsAllowablePositionError();
+```
+
+假设：
+
+```cpp
+ClientLocation = FVector(1000, 0, 0);
+ServerLocation = FVector(950, 0, 0);
+```
+
+位置误差：
+
+\[
+E=\|P_c-P_s\|
+\]
+
+\[
+E=50cm
+\]
+
+实际源码在判断是否需要纠正时，还可能考虑：
+
+- 误差阈值。
+- 移动模式。
+- 移动基座。
+- 上一次更新时间。
+- 根运动状态。
+- 网络移动相关配置。
+
+并非任何微小的位置差异都会立即产生纠正 RPC。
+
+---
+
+## 22.2 客户端收到纠正后做什么？
+
+对应传统语义上的：
+
+```cpp
+ClientAdjustPosition();
+```
+
+UE5 Packed 路径下还存在对应的移动响应容器和接收处理。
+
+核心过程：
+
+1. 查找服务器纠正对应的时间戳。
+2. 确认并清除该时刻及之前的移动历史。
+3. 恢复服务器给出的权威位置和速度。
+4. 恢复相应的移动模式和基座。
+5. 标记需要执行位置更新。
+6. 回放后续尚未确认的移动。
+7. 得到新的当前预测位置。
+
+关键函数：
+
+```cpp
+ClientUpdatePositionAfterServerUpdate();
+```
+
+---
+
+## 22.3 举例：客户端预测位置为 10，服务器位置为 9.5
+
+这是网络预测面试中特别值得掌握的问题。
+
+假设客户端连续执行了 5 次移动，每次前进 1 米。
+
+| 时间 | 客户端预测位置 | 服务器状态 |
+|---|---:|---:|
+| T1 | 8 | 8 |
+| T2 | 9 | 9 |
+| T3 | 10 | 9.5 |
+| T4 | 11 | 尚未确认 |
+| T5 | 12 | 尚未确认 |
+
+此时客户端已经预测到 T5，位置为 12 米。
+
+服务器发送的是针对 T3 的纠正，位置为 9.5 米。
+
+### 第一步：恢复 T3 的权威状态
+
+```cpp
+Position = 9.5f;
+```
+
+### 第二步：重新执行 T4 的输入
+
+```cpp
+Position = 9.5f + 1.f;
+
+// 10.5
+```
+
+### 第三步：重新执行 T5 的输入
+
+```cpp
+Position = 10.5f + 1.f;
+
+// 11.5
+```
+
+最终得到：
+
+```cpp
+新的当前预测位置 = 11.5f;
+```
+
+```mermaid
+flowchart TD
+    A["客户端当前预测 T5 = 12"] --> B["收到服务器 T3 = 9.5"]
+    B --> C["恢复 T3 权威状态"]
+    C --> D["Replay T4"]
+    D --> E["得到位置 10.5"]
+    E --> F["Replay T5"]
+    F --> G["新的当前位置 11.5"]
+
+    style B fill:#dc2626,color:#fff
+    style C fill:#d97706,color:#fff
+    style G fill:#16865c,color:#fff
+```
+
+这就是常说的：
+
+**客户端预测 + 服务器校验 + 回滚 + 重演。**
+
+实际重演需要重新计算速度、碰撞、台阶和地面状态，结果不一定恰好等于简单加减位置。
+
+---
+
+## 22.4 Replay 简化源码
+
+```cpp
+bool UCharacterMovementComponent::
+ClientUpdatePositionAfterServerUpdate()
+{
+    auto* ClientData =
+        GetPredictionData_Client_Character();
+
+    if (!ClientData->bUpdatePosition)
+    {
+        return false;
+    }
+
+    ClientData->bUpdatePosition = false;
+
+    // 从服务器纠正后的状态开始
+
+    for (const FSavedMovePtr& SavedMove :
+         ClientData->SavedMoves)
+    {
+        // 1. 恢复历史 Move 所需状态
+        SavedMove->PrepMoveFor(CharacterOwner);
+
+        // 2. 告知当前正在回放哪个 Move
+        SetCurrentReplayedSavedMove(
+            SavedMove.Get()
+        );
+
+        // 3. 重新模拟
+        MoveAutonomous(
+            SavedMove->TimeStamp,
+            SavedMove->DeltaTime,
+            SavedMove->GetCompressedFlags(),
+            SavedMove->Acceleration
+        );
+    }
+
+    SetCurrentReplayedSavedMove(nullptr);
+
+    return true;
+}
+```
+
+实际实现还需要备份和恢复当前输入、根运动、跳跃、蹲伏等状态。
+
+### 高频问题：Replay 会不会重复播放技能特效？
+
+有可能。
+
+因为某些移动函数在客户端首次预测时执行了一次，在纠正回放时还会再次执行。
+
+所以不适合在每次 `PhysCustom` 或 `PerformMovement` 中无条件执行以下操作。
+
+```cpp
+SpawnActor();
+PlaySound();
+ApplyDamage();
+SpawnEmitter();
+```
+
+否则可能导致重复伤害、重复音效或重复生成对象。
+
+商业项目通常需要区分：
+
+- 可以重复模拟的移动逻辑。
+- 只应触发一次的表现事件。
+- 服务器权威结算逻辑。
+
+---
+
+# 二十三、Network Smoothing 网络平滑
+
+## 23.1 为什么需要网络平滑？
+
+假设：
+
+```cpp
+角色渲染帧率 = 60 FPS
+角色网络更新频率 = 20 Hz
+```
+
+客户端大约每 16.67 ms 渲染一次，但每 50 ms 才收到一次新的角色状态。
+
+如果每次收到位置就直接更新模型，远端角色很容易产生跳动。
+
+CMC 提供以下网络平滑模式。
+
+```cpp
+ENetworkSmoothingMode::Disabled
+ENetworkSmoothingMode::Linear
+ENetworkSmoothingMode::Exponential
+```
+
+| 模式 | 作用 |
+|---|---|
+| Disabled | 禁用网络平滑 |
+| Linear | 线性平滑 |
+| Exponential | 指数衰减式平滑 |
+
+---
+
+## 23.2 模拟代理执行流程
+
+```mermaid
+flowchart TD
+    A["收到服务器复制状态"] --> B["OnRep_ReplicatedMovement 等"]
+    B --> C["SmoothCorrection"]
+    C --> D["更新胶囊体逻辑位置"]
+    C --> E["保存模型视觉偏移"]
+    D --> F["SimulatedTick"]
+    E --> F
+    F --> G["SimulateMovement"]
+    G --> H["SmoothClientPosition"]
+    H --> I["逐渐消除 Mesh 偏移"]
+```
+
+关键函数：
+
+```cpp
+SmoothCorrection();
+
+SmoothClientPosition();
+
+SmoothClientPosition_Interpolate();
+
+SmoothClientPosition_UpdateVisuals();
+```
+
+标准 CMC 的这套平滑逻辑主要用于模拟代理，以及监听服务器上的部分远程角色显示。自主代理自身的纠正主要依靠权威状态恢复和移动回放，不能直接假设它也走完全相同的 Mesh 平滑路径。[Epic Developer Community](https://dev.epicgames.com/documentation/en-us/unreal-engine/understanding-networked-movement-in-the-character-movement-component-for-unreal-engine?application_version=5.6\&utm_source=chatgpt.com)
+
+---
+
+## 23.3 逻辑位置和视觉位置不一致怎么办？
+
+例如一个远端角色：
+
+```cpp
+旧视觉位置 = 10m
+新胶囊体位置 = 9.5m
+```
+
+新的视觉偏移量：
+
+\[
+Offset=10-9.5=0.5m
+\]
+
+可以先更新角色胶囊体位置，然后利用 Mesh 的视觉偏移消除明显跳变。
+
+假设使用一个简化的指数平滑模型：
+
+\[
+Offset_t=Offset_0e^{-kt}
+\]
+
+取 \(k=10\)。
+
+| 时间 | 胶囊体位置 | Mesh 视觉偏移 | 模型视觉位置 |
+|---|---:|---:|---:|
+| 0 ms | 9.5 | 0.500 | 10.000 |
+| 50 ms | 9.5 | 0.303 | 9.803 |
+| 100 ms | 9.5 | 0.184 | 9.684 |
+| 200 ms | 9.5 | 0.068 | 9.568 |
+| 300 ms | 9.5 | 0.025 | 9.525 |
+| 500 ms | 9.5 | 0.003 | 9.503 |
+
+这是用于说明视觉偏移衰减的数学模型，实际 UE 实现会使用自身的离散插值和阈值处理。
+
+---
+
+## 23.4 攻击判定到底使用哪个位置？
+
+这是多人动作游戏中非常重要的问题。
+
+| 系统 | 推荐使用的数据 |
+|---|---|
+| 角色主体移动碰撞 | 胶囊体逻辑位置 |
+| 地面检测 | 胶囊体逻辑位置 |
+| 服务器伤害判定 | 权威碰撞数据 |
+| 角色视觉展示 | 平滑后的 Mesh |
+| 客户端攻击特效 | 根据表现需求使用视觉骨骼 |
+| 精确骨骼攻击检测 | 对应模拟时刻的权威骨骼或专用命中盒 |
+| 延迟补偿 | 服务器保存的历史碰撞状态 |
+
+如果客户端使用平滑 Mesh 的武器骨骼发起攻击检测，而服务器使用另一个时间点的骨骼状态，就可能出现玩家看到打中了、服务器判定没有命中的情况。
+
+实际项目通常需要结合：
+
+- 客户端命中预测。
+- 服务器权威命中确认。
+- 攻击时间戳。
+- 历史位置回溯。
+- 独立战斗碰撞盒。
+- 延迟补偿。
+
+CMC 本身的移动回放不会自动完成整套战斗命中回溯。
+
+---
+
+# 二十四、自定义移动模式如何支持网络预测？
+
+⭐⭐⭐⭐⭐ 中高级岗位重点
+
+假设客户端直接这样实现疾跑：
+
+```cpp
+void AMyCharacter::StartSprint()
+{
+    GetCharacterMovement()->MaxWalkSpeed = 900.f;
+}
+```
+
+客户端速度上限变成 900，服务器仍然使用 600。
+
+最终：
+
+```cpp
+客户端预测位置 = 900;
+服务器计算位置 = 600;
+```
+
+服务器会持续纠正客户端。
+
+玩家看到的表现就是不断被拉回。
+
+解决办法是让疾跑请求参与移动历史、网络传输以及服务器重算。
+
+---
+
+## 24.1 实现架构
+
+```mermaid
+flowchart TD
+    A["玩家按下疾跑"] --> B["bWantsToSprint = true"]
+    B --> C["FSavedMove_MyCharacter"]
+    C --> D["SetMoveFor 保存疾跑状态"]
+    D --> E["GetCompressedFlags"]
+    E --> F["FLAG_Custom_0"]
+    F --> G["发送移动 RPC"]
+    G --> H["服务器 UpdateFromCompressedFlags"]
+    H --> I["恢复疾跑请求"]
+    I --> J["GetMaxSpeed 返回900"]
+    J --> K["PerformMovement"]
+
+    C --> L["PrepMoveFor"]
+    L --> M["客户端纠正回放时恢复疾跑状态"]
+```
+
+核心需要扩展以下几个类。
+
+```cpp
+UMyCharacterMovementComponent
+
+FSavedMove_MyCharacter
+
+FNetworkPredictionData_Client_MyCharacter
+```
+
+---
+
+## 24.2 自定义 FSavedMove
+
+```cpp
+class FSavedMove_MyCharacter
+    : public FSavedMove_Character
+{
+public:
+
+    typedef FSavedMove_Character Super;
+
+    // 本次移动时的疾跑状态
+    bool bSavedWantsToSprint = false;
+
+    virtual void Clear() override
+    {
+        Super::Clear();
+
+        // SavedMove 可能被对象池复用
+        bSavedWantsToSprint = false;
+    }
+
+    virtual void SetMoveFor(
+        ACharacter* Character,
+        float DeltaTime,
+        const FVector& NewAccel,
+        FNetworkPredictionData_Client_Character&
+            ClientData
+    ) override
+    {
+        Super::SetMoveFor(
+            Character,
+            DeltaTime,
+            NewAccel,
+            ClientData
+        );
+
+        const auto* Movement =
+            CastChecked<UMyMovementComponent>(
+                Character->GetCharacterMovement()
+            );
+
+        // 保存此次预测时的状态
+        bSavedWantsToSprint =
+            Movement->bWantsToSprint;
+    }
+
+    virtual uint8 GetCompressedFlags() const override
+    {
+        uint8 Flags =
+            Super::GetCompressedFlags();
+
+        if (bSavedWantsToSprint)
+        {
+            Flags |= FLAG_Custom_0;
+        }
+
+        return Flags;
+    }
+};
+```
+
+---
+
+## 24.3 CompressedFlags 压缩标志位
+
+经典的 `FSavedMove_Character` 压缩标志使用一个字节。
+
+| 标志位 | 数值 | 用途 |
+|---|---:|---|
+| `FLAG_JumpPressed` | 0x01 | 跳跃 |
+| `FLAG_WantsToCrouch` | 0x02 | 蹲伏 |
+| `FLAG_Reserved_1` | 0x04 | 引擎保留 |
+| `FLAG_Reserved_2` | 0x08 | 引擎保留 |
+| `FLAG_Custom_0` | 0x10 | 项目自定义 |
+| `FLAG_Custom_1` | 0x20 | 项目自定义 |
+| `FLAG_Custom_2` | 0x40 | 项目自定义 |
+| `FLAG_Custom_3` | 0x80 | 项目自定义 |
+
+例如项目可以分配：
+
+```cpp
+FLAG_Custom_0  // 疾跑
+FLAG_Custom_1  // 滑翔
+FLAG_Custom_2  // 攀爬请求
+FLAG_Custom_3  // 滑铲请求
+```
+
+服务器解压：
+
+```cpp
+void UMyMovementComponent::
+UpdateFromCompressedFlags(uint8 Flags)
+{
+    // 保留引擎自带的跳跃和蹲伏处理
+    Super::UpdateFromCompressedFlags(Flags);
+
+    bWantsToSprint =
+        (Flags &
+         FSavedMove_Character::FLAG_Custom_0)
+        != 0;
+
+    bWantsToGlide =
+        (Flags &
+         FSavedMove_Character::FLAG_Custom_1)
+        != 0;
+}
+```
+
+需要注意，服务器得到的是玩家请求，还需要结合角色状态、技能权限、体力等决定是否允许执行。
+
+---
+
+## 24.4 重写 CanCombineWith
+
+```cpp
+virtual bool CanCombineWith(
+    const FSavedMovePtr& NewMove,
+    ACharacter* Character,
+    float MaxDelta
+) const override
+{
+    const auto* Other =
+        static_cast<const FSavedMove_MyCharacter*>(
+            NewMove.Get()
+        );
+
+    // 疾跑状态不同，不允许合并
+    if (bSavedWantsToSprint !=
+        Other->bSavedWantsToSprint)
+    {
+        return false;
+    }
+
+    return Super::CanCombineWith(
+        NewMove,
+        Character,
+        MaxDelta
+    );
+}
+```
+
+这里假设该移动组件的所有 SavedMove 均由对应的自定义分配器创建。
+
+---
+
+## 24.5 重写 PrepMoveFor
+
+```cpp
+virtual void PrepMoveFor(
+    ACharacter* Character
+) override
+{
+    Super::PrepMoveFor(Character);
+
+    auto* Movement =
+        CastChecked<UMyMovementComponent>(
+            Character->GetCharacterMovement()
+        );
+
+    // 回放历史 Move 时，
+    // 恢复当时的疾跑请求
+    Movement->bWantsToSprint =
+        bSavedWantsToSprint;
+}
+```
+
+例如：
+
+| Move | 历史疾跑状态 |
+|---|---|
+| M1 | false |
+| M2 | true |
+| M3 | true |
+| M4 | false |
+
+当前玩家已经松开疾跑键。
+
+此时如果发生服务器纠正，需要回放 M2、M3，却一直读取当前的 `false`，回放结果必然不正确。
+
+所以必须让每次移动使用对应历史状态。
+
+对于已经通过压缩标志恢复的布尔值，`MoveAutonomous` 还会调用 `UpdateFromCompressedFlags`。`PrepMoveFor` 对额外的本地历史状态尤其重要。
+
+另外，回放结束后还要注意恢复本帧最新输入，避免被最后一个历史 Move 的状态覆盖。
+
+---
+
+## 24.6 自定义预测数据分配器
+
+```cpp
+class FNetworkPredictionData_Client_MyCharacter
+    : public FNetworkPredictionData_Client_Character
+{
+public:
+
+    explicit FNetworkPredictionData_Client_MyCharacter(
+        const UCharacterMovementComponent& Movement)
+        : FNetworkPredictionData_Client_Character(
+            Movement
+        )
+    {
+    }
+
+    virtual FSavedMovePtr AllocateNewMove() override
+    {
+        // 创建自己的 SavedMove
+        return FSavedMovePtr(
+            new FSavedMove_MyCharacter()
+        );
+    }
+};
+```
+
+移动组件重写：
+
+```cpp
+FNetworkPredictionData_Client*
+UMyMovementComponent::GetPredictionData_Client()
+const
+{
+    if (!ClientPredictionData)
+    {
+        auto* MutableThis =
+            const_cast<UMyMovementComponent*>(this);
+
+        MutableThis->ClientPredictionData =
+            new FNetworkPredictionData_Client_MyCharacter(
+                *this
+            );
+    }
+
+    return ClientPredictionData;
+}
+```
+
+如果遗漏这一步，即使定义了自定义 SavedMove，引擎仍可能继续创建默认类型，导致自定义函数根本不会执行。
+
+---
+
+## 24.7 四个自定义 Flag 不够怎么办？
+
+比如冲刺技能需要同步以下数据。
+
+```cpp
+FVector DashDirection;  // 冲刺方向
+
+float DashDuration;     // 冲刺持续时间
+
+uint16 SkillID;         // 技能编号
+
+FVector TargetLocation; // 目标位置
+```
+
+这些数据无法单纯通过四个自定义布尔位传输。
+
+UE5 可以继续扩展：
+
+```cpp
+FCharacterNetworkMoveData
+
+FCharacterNetworkMoveDataContainer
+```
+
+核心流程：
+
+```mermaid
+flowchart TD
+    A["自定义 FSavedMove"] --> B["保存方向、技能参数"]
+    B --> C["自定义 FCharacterNetworkMoveData"]
+    C --> D["ClientFillNetworkMoveData"]
+    D --> E["Serialize 写入比特流"]
+    E --> F["ServerMovePacked"]
+    F --> G["服务器反序列化"]
+    G --> H["GetCurrentMoveData"]
+    H --> I["执行服务器移动模拟"]
+```
+
+简化示例：
+
+```cpp
+struct FMyNetworkMoveData
+    : public FCharacterNetworkMoveData
+{
+    FVector_NetQuantizeNormal DashDirection;
+
+    uint16 SkillID = 0;
+
+    virtual bool Serialize(
+        UCharacterMovementComponent& Movement,
+        FArchive& Ar,
+        UPackageMap* PackageMap,
+        ENetworkMoveType MoveType
+    ) override
+    {
+        bool bSuccess =
+            FCharacterNetworkMoveData::Serialize(
+                Movement,
+                Ar,
+                PackageMap,
+                MoveType
+            );
+
+        // 序列化技能编号
+        Ar << SkillID;
+
+        // 量化后的方向向量
+        bool bDirectionSuccess = false;
+
+        DashDirection.NetSerialize(
+            Ar,
+            PackageMap,
+            bDirectionSuccess
+        );
+
+        return bSuccess &&
+               bDirectionSuccess &&
+               !Ar.IsError();
+    }
+};
+```
+
+还需要：
+
+1. 在 SavedMove 中保存对应数据。
+2. 重写 `ClientFillNetworkMoveData`。
+3. 创建自定义 MoveDataContainer。
+4. 为不同类型的 Move 提供相应实例。
+5. 在移动组件中调用 `SetNetworkMoveDataContainer`。
+6. 在服务器和回放路径中读取对应数据。
+
+这是 Epic 官方提供的 UE5 自定义移动网络参数扩展方案。[Epic Developer Community](https://dev.epicgames.com/documentation/en-us/unreal-engine/understanding-networked-movement-in-the-character-movement-component-for-unreal-engine?application_version=5.6\&utm_source=chatgpt.com)
+
+---
+
+# 二十五、结合鸣潮类动作游戏的移动系统架构设计
+
+下面以商业动作游戏的一种可行架构为例，不代表《鸣潮》的实际内部实现。
+
+```mermaid
+flowchart TD
+    A["Enhanced Input<br/>输入系统"] --> B["输入缓存与角色操作层"]
+    B --> C["GAS / 战斗状态系统"]
+    C --> D["移动请求与权限判断"]
+
+    D --> E["自定义 CharacterMovementComponent"]
+    E --> F["普通移动<br/>Walking / Falling"]
+    E --> G["特殊移动<br/>Climb / Glide / WallRun"]
+    E --> H["技能位移<br/>Root Motion / RMS"]
+
+    F --> I["速度、碰撞、地面检测"]
+    G --> I
+    H --> I
+
+    I --> J["角色胶囊体"]
+
+    E --> K["SavedMove 与网络预测"]
+    K --> L["服务器移动校验"]
+    L --> M["纠正与回放"]
+    M --> E
+
+    J --> N["动画蓝图与角色表现"]
+    C --> N
+
+    style E fill:#2563eb,color:#fff
+    style C fill:#7c3aed,color:#fff
+    style K fill:#16865c,color:#fff
+```
+
+## 25.1 移动状态与战斗状态如何划分？
+
+建议避免将全部战斗状态都塞入 `MovementMode`。
+
+例如：
+
+| 状态 | 推荐管理位置 |
+|---|---|
+| 行走 | MovementMode |
+| 下落 | MovementMode |
+| 攀爬 | CustomMovementMode |
+| 滑翔 | CustomMovementMode |
+| 霸体 | GAS GameplayTag |
+| 无敌 | GAS GameplayTag |
+| 普通攻击 | GameplayAbility / 战斗状态机 |
+| 技能释放 | GameplayAbility |
+| 眩晕 | GameplayTag / GameplayEffect |
+| 减速 Buff | 属性系统与 GetMaxSpeed |
+| 击飞 | 战斗系统发起，CMC 执行 |
+| 闪避 | Ability + Root Motion 或 RMS |
+
+原因是这些状态可能同时存在。
+
+例如角色当前：
+
+```cpp
+MovementMode = MOVE_Falling;
+
+State.Attacking = true;
+State.SuperArmor = true;
+State.Invincible = false;
+```
+
+角色可以在空中攻击，并拥有霸体。
+
+如果这些状态全部使用单一枚举管理，就容易产生大量状态组合。
+
+---
+
+## 25.2 技能释放时如何禁止普通移动？
+
+推荐集中处理移动权限。
+
+例如：
+
+```cpp
+float UMyMovementComponent::GetMaxSpeed() const
+{
+    if (HasMovementBlockedTag())
+    {
+        // 当前状态禁止常规移动
+        return 0.f;
+    }
+
+    if (IsGliding())
+    {
+        return 700.f;
+    }
+
+    if (bWantsToSprint && CanSprint())
+    {
+        return SprintSpeed;
+    }
+
+    return Super::GetMaxSpeed();
+}
+```
+
+不过 `GetMaxSpeed() = 0` 不保证已有速度立即归零，也不会自动阻止所有根运动和外力。
+
+应根据实际需求分别控制：
+
+- 是否接受移动输入。
+- 是否立即清空速度。
+- 是否允许根运动。
+- 是否允许击退。
+- 是否允许重力。
+- 是否允许玩家转向。
+
+### 举例：重攻击期间
+
+| 行为 | 是否允许 |
+|---|---|
+| 普通 WASD 移动 | 否 |
+| 攻击动画根运动 | 是 |
+| 重力 | 是 |
+| 被敌人击退 | 取决于霸体 |
+| 玩家旋转 | 根据攻击阶段控制 |
+| 闪避取消 | 根据取消窗口控制 |
+
+这种情况下直接调用：
+
+```cpp
+DisableMovement();
+```
+
+可能导致整个移动模式变为 `MOVE_None`，影响技能位移等行为，需要谨慎使用。
+
+---
+
+## 25.3 GAS PredictionKey 与 CMC SavedMove 的区别
+
+这是动作游戏网络面试中很容易被追问的内容。
+
+| 对比项 | GAS PredictionKey | CMC SavedMove |
+|---|---|---|
+| 中文含义 | 技能预测键 | 历史移动记录 |
+| 主要负责 | 技能相关预测 | 角色移动预测 |
+| 典型内容 | 技能激活、效果等预测关联 | 输入、时间、位置、速度、移动状态 |
+| 预测失败处理 | 根据预测键处理拒绝和预测效果清理 | 恢复权威移动状态并回放 |
+| 是否包含完整移动历史 | 否 | 保存移动模拟所需历史 |
+| 是否直接解决角色碰撞误差 | 否 | 是 |
+
+例如玩家释放闪避技能。
+
+- GAS 负责判断体力、冷却、是否允许使用闪避。
+- CMC 负责实际位移、碰撞检测、移动网络预测。
+- 动画系统负责闪避动画表现。
+- 战斗系统负责无敌窗口和取消窗口。
+
+如果使用 RMS，还需要确保根运动源的启动、持续时间、结束和取消能够在客户端与服务器之间正确对应。
+
+---
+
+# 二十六、CMC 性能优化
+
+大型开放世界动作游戏中，角色数量增加后，CMC 往往会成为 Game Thread 的重要开销之一。
+
+## 26.1 主要性能消耗
+
+| 函数或模块 | 性能消耗来源 |
+|---|---|
+| TickComponent | 每个角色的每帧更新 |
+| PhysWalking | 子步、碰撞与地面处理 |
+| MoveAlongFloor | 胶囊体 Sweep |
+| FindFloor | 地面碰撞查询 |
+| StepUp | 多次移动和碰撞检测 |
+| SlideAlongSurface | 多次碰撞响应 |
+| PhysFalling | 重力积分和空中碰撞 |
+| UpdateBasedMovement | 移动基座计算 |
+| Network Prediction | SavedMove、重演、纠正 |
+| Root Motion | 动画姿势更新、根运动提取 |
+
+假设有 1000 只怪物，每帧每只怪物平均进行 3 次碰撞查询。
+
+则每帧约有：
+
+\[
+1000\times3=3000
+\]
+
+60 FPS 时每秒达到：
+
+\[
+3000\times60=180000
+\]
+
+这里只是说明数量级的假设示例，实际查询次数取决于地形、运动状态和碰撞处理路径。
+
+---
+
+## 26.2 商业项目常见优化方案
+
+### 方案一：移动 LOD
+
+| 距离及重要性 | 移动方案 |
+|---|---|
+| 玩家角色 | 完整 CMC |
+| 近距离战斗怪物 | 完整或适度裁剪的 CMC |
+| 中距离怪物 | 降低更新频率、简化地面检测 |
+| 远距离怪物 | 简化移动、导航地面投影 |
+| 超远距离群体 | Mass Entity、批量逻辑模拟 |
+| 完全无关角色 | 暂停或休眠 |
+
+### 方案二：降低 Tick 频率
+
+```cpp
+// 示例：降低普通远端 NPC 的更新频率
+Movement->SetComponentTickInterval(0.1f);
+```
+
+需要注意：
+
+- Tick 间隔增加后，DeltaTime 会变大。
+- 可能触发更多移动子步。
+- 高速移动和战斗判定精度可能下降。
+- 移动平台、动画、网络同步可能受到影响。
+
+因此单纯降低 Tick 频率，收益可能低于预期。
+
+### 方案三：适当复用地面缓存
+
+```cpp
+Movement->bAlwaysCheckFloor = false;
+```
+
+在角色静止、地面可靠且满足缓存条件时，可以降低部分地面检查成本。
+
+但是动态平台、地面消失和地形变化等情况需要确保正确触发重新检测。
+
+### 方案四：简化碰撞环境
+
+- 为复杂地形制作简单碰撞体。
+- 对视觉楼梯使用斜坡碰撞体。
+- 减少角色与大量装饰物的阻挡关系。
+- 对不同类型 NPC 配置合理碰撞通道。
+- 对不参与战斗的远端角色简化碰撞。
+
+### 方案五：大量单位使用简化移动系统
+
+对于上万只同屏怪物，即使优化单个 CMC，仍可能存在整体成本问题。
+
+可以考虑：
+
+- Mass Entity。
+- 批量更新位置和速度。
+- 简化地面高度采样。
+- 空间分区。
+- 群体避障。
+- 近距离转换为完整 Character。
+- 远距离使用实例化渲染和简化动画。
+
+---
+
+# 二十七、源码调试与排查方法
+
+## 27.1 推荐断点位置
+
+| 想排查的问题 | 推荐断点 |
+|---|---|
+| 角色输入无效 | `ControlledCharacterMove` |
+| 移动速度异常 | `CalcVelocity` |
+| 松键后滑行 | `ApplyVelocityBraking` |
+| 上下坡速度异常 | `ComputeGroundMovementDelta` |
+| 卡在台阶 | `StepUp` |
+| 地面误判 | `FindFloor`、`ComputeFloorDist` |
+| 碰撞穿透 | `ResolvePenetration` |
+| 贴墙滑动异常 | `SlideAlongSurface` |
+| 墙角卡住 | `TwoWallAdjust` |
+| 跳跃高度异常 | `DoJump`、`PhysFalling` |
+| 落地检测异常 | `IsValidLandingSpot` |
+| 移动模式异常 | `OnMovementModeChanged` |
+| 网络频繁拉回 | `ServerMoveHandleClientError` |
+| 自定义预测不生效 | `SetMoveFor`、`GetCompressedFlags` |
+| 客户端纠正异常 | `ClientUpdatePositionAfterServerUpdate` |
+
+---
+
+## 27.2 常用调试命令
+
+在开发或 PIE 环境中，可以使用以下命令。
+
+```text
+showdebug character
+```
+
+查看角色移动相关调试信息。
+
+```text
+show collision
+```
+
+查看碰撞形状。
+
+```text
+stat game
+```
+
+查看游戏线程各模块开销。
+
+```text
+stat unit
+```
+
+查看 Game、Draw、GPU 等耗时。
+
+```text
+stat net
+```
+
+查看网络相关统计。
+
+```text
+p.NetShowCorrections 1
+```
+
+显示角色移动网络纠正。
+
+```text
+p.NetCorrectionLifetime 5
+```
+
+调整纠正调试信息的显示时间。
+
+```text
+t.MaxFPS 30
+```
+
+限制帧率，检查低帧率时的移动差异。
+
+具体控制台变量是否可用，还与引擎版本和构建配置有关。
+
+建议同时使用 Unreal Insights 查看大量角色移动时的 Game Thread 耗时，以及 PIE 的网络模拟功能检查高延迟和丢包下的预测表现。
+
+---
+
+## 27.3 常用调试代码
+
+```cpp
+void AMyCharacter::PrintMovementDebug()
+{
+    const UCharacterMovementComponent* Move =
+        GetCharacterMovement();
+
+    if (!Move)
+    {
+        return;
+    }
+
+    UE_LOG(
+        LogTemp,
+        Warning,
+        TEXT("Mode=%d Custom=%d "
+             "Velocity=%s Accel=%s "
+             "FloorDist=%.2f Walkable=%d"),
+        static_cast<int32>(Move->MovementMode),
+        Move->CustomMovementMode,
+        *Move->Velocity.ToString(),
+        *Move->GetCurrentAcceleration().ToString(),
+        Move->CurrentFloor.GetDistanceToFloor(),
+        Move->CurrentFloor.IsWalkableFloor()
+    );
+}
+```
+
+绘制角色速度方向：
+
+```cpp
+const FVector Start = GetActorLocation();
+
+const FVector End =
+    Start +
+    GetCharacterMovement()->Velocity * 0.2f;
+
+DrawDebugDirectionalArrow(
+    GetWorld(),
+    Start,
+    End,
+    20.f,
+    FColor::Green,
+    false,
+    0.f,
+    0,
+    3.f
+);
+```
+
+绘制地面法线：
+
+```cpp
+const FHitResult& FloorHit =
+    GetCharacterMovement()
+    ->CurrentFloor.HitResult;
+
+DrawDebugDirectionalArrow(
+    GetWorld(),
+    FloorHit.ImpactPoint,
+    FloorHit.ImpactPoint +
+        FloorHit.ImpactNormal * 100.f,
+    15.f,
+    FColor::Red,
+    false,
+    0.f,
+    0,
+    2.f
+);
+```
+
+---
+
+# 二十八、高频面试题及参考答案
+
+以下按 UE 游戏客户端中高级岗位的复习价值排序，星级表示建议掌握程度。
+
+## 1. UE CharacterMovementComponent 一帧的移动流程是什么？
+
+⭐⭐⭐⭐⭐
+
+**参考回答**
+
+玩家通过 `AddMovementInput` 累积输入，CMC 在 `TickComponent` 中消费输入，通过 `ControlledCharacterMove` 处理跳跃并计算输入加速度。
+
+本地权威角色进入 `PerformMovement`，自主代理通过 `ReplicateMoveToServer` 进行预测移动。
+
+`PerformMovement` 处理移动平台、外力、角色状态和根运动，然后调用 `StartNewPhysics`，根据当前移动模式进入 `PhysWalking`、`PhysFalling` 等函数。
+
+具体移动模式计算速度和位移，通过 Sweep 完成碰撞检测，处理台阶、地面、滑动及模式转换，最后更新移动结果和角色朝向。
+
+---
+
+## 2. AddMovementInput 会立即移动角色吗？
+
+⭐⭐⭐⭐⭐
+
+不会。
+
+它主要将移动请求累积到 Pawn 的输入向量中。
+
+CMC 在 Tick 时消费输入，将输入限制长度并转换成加速度，再通过移动模拟计算速度和实际位移。
+
+---
+
+## 3. 为什么斜向移动不会更快？
+
+⭐⭐⭐⭐⭐
+
+因为输入向量会通过 `GetClampedToMaxSize(1.f)` 限制最大长度。
+
+W+D 的输入向量为 `(1,1)`，长度为 \(\sqrt2\)，限制后变为 `(0.707,0.707)`，最终加速度总长度仍不会超过最大加速度。
+
+---
+
+## 4. CalcVelocity 主要做了什么？
+
+⭐⭐⭐⭐⭐
+
+主要处理：
+
+- 加速度。
+- 最大速度。
+- 模拟输入强度。
+- 摩擦转向。
+- 无输入制动。
+- 超速制动。
+- 流体阻力。
+- AI 请求移动。
+
+重力通常由具体移动模式单独处理。
+
+---
+
+## 5. GroundFriction 为什么会影响转向？
+
+⭐⭐⭐⭐⭐
+
+存在输入时，CMC 根据摩擦系数和 DeltaTime，将当前速度逐渐调整到输入方向对应的速度向量。
+
+其核心公式为：
+
+\[
+V'=V+(V_{target}-V)
+\min(Friction\Delta t,1)
+\]
+
+摩擦系数越大，原速度方向保留得越少，角色转向越快。
+
+---
+
+## 6. GroundFriction 与 BrakingDecelerationWalking 有什么区别？
+
+⭐⭐⭐⭐⭐
+
+GroundFriction 影响转向，并且在未使用独立制动摩擦时参与制动。
+
+BrakingDecelerationWalking 表示地面制动时的固定减速度。
+
+摩擦项与当前速度相关，固定制动项与速度大小无关，两者可以共同决定角色松键后的停止距离。
+
+---
+
+## 7. PhysWalking 为什么需要重新计算 Velocity？
+
+⭐⭐⭐⭐⭐
+
+因为期望位移可能受到墙体、台阶、斜坡和其他碰撞的影响。
+
+移动后可以通过实际位置变化除以时间，得到更加符合实际运动结果的速度。
+
+瞬移、穿透修正和根运动等情况需要特殊处理，避免产生异常速度。
+
+---
+
+## 8. 地面检测为什么不能只用一条射线？
+
+⭐⭐⭐⭐⭐
+
+角色胶囊体具有一定半径，单条中心射线无法准确反映整个胶囊体底部的支撑情况。
+
+CMC 使用胶囊体 Sweep、补充射线、地面法线、边缘容差以及 Perch 检测综合判断地面是否可行走。
+
+---
+
+## 9. UE 如何判断一个坡面是否可以行走？
+
+⭐⭐⭐⭐⭐
+
+通过地面单位法向量与角色向上方向的点积判断。
+
+\[
+N\cdot U\geq\cos(\theta_{max})
+\]
+
+默认重力下等价于比较 `ImpactNormal.Z` 和 `WalkableFloorZ`。
+
+还需要考虑组件自身的可行走坡度覆盖设置。
+
+---
+
+## 10. 角色如何自动上台阶？
+
+⭐⭐⭐⭐⭐
+
+当普通水平移动撞到障碍物时，CMC 判断是否允许 StepUp。
+
+如果允许，就尝试向上、向前、向下执行移动和碰撞检测，再检查最终高度、坡度、边缘和支撑条件。
+
+如果不满足条件，通过作用域移动恢复原位置，然后尝试碰撞滑动。
+
+---
+
+## 11. 角色如何实现贴墙滑动？
+
+⭐⭐⭐⭐⭐
+
+通过向量投影，移除原始移动向量沿碰撞法线方向的分量。
+
+\[
+D_{slide}=D-(D\cdot N)N
+\]
+
+再乘以本次碰撞尚未消耗的时间比例，执行剩余移动。
+
+如果再次碰到另一堵墙，使用 `TwoWallAdjust` 进一步处理。
+
+---
+
+## 12. Sweep 和普通位置设置有什么区别？
+
+⭐⭐⭐⭐⭐
+
+Sweep 会检测移动起点到终点之间的形状运动路径，可以获得阻挡点、法线、碰撞比例等详细信息。
+
+直接设置位置且不开启 Sweep 时，一般不会对完整移动路径进行阻挡检测，可能穿过障碍物。
+
+CMC 的安全移动还包含初始穿透修正等额外处理。
+
+---
+
+## 13. 为什么要使用移动子步？
+
+⭐⭐⭐⭐⭐
+
+为了降低帧时间过大时的运动积分误差，提高连续碰撞、地面检测、跳跃和模式转换的稳定性。
+
+CMC 使用 `MaxSimulationTimeStep` 控制目标子步时间，用 `MaxSimulationIterations` 限制最大计算次数。
+
+最后一次迭代可能使用超过目标最大步长的剩余时间。
+
+---
+
+## 14. 为什么角色跳跃上升时 IsFalling 也是 true？
+
+⭐⭐⭐⭐
+
+因为 `MOVE_Falling` 表示角色处于常规空中运动模式，涵盖跳跃上升、最高点和下落阶段。
+
+如果需要区分上升和下降，应进一步判断速度在向上方向上的投影。
+
+---
+
+## 15. UE 如何保证跳跃高度尽量不受帧率影响？
+
+⭐⭐⭐⭐⭐
+
+通过：
+
+- 使用 DeltaTime 进行运动积分。
+- 使用新旧速度平均值计算空中位移。
+- 对较大的 DeltaTime 拆分子步。
+- 在跨越跳跃最高点时进行额外子步处理。
+
+在复杂碰撞或其他非线性条件下仍可能存在帧率相关误差。
+
+---
+
+## 16. 为什么从 Walking 切换到 Falling 时还要调用 StartNewPhysics？
+
+⭐⭐⭐⭐
+
+因为当前帧可能还有未使用的模拟时间。
+
+角色离开地面后，应将剩余时间交给 Falling 模式继续执行，避免产生额外一帧的悬空或重力延迟。
+
+同时需要保留迭代次数，避免无限切换移动模式。
+
+---
+
+## 17. 如何实现自定义攀爬或者跑墙？
+
+⭐⭐⭐⭐⭐
+
+继承 CharacterMovementComponent，定义自己的 CustomMovementMode，通过 `SetMovementMode(MOVE_Custom, ...)` 切换状态，重写 `PhysCustom` 并分发到对应移动函数。
+
+在移动函数中实现墙面检测、速度计算、重力控制、碰撞移动、剩余时间处理和退出条件。
+
+多人游戏中还需要保存影响移动结果的输入和状态，让客户端预测、服务器重算以及纠正回放使用对应数据。
+
+---
+
+## 18. 客户端预测的原理是什么？
+
+⭐⭐⭐⭐⭐
+
+客户端收到输入后立即执行本地移动模拟，同时保存 SavedMove，将必要的移动数据发送给服务器。
+
+服务器基于自己的权威角色状态重新计算移动结果。
+
+如果结果符合要求，服务器确认移动；如果误差过大，服务器发送权威状态，客户端恢复后重新执行尚未确认的移动。
+
+---
+
+## 19. 为什么服务器不直接使用客户端发送的位置？
+
+⭐⭐⭐⭐⭐
+
+因为客户端报告的位置可能受到预测误差、碰撞环境差异、时间偏差或非法移动请求影响。
+
+服务器需要使用自己的位置、移动参数、碰撞环境和经过校验的输入重新计算移动结果，以维护权威状态。
+
+---
+
+## 20. SavedMove 保存了什么？
+
+⭐⭐⭐⭐⭐
+
+主要保存移动时间戳、时间步长、输入加速度、起始和结束状态、速度、移动模式、跳跃和蹲伏请求、移动基座、根运动及项目扩展状态。
+
+这些数据用于客户端移动历史管理、移动合并、网络发送准备和纠正回放。
+
+---
+
+## 21. 为什么移动 RPC 使用 Unreliable？
+
+⭐⭐⭐⭐⭐
+
+因为移动数据高频发送并且具有较强时效性。
+
+使用 Reliable 容易在丢包时产生可靠消息积压。
+
+CMC 通过 SavedMove、时间戳、服务器确认和重要移动补发等机制，处理移动数据丢失和纠正问题。
+
+---
+
+## 22. 自定义疾跑为什么会导致角色被服务器拉回？
+
+⭐⭐⭐⭐⭐
+
+常见原因是客户端修改了最大速度，但服务器没有在对应 Move 中恢复疾跑状态。
+
+导致客户端使用 900 cm/s 模拟，服务器使用 600 cm/s 模拟。
+
+需要通过自定义 SavedMove 和移动压缩标志同步疾跑请求，同时保证移动合并、服务器重算和客户端回放逻辑一致。
+
+---
+
+## 23. 自定义 SavedMove 需要重写哪些函数？
+
+⭐⭐⭐⭐⭐
+
+| 函数 | 作用 |
+|---|---|
+| `Clear` | 清理复用对象中的历史状态 |
+| `SetMoveFor` | 保存此次移动的输入和自定义状态 |
+| `GetCompressedFlags` | 将布尔状态编码到压缩标志中 |
+| `CanCombineWith` | 判断两次移动能否合并 |
+| `PrepMoveFor` | 回放时恢复历史状态 |
+| `AllocateNewMove` | 创建自定义 SavedMove |
+| `GetPredictionData_Client` | 使用自定义客户端预测数据 |
+| `UpdateFromCompressedFlags` | 解压移动请求标志 |
+
+---
+
+## 24. 为什么使用普通 Replicated 变量同步疾跑仍然可能产生预测错误？
+
+⭐⭐⭐⭐⭐
+
+因为普通属性复制和移动请求具有各自的处理时机。
+
+假设客户端先激活疾跑，然后马上发送移动请求，而服务器处理该次移动时仍然处于普通行走状态，就可能产生移动误差。
+
+将疾跑请求放入对应 Move 的压缩标志，可以让输入状态跟随具体移动时间戳进行处理。
+
+服务器权威的体力、技能限制等状态仍然可以通过其他合适的同步机制维护。
+
+---
+
+## 25. 服务器纠正后是直接拉回还是进行插值？
+
+⭐⭐⭐⭐⭐
+
+需要区分自主代理和模拟代理。
+
+自主代理需要恢复服务器纠正对应时刻的逻辑状态，并重新执行后续尚未确认的移动，得到新的当前预测状态。
+
+模拟代理通常执行网络平滑，利用 Mesh 的视觉偏移降低位置更新带来的跳动。
+
+项目还可以针对本地角色增加适当的视觉修正策略，但逻辑碰撞数据需要保持正确。
+
+---
+
+## 26. 为什么 CMC 网络预测不能保证客户端和服务器结果完全一样？
+
+⭐⭐⭐⭐⭐
+
+因为两端可能存在：
+
+- 不同的时间步长。
+- 移动数据量化误差。
+- 浮点误差。
+- 动态碰撞物位置差异。
+- 移动平台状态差异。
+- 技能状态到达时间差异。
+- 根运动播放进度差异。
+- 移动合并导致的积分差异。
+
+因此 CMC 需要误差容忍、服务器纠正和客户端回放机制。
+
+---
+
+## 27. Root Motion 和 Root Motion Source 有什么区别？
+
+⭐⭐⭐⭐⭐
+
+Root Motion 从动画根骨骼提取位移和旋转，适合具有明确动画轨迹的翻滚、攻击和处决。
+
+Root Motion Source 由程序生成移动贡献，可以独立于动画运行，支持覆盖或叠加等方式，适合冲刺、牵引和击退。
+
+两者都可以接入 CMC 的移动和碰撞体系。
+
+---
+
+## 28. 大量怪物使用 CMC，性能瓶颈主要在哪里？
+
+⭐⭐⭐⭐⭐
+
+主要集中在 Game Thread 的角色更新、移动子步、Sweep 查询、FindFloor、StepUp、滑动处理、动画根运动以及网络模拟。
+
+可以通过移动 LOD、降低远端更新频率、简化碰撞、地面结果缓存、Mass Entity 和批量移动模拟等方式优化。
+
+---
+
+# 二十九、最后总结：最应该掌握的源码
+
+如果你的目标是应聘中高级 UE5 动作游戏客户端开发，建议优先吃透下面这 20 个函数。
+
+| 优先级 | 函数 | 必须理解的内容 |
+|---|---|---|
+| ⭐⭐⭐⭐⭐ | `TickComponent` | 输入与网络身份分发 |
+| ⭐⭐⭐⭐⭐ | `ControlledCharacterMove` | 输入如何转换成加速度 |
+| ⭐⭐⭐⭐⭐ | `PerformMovement` | 一次完整移动模拟流程 |
+| ⭐⭐⭐⭐⭐ | `StartNewPhysics` | 移动模式分发和剩余时间 |
+| ⭐⭐⭐⭐⭐ | `PhysWalking` | 完整地面移动 |
+| ⭐⭐⭐⭐⭐ | `CalcVelocity` | 加速、转向、摩擦、限速 |
+| ⭐⭐⭐⭐⭐ | `ApplyVelocityBraking` | 制动原理 |
+| ⭐⭐⭐⭐⭐ | `MoveAlongFloor` | 斜坡和台阶移动 |
+| ⭐⭐⭐⭐⭐ | `FindFloor` | 地面检测 |
+| ⭐⭐⭐⭐⭐ | `ComputeFloorDist` | 胶囊体 Sweep 与射线补充检测 |
+| ⭐⭐⭐⭐⭐ | `StepUp` | 上台阶与移动回退 |
+| ⭐⭐⭐⭐⭐ | `SafeMoveUpdatedComponent` | 安全移动和穿透修正 |
+| ⭐⭐⭐⭐⭐ | `SlideAlongSurface` | 碰撞平面投影和滑动 |
+| ⭐⭐⭐⭐⭐ | `PhysFalling` | 重力、空中控制、落地 |
+| ⭐⭐⭐⭐⭐ | `GetSimulationTimeStep` | 移动子步 |
+| ⭐⭐⭐⭐⭐ | `PhysCustom` | 自定义移动 |
+| ⭐⭐⭐⭐⭐ | `ReplicateMoveToServer` | 客户端预测和移动历史 |
+| ⭐⭐⭐⭐⭐ | `MoveAutonomous` | 服务器重算和客户端回放 |
+| ⭐⭐⭐⭐⭐ | `ServerMoveHandleClientError` | 服务器误差校验 |
+| ⭐⭐⭐⭐⭐ | `ClientUpdatePositionAfterServerUpdate` | 纠正和历史移动重演 |
+
+最后可以将整个 CMC 归纳成四套相互配合的机制。
+
+| 机制 | 核心内容 |
+|---|---|
+| **运动计算** | 输入、加速度、速度、摩擦、重力、时间积分 |
+| **碰撞处理** | Sweep、地面、台阶、滑动、穿透修正 |
+| **移动状态管理** | Walking、Falling、Custom、根运动、模式切换 |
+| **网络预测** | SavedMove、ServerMovePacked、权威校验、纠正、回放、平滑 |
+
+对于鸣潮类动作游戏客户端岗位，尤其建议深入研究 **PhysWalking 与 PhysFalling 的碰撞细节、自定义 MovementMode、Root Motion Source，以及 SavedMove 网络预测扩展**。这几部分最容易结合实际战斗功能进行深入面试追问。
