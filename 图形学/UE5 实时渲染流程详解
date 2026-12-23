@@ -1,36 +1,5 @@
 ```mermaid
 flowchart TD
-    A["游戏线程 Game Thread"] --> B["更新游戏世界"]
-    B --> C["角色移动、动画、相机、特效"]
-    C --> D["同步渲染数据"]
-
-    D --> E["渲染线程 Render Thread"]
-    E --> F["可见性判断与剔除"]
-    F --> G["构建绘制命令"]
-    G --> H["构建 RDG 渲染依赖图"]
-
-    H --> I["RHI 线程及并行任务"]
-    I --> J["DX12 / Vulkan 等图形 API"]
-
-    J --> K["GPU 执行渲染命令"]
-    K --> L["几何处理与深度计算"]
-    L --> M["材质与 GBuffer"]
-    M --> N["阴影、光照、反射"]
-    N --> O["半透明与特效"]
-    O --> P["后处理"]
-    P --> Q["UI 合成"]
-    Q --> R["交换链 Present"]
-    R --> S["显示器"]
-
-    style A fill:#28659b,color:#fff
-    style E fill:#287c69,color:#fff
-    style I fill:#936724,color:#fff
-    style K fill:#80469c,color:#fff
-    style S fill:#267443,color:#fff
-```
-
-```mermaid
-flowchart TD
     A["场景中的物体"] --> B["第一阶段：光源视角"]
     B --> C["光源空间坐标变换"]
     C --> D["光栅化与深度测试"]
