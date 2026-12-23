@@ -1,1252 +1,2367 @@
-# **线程（Thread）与协程（Coroutine）详解**
+# 详解线程（Thread）和协程（Coroutine）
 
-线程和协程都是实现**并发执行（Concurrency）**的重要方式，但它们的调度机制、执行原理、内存开销以及适用场景存在很大区别。
+线程和协程是 **C++、UE5 游戏客户端开发以及性能优化中非常重要的知识点**，也是中高级游戏客户端面试中常见的考察内容。
 
-结合 C++、UE5 游戏客户端开发，以及 Unity 中常见的协程机制，重点讲解以下内容：线程底层原理、协程挂起与恢复机制、上下文切换、C++20 协程、UE 多线程任务系统，以及高频面试问题。
+下面结合操作系统、CPU、内存、C++ 底层实现以及 UE5 动作游戏开发场景进行讲解。
 
-# **一、进程、线程、协程的关系**
+重点理解以下几个问题：
 
-在理解线程和协程之前，首先要理解进程（Process）。
+- 线程和协程的本质是什么？
+- CPU 是如何执行线程和协程的？
+- 为什么线程切换的开销通常比协程大？
+- 协程是如何暂停和恢复执行的？
+- 协程能否实现真正的并行计算？
+- 为什么使用协程依然可能导致游戏卡顿？
+- UE5 中的异步任务、蓝图 Delay、GAS AbilityTask 和协程有什么关系？
 
-- **进程（Process）：** 操作系统进行资源分配和隔离的基本单位，拥有独立的虚拟地址空间。
-- **线程（Thread）：** 操作系统进行 CPU 调度和执行的基本单位。
-- **协程（Coroutine）：** 可以主动挂起、保留执行状态，并在之后恢复执行的程序执行单元，通常由应用程序或运行时管理。
+---
 
-<img width="739" height="602" alt="image" src="https://github.com/user-attachments/assets/11ae50ba-6c5d-401b-a644-adb1bada54b5" />
+# 一、进程、线程、协程的关系
 
-例如，一个 UE 游戏进程中可能存在：
+在理解线程和协程之前，首先需要了解进程。
 
-|线程|主要职责|
-|---|---|
-|Game Thread（游戏线程）|游戏逻辑、Actor 更新|
-|Render Thread（渲染线程）|渲染数据处理、渲染命令生成|
-|RHI Thread（渲染接口线程）|底层图形 API 相关工作|
-|Audio Thread（音频线程）|音频相关逻辑|
-|Worker Thread（工作线程）|动画计算、异步任务等|
+## 1.1 三者的基本概念
 
-每个线程又可以通过任务调度器或者协程框架管理多个任务。
+| 名称 | 英文 | 主要作用 | 调度方式 |
+|---|---|---|---|
+| 进程 | Process | 资源分配与隔离 | 操作系统管理 |
+| 线程 | Thread | 执行代码，参与 CPU 调度 | 操作系统调度 |
+| 协程 | Coroutine | 控制任务的暂停和恢复 | 程序或运行时调度 |
 
-# **二、线程（Thread）详解**
+以一个 UE5 动作游戏为例。
 
-## **2.1 什么是线程？**
+```mermaid
+flowchart TD
+    A["游戏进程 Game.exe"]
 
-线程是操作系统调度执行程序代码的基本单位。
+    A --> B["游戏线程 Game Thread"]
+    A --> C["渲染线程 Render Thread"]
+    A --> D["RHI 线程"]
+    A --> E["工作线程 Worker Thread"]
 
-一个进程中的多个线程共享进程资源，但各自拥有独立的执行上下文。
+    B --> F["协程 A<br/>技能蓄力"]
+    B --> G["协程 B<br/>等待受击结束"]
+    B --> H["协程 C<br/>等待剧情结束"]
 
-**线程私有资源：**
+    E --> I["AI 计算任务"]
+    E --> J["数据处理任务"]
+```
 
-- Stack（线程栈）：保存函数调用信息、局部变量等。
-- Program Counter，PC（程序计数器）：记录下一条需要执行的指令。
-- Registers（CPU 寄存器）：保存当前计算状态。
-- TLS（线程局部存储）：每个线程独立拥有的数据。
-- Thread ID（线程 ID）：线程的标识。
+一个进程可以包含多个线程，一个线程可以承载多个协程。
 
-**线程共享资源：** 堆内存、全局变量、静态变量、代码段、进程打开的文件等。
+协程最终也需要在线程上执行，CPU 并不会直接识别 C++ 协程。
 
-<img width="740" height="520" alt="image" src="https://github.com/user-attachments/assets/20146a07-0e36-448b-8c0e-699cbde3f615" />
+> **进程提供资源环境，线程负责执行代码，协程负责组织可以暂停和恢复的执行流程。**
 
-这也是多线程为什么会出现数据竞争（Data Race）的原因：多个线程可能同时访问并修改同一块共享内存。
+---
 
-## **2.2 线程如何实现并发与并行？**
+## 1.2 进程（Process）
 
-首先区分两个非常重要的概念。
-
-- **Concurrency（并发）：** 多个任务在同一时间段内交替推进。
-- **Parallelism（并行）：** 多个任务在同一时刻真正同时执行。
-
-<img width="734" height="451" alt="image" src="https://github.com/user-attachments/assets/1427d324-4a53-466c-8a3e-b68081dda430" />
-
-单核 CPU 通过快速切换线程实现并发，多核 CPU 则可以让多个线程真正并行执行。
-
-因此，多线程非常适合游戏中大量可并行的计算工作，例如骨骼动画计算、寻路、物理计算和资源解压。
-
-## **2.3 线程的生命周期**
-
-<img width="741" height="559" alt="image" src="https://github.com/user-attachments/assets/28ad6780-73ff-4834-9728-7bfef968a3b6" />
-
-其中最重要的是 Ready（就绪）、Running（运行）和 Blocked（阻塞）。
-
-线程进入阻塞状态后，通常不会继续占用 CPU 执行时间，操作系统可以调度其他就绪线程运行。
-
-## **2.4 线程上下文切换（Context Switch）**
-
-线程切换时，操作系统需要保存当前线程的执行现场，然后恢复另一个线程的执行现场。
+当我们启动一个游戏时，操作系统会为游戏创建进程，并提供相应的资源。
 
 例如：
 
+- 虚拟内存空间
+- 可执行代码
+- 堆内存（Heap）
+- 全局变量和静态变量
+- 文件句柄
+- 系统资源
+- 一个或多个线程
+
+同一进程中的线程通常共享虚拟地址空间和进程资源，每个线程拥有自己的执行上下文。[Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/procthread/about-processes-and-threads?utm_source=chatgpt.com)
+
+```mermaid
+flowchart TD
+    A["游戏进程"]
+
+    A --> B["线程共享资源"]
+    A --> C["线程独立资源"]
+
+    B --> D["代码区"]
+    B --> E["堆内存"]
+    B --> F["全局变量和静态变量"]
+
+    C --> G["游戏线程"]
+    C --> H["渲染线程"]
+
+    G --> I["独立调用栈<br/>寄存器上下文"]
+    H --> J["独立调用栈<br/>寄存器上下文"]
 ```
-// 线程 A
-int a = 10;
-int b = 20;
-
-// 假设此处发生线程切换
-int c = a + b;
-```
-
-CPU 执行线程 A 时被操作系统暂停，切换到线程 B。之后再次切换回线程 A 时，需要保证线程 A 能够从原来暂停的位置继续执行。
-
-<img width="741" height="542" alt="image" src="https://github.com/user-attachments/assets/a256a858-ee58-4564-8247-c06089a47258" />
-
-线程切换通常涉及：
-
-1. 保存当前 CPU 寄存器。
-2. 保存程序计数器 PC。
-3. 保存栈指针 SP（Stack Pointer）。
-4. 更新线程调度状态。
-5. 选择下一个需要运行的线程。
-6. 恢复目标线程的执行上下文。
-7. 从目标线程之前暂停的位置继续执行。
-
-除此之外，还可能影响 CPU Cache（CPU 缓存）的命中率。
-
-同一进程内的线程切换通常不需要切换整个虚拟地址空间，因此一般比不同进程之间的上下文切换开销小。
-
-## **2.5 抢占式调度（Preemptive Scheduling）**
-
-操作系统线程通常采用抢占式调度。
-
-即使线程没有执行完，操作系统也可以暂停当前线程，将 CPU 分配给其他线程。
 
 例如：
 
-```
+```cpp
+// 全局变量，多个线程可以访问
+int32 GlobalHP = 100;
+
 void ThreadA()
+{
+    // 当前函数调用的局部变量
+    int32 Damage = 10;
+}
+
+void ThreadB()
+{
+    // 当前函数调用的局部变量
+    int32 Damage = 20;
+}
+```
+
+两个 `Damage` 是不同的局部变量。
+
+而两个线程访问的 `GlobalHP` 是同一个变量，因此可能出现线程安全问题。
+
+---
+
+# 二、线程（Thread）详解
+
+## 2.1 什么是线程？
+
+线程是操作系统调度 CPU 执行的基本单位之一。
+
+每个普通操作系统线程通常拥有：
+
+| 数据 | 中文含义 | 作用 |
+|---|---|---|
+| PC | 程序计数器 | 记录下一条需要执行的指令位置 |
+| SP | 栈指针 | 指向当前调用栈的位置 |
+| Registers | CPU 寄存器 | 保存当前计算的临时数据 |
+| Stack | 调用栈 | 保存函数调用信息、部分局部变量等 |
+| TLS | 线程局部存储 | 保存线程独立的数据 |
+| Thread ID | 线程 ID | 标识当前线程 |
+| Priority | 线程优先级 | 影响操作系统调度 |
+
+假设游戏线程正在执行下面的代码。
+
+```cpp
+void UpdateCharacter()
+{
+    UpdateMovement();  // 更新移动
+
+    UpdateSkill();     // 更新技能
+
+    UpdateAnimation(); // 更新动画
+}
+```
+
+当执行到 `UpdateSkill()` 的过程中，操作系统可能暂停这个线程，转而执行其他线程。
+
+之后再恢复游戏线程，继续执行之前尚未完成的指令。
+
+这个过程称为：
+
+**上下文切换（Context Switch）。**
+
+---
+
+## 2.2 CPU 是如何执行多线程的？
+
+这里需要区分两个非常重要的概念。
+
+### 并发（Concurrency）
+
+多个任务在一段时间内交替推进。
+
+### 并行（Parallelism）
+
+多个任务在同一时刻真正执行。
+
+### 单个逻辑处理器执行多个线程
+
+| 时间 | 0~2ms | 2~4ms | 4~6ms | 6~8ms |
+|---|---|---|---|---|
+| CPU 0 | 线程 A | 线程 B | 线程 A | 线程 B |
+
+虽然线程 A 和线程 B 都在推进，但是同一时刻只有一个线程在这个逻辑处理器上执行。
+
+这属于并发。
+
+### 多个 CPU 核心执行多个线程
+
+| 时间 | 0~2ms | 2~4ms | 4~6ms | 6~8ms |
+|---|---|---|---|---|
+| CPU 核心 0 | 线程 A | 线程 A | 线程 A | 线程 A |
+| CPU 核心 1 | 线程 B | 线程 B | 线程 B | 线程 B |
+| CPU 核心 2 | 线程 C | 线程 C | 线程 C | 线程 C |
+| CPU 核心 3 | 线程 D | 线程 D | 线程 D | 线程 D |
+
+此时多个任务可以真正同时执行。
+
+这属于并行。
+
+### 游戏开发中的例子
+
+假设当前游戏需要执行以下工作。
+
+| 任务 | 执行时间 |
+|---|---:|
+| 角色逻辑 | 4ms |
+| AI 计算 | 6ms |
+| 动画计算 | 5ms |
+| 数据处理 | 3ms |
+| 总计 | 18ms |
+
+如果全部串行执行，需要 18ms。
+
+60 FPS 的每帧预算为：
+
+\[
+T=\frac{1000}{60}\approx16.67ms
+\]
+
+18ms 已经超过了每帧预算。
+
+如果这四项任务完全独立，并且拥有足够的 CPU 核心，就可以并行处理。
+
+理想情况下：
+
+\[
+T=\max(4,6,5,3)=6ms
+\]
+
+实际项目中还需要考虑任务依赖、线程同步、缓存命中率、调度开销等因素。
+
+**这也是多线程能够提升游戏性能的重要原因。**
+
+---
+
+## 2.3 线程的生命周期
+
+```mermaid
+stateDiagram-v2
+    state "创建 New" as New
+    state "就绪 Ready" as Ready
+    state "运行 Running" as Running
+    state "阻塞 Blocked" as Blocked
+    state "结束 Terminated" as End
+
+    [*] --> New
+    New --> Ready
+    Ready --> Running: 获得CPU执行机会
+    Running --> Ready: 时间片耗尽或被抢占
+    Running --> Blocked: 等待锁、IO或休眠
+    Blocked --> Ready: 等待条件满足
+    Running --> End: 执行完成
+    End --> [*]
+```
+
+| 状态 | 含义 |
+|---|---|
+| New | 线程正在创建 |
+| Ready | 已经具备执行条件，等待 CPU |
+| Running | 正在使用 CPU 执行代码 |
+| Blocked | 等待某个条件，暂时无法执行 |
+| Terminated | 线程执行结束 |
+
+### 例如调用 Sleep
+
+```cpp
+void UpdateSkill()
+{
+    // 播放蓄力动画
+    PlayChargeAnimation();
+
+    // 当前线程休眠两秒
+    std::this_thread::sleep_for(
+        std::chrono::seconds(2)
+    );
+
+    // 释放技能
+    ReleaseSkill();
+}
+```
+
+如果这段代码运行在游戏线程上，游戏线程将在这两秒内无法正常推进游戏逻辑。
+
+可能导致：
+
+- 玩家输入得不到处理
+- 角色移动停止更新
+- 游戏逻辑停止
+- 动画更新受到影响
+- 新的渲染数据无法及时提交
+
+最终表现为游戏卡顿甚至假死。
+
+注意，休眠期间线程通常不会持续消耗 CPU 进行计算，操作系统可以让其他就绪线程运行。
+
+但是，**休眠线程本身无法继续处理其他任务。**
+
+---
+
+# 三、线程上下文切换的底层原理
+
+这是线程相关的高频面试知识点。
+
+## 3.1 什么是上下文（Context）？
+
+假设线程 A 正在执行：
+
+```cpp
+int32 A = 10;
+int32 B = 20;
+
+int32 C = A + B;
+
+int32 D = C * 2;
+```
+
+当执行完 `C = A + B` 时，操作系统需要切换到线程 B。
+
+操作系统必须保存足够的信息，保证线程 A 未来可以继续执行。
+
+可能包括：
+
+- 当前指令位置
+- CPU 寄存器
+- 栈指针
+- 标志寄存器
+- 其他与处理器架构相关的执行状态
+
+这些信息组成了线程上下文。
+
+## 3.2 上下文切换过程
+
+```mermaid
+flowchart TD
+    A["CPU 正在执行线程 A"]
+    B["发生抢占或主动阻塞"]
+    C["保存线程 A 的执行上下文"]
+    D["操作系统调度器选择线程 B"]
+    E["恢复线程 B 的执行上下文"]
+    F["CPU 开始执行线程 B"]
+    G["线程 B 被切换出去"]
+    H["恢复线程 A 的执行上下文"]
+    I["线程 A 从之前的位置继续执行"]
+
+    A --> B --> C --> D --> E --> F
+    F --> G --> H --> I
+```
+
+操作系统通过保存和恢复线程上下文，在不同线程之间分配处理器执行时间。[Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/procthread/context-switches?utm_source=chatgpt.com)
+
+## 3.3 为什么线程切换开销比较大？
+
+主要包含以下几个方面。
+
+### ① CPU 寄存器保存与恢复
+
+切换线程需要保存旧线程、恢复新线程的相关执行状态。
+
+### ② 操作系统调度开销
+
+操作系统需要维护线程状态、就绪队列、优先级，并选择下一个运行的线程。
+
+### ③ CPU Cache 缓存命中率下降
+
+假设线程 A 正在进行角色移动计算，CPU 缓存中可能存在大量角色数据。
+
+切换到线程 B 后，线程 B 开始进行纹理解压，大量新的数据进入缓存。
+
+当恢复线程 A 时，原来的部分缓存数据可能已经被替换。
+
+```mermaid
+flowchart LR
+    A["线程 A<br/>角色移动数据"] --> B["CPU Cache"]
+    C["线程 B<br/>纹理解压数据"] --> B
+    B --> D["部分角色数据被替换"]
+    D --> E["恢复线程 A<br/>可能重新访问内存"]
+```
+
+这也是多线程程序中容易被忽略的性能损耗。
+
+### ④ 内存资源开销
+
+每个普通线程都需要独立的调用栈和相关系统管理数据。
+
+例如，假设某个平台为每个线程预留 1MB 栈地址空间。
+
+| 线程数量 | 预留栈地址空间 |
+|---|---:|
+| 10 | 10MB |
+| 100 | 100MB |
+| 1000 | 约 1GB |
+| 10000 | 约 10GB |
+
+这里是举例，实际大小由平台和线程配置决定，预留虚拟地址空间也不等于实际占用同等大小的物理内存。
+
+因此，大型游戏通常不会为每个怪物、技能、子弹分别创建一个操作系统线程。
+
+---
+
+# 四、线程池（Thread Pool）
+
+## 4.1 为什么需要线程池？
+
+假设场景中有 1000 个怪物，每个怪物都需要进行 AI 计算。
+
+一种低效的设计是：
+
+```cpp
+for (int32 i = 0; i < 1000; ++i)
+{
+    // 每个怪物都创建一个线程
+    CreateNewThread(UpdateMonsterAI);
+}
+```
+
+存在的问题：
+
+- 频繁创建和销毁线程
+- 大量线程占用内存
+- 线程数量远超 CPU 并行处理能力
+- 上下文切换频繁
+- 调度成本增加
+
+更常见的方案是使用线程池。
+
+## 4.2 线程池的实现原理
+
+提前创建一定数量的工作线程，之后将需要执行的工作封装为任务，放入任务队列。
+
+```mermaid
+flowchart TD
+    A["游戏线程提交任务"]
+
+    A --> B["任务队列<br/>Task Queue"]
+
+    B --> C["工作线程 1"]
+    B --> D["工作线程 2"]
+    B --> E["工作线程 3"]
+    B --> F["工作线程 4"]
+
+    C --> G["计算结果"]
+    D --> G
+    E --> G
+    F --> G
+
+    G --> H["游戏线程应用结果"]
+```
+
+简化实现原理：
+
+```cpp
+// 工作线程执行逻辑，示意代码
+void WorkerThread()
 {
     while (true)
     {
-        // 即使线程 A 没有主动让出 CPU，
-        // 操作系统通常仍然可以抢占线程 A，
-        // 让其他线程获得执行机会。
+        Task CurrentTask;
+
+        {
+            // 获取互斥锁
+            std::unique_lock<std::mutex> Lock(Mutex);
+
+            // 没有任务时进入等待，避免空转消耗 CPU
+            Condition.wait(Lock, []()
+            {
+                return bStop || !TaskQueue.empty();
+            });
+
+            // 线程池关闭，并且没有剩余任务
+            if (bStop && TaskQueue.empty())
+            {
+                return;
+            }
+
+            // 获取一个任务
+            CurrentTask = std::move(TaskQueue.front());
+
+            TaskQueue.pop();
+
+        } // 离开作用域，自动释放锁
+
+        // 在锁外执行任务
+        CurrentTask();
     }
 }
 ```
 
-发生线程切换的常见原因：
+### 线程池的优点
 
-- 时间片耗尽。
-- 更高优先级线程进入就绪状态。
-- 当前线程等待锁或者 I/O。
-- 当前线程主动休眠或让出 CPU。
+- 复用已经创建的线程。
+- 减少线程创建和销毁开销。
+- 控制线程数量。
+- 提高 CPU 利用率。
+- 可以统一管理任务优先级和依赖关系。
 
-这与普通协程的协作式调度有很大区别。
+### 线程和任务有什么区别？
 
-## **2.6 C++ 线程的使用**
-
-```
-#include <iostream>
-#include <thread>
-
-void Calculate()
-{
-    // 在工作线程执行计算
-    int Result = 100 + 200;
-
-    std::cout << Result << std::endl;
-}
-
-int main()
-{
-    // 创建并启动一个新的线程
-    std::thread Worker(Calculate);
-
-    // 主线程可以继续执行其他逻辑
-    std::cout << "Main Thread" << std::endl;
-
-    // 阻塞当前线程，等待工作线程执行结束
-    Worker.join();
-
-    return 0;
-}
-```
-
-常见的线程相关接口：
-
-|接口|作用|
+| 线程 Thread | 任务 Task |
 |---|---|
-|`std::thread`|创建线程|
-|`join()`|等待线程执行结束|
-|`detach()`|解除线程对象与执行线程的关联|
-|`std::mutex`|互斥锁|
-|`std::atomic`|原子操作|
-|`std::condition_variable`|条件变量|
-|`std::this_thread::sleep_for()`|让当前线程休眠|
-|`std::this_thread::yield()`|提示调度器让出执行机会|
-|`std::jthread`|C++20 支持自动 join 和协作式停止的线程|
+| 代码的执行载体 | 需要执行的工作内容 |
+| 创建成本相对较高 | 创建成本通常较低 |
+| 可以反复执行不同任务 | 通常完成一次工作后结束 |
+| 数量相对有限 | 可以创建大量任务 |
+| 操作系统调度 | 任务调度器分配 |
 
-# **三、协程（Coroutine）详解**
+例如，8 个工作线程可以处理 10000 个计算任务。
 
-## **3.1 什么是协程？**
+UE5 的 TaskGraph 和 `UE::Tasks` 就采用了类似的任务调度思想，两者共享底层调度器和工作线程。[Epic Developer Community](https://dev.epicgames.com/documentation/en-us/unreal-engine/tasks-systems-in-unreal-engine?utm_source=chatgpt.com)
 
-协程是一种**能够暂停执行、保存当前状态，并在未来从暂停位置继续执行**的程序结构。
+---
 
-普通函数与协程最大的区别在于：
+# 五、协程（Coroutine）详解
 
-普通函数调用后，正常情况下需要执行到 `return` 才会将控制权交还给调用者；而协程可以在执行过程中主动挂起（Suspend），之后再恢复（Resume）。
+## 5.1 什么是协程？
 
-<img width="739" height="585" alt="image" src="https://github.com/user-attachments/assets/38c9f31d-a64d-46e6-9102-6f6073f2b26a" />
+协程是一种可以在执行过程中暂停，并且在之后从暂停位置继续执行的程序控制机制。
 
-例如，游戏中有一个技能释放流程：
+首先看普通函数。
 
-```
-// 协程伪代码，并非 UE 原生接口
-Coroutine ReleaseSkill()
+```cpp
+void Attack()
 {
-    PlayAnimation("Attack_Start");
+    PlayAnimation();
 
-    // 挂起当前协程，等待前摇结束
-    co_await WaitSeconds(0.3f);
+    CheckHit();
 
-    // 执行攻击判定
-    PerformHitDetection();
+    ApplyDamage();
 
-    // 挂起当前协程，等待后摇结束
+    EndAttack();
+}
+```
+
+普通函数在正常情况下从入口开始执行，直到返回。
+
+现在假设我们希望实现一个技能：
+
+1. 播放蓄力动画。
+2. 等待 0.5 秒。
+3. 产生攻击判定。
+4. 等待 0.3 秒。
+5. 播放收招动画。
+6. 技能结束。
+
+使用协程可以写成下面的形式。
+
+```cpp
+// C++20 协程示意代码
+// SkillTask 和 WaitSeconds 需要由协程框架提供
+
+SkillTask Attack()
+{
+    // 播放蓄力动画
+    PlayChargeAnimation();
+
+    // 暂停当前协程，等待 0.5 秒
     co_await WaitSeconds(0.5f);
 
-    EndSkill();
+    // 进行攻击检测
+    CheckHit();
+
+    // 造成伤害
+    ApplyDamage();
+
+    // 再次暂停当前协程
+    co_await WaitSeconds(0.3f);
+
+    // 播放收招动画
+    PlayRecoveryAnimation();
+
+    // 技能结束
+    co_return;
 }
 ```
 
-整个技能流程跨越多个游戏帧，但是不需要阻塞游戏线程。
+在等待的过程中，游戏线程依然可以执行其他任务。
 
-在等待技能前摇结束时，游戏线程仍然可以执行角色移动、摄像机更新、输入处理等其他逻辑。
+- 处理玩家输入
+- 更新角色移动
+- 更新 AI
+- 更新动画
+- 处理其他技能
 
-这里的 `WaitSeconds()` 必须由协程框架实现，C++20 本身没有提供该函数。
+这里假设 `WaitSeconds` 使用非阻塞等待机制，并安排协程在游戏线程恢复。
 
-## **3.2 协程是如何运行的？**
+**协程最重要的能力就是保存当前执行状态，主动让出执行权，之后再恢复执行。**
 
-假设只有一个游戏线程，其中存在三个协程：
+---
 
-- 协程 A：释放技能。
-- 协程 B：加载资源。
-- 协程 C：执行 Boss AI 行为。
+## 5.2 协程的执行流程
 
-<img width="737" height="485" alt="image" src="https://github.com/user-attachments/assets/8b7ba3d6-75aa-4b71-be0b-4086e7e98d52" />
+假设游戏运行在 60 FPS，并且帧时间稳定。
 
-需要注意：
+每帧约为 16.67ms。
 
-**同一个线程中的多个协程，在同一时刻只能有一个正在执行。**
-
-因此，单线程协程实现的是并发，而不是多核并行。
-
-如果希望多个协程真正并行执行，仍然需要多个线程作为底层执行载体。
-
-## **3.3 协程的生命周期**
-
-<img width="737" height="504" alt="image" src="https://github.com/user-attachments/assets/38ccf27d-25b0-45a0-8882-ac1e15669f1a" />
-
-协程挂起期间不执行代码，但必须保存后续执行所需的状态。
-
-协程完成后，这些状态需要根据其生命周期管理机制进行释放。
-
-## **3.4 协程的两种实现方式**
-
-协程按照是否拥有独立调用栈，可以分为两种。
-
-|对比|Stackful（有栈协程）|Stackless（无栈协程）|
+| 帧数 | 技能协程 | 游戏线程其他逻辑 |
 |---|---|---|
-|独立调用栈|有|没有独立的完整调用栈|
-|状态保存|独立栈、寄存器等|协程帧、状态变量|
-|切换原理|切换栈和执行上下文|恢复状态机执行|
-|内存开销|通常较大|通常较小|
-|挂起位置|可支持深层嵌套函数挂起|需要通过协程挂起机制传递|
-|常见实现|Boost.Context、Boost.Coroutine2、Fiber|C++20 Coroutine、Unity IEnumerator|
+| 第 0 帧 | 播放蓄力动画，挂起 | 正常执行 |
+| 第 1 帧 | 等待 | 正常执行 |
+| 第 2 帧 | 等待 | 正常执行 |
+| …… | 等待 | 正常执行 |
+| 第 30 帧左右 | 恢复，执行攻击判定，再次挂起 | 正常执行 |
+| 第 31 帧 | 等待 | 正常执行 |
+| …… | 等待 | 正常执行 |
+| 第 48 帧左右 | 恢复，播放收招动画 | 正常执行 |
 
-### **1. Stackful Coroutine（有栈协程）**
+```mermaid
+sequenceDiagram
+    participant G as 游戏线程
+    participant C as 技能协程
+    participant S as 协程调度器
 
-每个协程拥有独立的调用栈。
+    G->>C: 开始执行技能
+    C->>C: 播放蓄力动画
+    C->>S: 注册等待0.5秒
+    C-->>G: 挂起并交还执行权
 
-挂起时，可以保存：
+    loop 后续游戏帧
+        G->>G: 更新输入、移动和AI
+        G->>S: 检查等待条件
+    end
 
-- Stack Pointer（栈指针）。
-- 必要的 CPU 寄存器。
-- 恢复执行所需的指令位置。
-- 独立调用栈中的函数调用信息。
+    S->>C: 时间到达，恢复执行
+    C->>C: 攻击检测和伤害计算
+    C->>S: 注册等待0.3秒
+    C-->>G: 再次挂起
 
-恢复时，重新切换到该协程的栈与执行上下文。
-
-它与线程的上下文切换比较相似，但典型的有栈协程切换可以在用户态完成，不需要每次都经过操作系统线程调度器。
-
-### **2. Stackless Coroutine（无栈协程）**
-
-无栈协程没有独立的完整线程式调用栈，而是通过**状态机（State Machine）和协程帧（Coroutine Frame）**保存执行状态。
-
-C++20 协程属于这种类型。
-
-例如：
-
+    S->>C: 时间到达，恢复执行
+    C->>C: 播放收招动画
+    C-->>G: 协程结束
 ```
-// 协程伪代码
-Coroutine Test()
+
+需要特别注意，等待 0.5 秒不一定会精确地在 0.500 秒时恢复。
+
+如果调度器每帧检查一次等待条件，那么协程通常会在达到目标时间后的某次调度中恢复。
+
+---
+
+# 六、协程为什么能够暂停和恢复？
+
+这是理解协程底层实现的核心。
+
+## 6.1 普通函数的调用栈
+
+假设有以下函数：
+
+```cpp
+void FunctionA()
 {
-    int Value = 10;
+    int32 A = 10;
 
-    co_await WaitA();
+    FunctionB();
+}
 
-    Value += 20;
+void FunctionB()
+{
+    int32 B = 20;
 
-    co_await WaitB();
+    FunctionC();
+}
 
-    Print(Value);
+void FunctionC()
+{
+    int32 C = 30;
 }
 ```
 
-编译器可以将它转换为概念上类似下面的状态机：
+执行到 `FunctionC()` 时，逻辑上的调用栈如下。
 
-```
-// 用于说明底层原理，并非编译器实际生成的代码
+| 调用栈位置 | 保存的内容 |
+|---|---|
+| 栈顶 | FunctionC，局部变量 C |
+| 中间 | FunctionB，局部变量 B，返回位置 |
+| 中间 | FunctionA，局部变量 A，返回位置 |
+| 栈底 | 上层调用函数 |
 
-struct CoroutineFrame
+当普通函数返回时，对应的栈帧被释放，其自动存储期局部对象的生命周期结束。
+
+那么问题来了。
+
+**如果协程暂停并交还执行权，原来的局部变量保存在哪里？下一次如何知道从哪一行继续执行？**
+
+---
+
+## 6.2 协程帧（Coroutine Frame）
+
+以 C++20 无栈协程为例。
+
+```cpp
+SkillTask Attack()
 {
-    int State = 0;  // 当前执行到了哪个阶段
-    int Value = 0;  // 跨挂起点保存的局部变量
+    int32 Damage = 100;
 
-    void Resume()
+    PlayAnimation();
+
+    co_await WaitSeconds(1.0f);
+
+    Damage += 50;
+
+    ApplyDamage(Damage);
+
+    co_return;
+}
+```
+
+暂停之后，`Damage` 仍然需要在恢复时使用，所以必须保存下来。
+
+编译器会生成相应的协程状态存储结构，也就是协程帧。
+
+协程帧通常包含：
+
+| 数据 | 作用 |
+|---|---|
+| 恢复位置或状态信息 | 记录下一次从哪里继续执行 |
+| 跨挂起点存活的局部变量 | 保存 Damage 等数据 |
+| 参数副本 | 保存协程函数需要的参数 |
+| Promise 对象 | 管理返回值、异常、挂起行为等 |
+| Awaiter 对象 | 管理当前等待操作所需的状态 |
+
+C++20 协程属于无栈协程，其恢复所需要的数据独立于普通函数调用栈保存。协程帧通常动态分配，满足条件时编译器可以消除这次分配。[en.cppreference.com](https://en.cppreference.com/cpp/language/coroutines?utm_source=chatgpt.com)
+
+```mermaid
+flowchart TD
+    A["游戏线程调用栈"]
+
+    A --> B["执行 Attack 协程"]
+    B --> C["遇到 co_await"]
+    C --> D["协程帧 Coroutine Frame"]
+
+    D --> E["Damage = 100"]
+    D --> F["恢复状态 = 1"]
+    D --> G["等待操作相关数据"]
+
+    C --> H["交还执行权"]
+    H --> I["游戏线程继续其他逻辑"]
+
+    I --> J["等待条件满足"]
+    J --> K["恢复协程"]
+    D --> K
+
+    K --> L["Damage += 50"]
+    L --> M["造成 150 点伤害"]
+```
+
+---
+
+## 6.3 协程本质上如何实现？——状态机
+
+对于 C++20 无栈协程，可以通过编译器生成状态机的方式理解。
+
+原始代码：
+
+```cpp
+SkillTask Attack()
+{
+    int32 Damage = 100;
+
+    PlayAnimation();
+
+    co_await WaitSeconds(0.5f);
+
+    ApplyDamage(Damage);
+
+    co_await WaitSeconds(0.3f);
+
+    EndAttack();
+
+    co_return;
+}
+```
+
+可以近似理解为编译器生成了以下结构。
+
+```cpp
+// 简化的协程帧
+struct FAttackCoroutine
+{
+    // 当前执行状态
+    int32 State = 0;
+
+    // 需要跨挂起点保存的局部变量
+    int32 Damage = 0;
+
+    // 目标恢复时间
+    double ResumeTime = 0.0;
+
+    // 是否执行完成
+    bool bFinished = false;
+
+    void Resume(double CurrentTime)
     {
         switch (State)
         {
         case 0:
-            Value = 10;
+        {
+            // 第一次进入协程
+            Damage = 100;
 
+            PlayAnimation();
+
+            // 记录下一次恢复位置
             State = 1;
-            return;  // 第一次挂起
+
+            // 等待0.5秒
+            ResumeTime = CurrentTime + 0.5;
+
+            // 暂停执行
+            return;
+        }
 
         case 1:
-            Value += 20;
+        {
+            // 第一次恢复
+            ApplyDamage(Damage);
 
             State = 2;
-            return;  // 第二次挂起
+
+            // 等待0.3秒
+            ResumeTime = CurrentTime + 0.3;
+
+            return;
+        }
 
         case 2:
-            Print(Value);
+        {
+            // 第二次恢复
+            EndAttack();
 
-            State = 3;
-            return;  // 执行完成
+            bFinished = true;
+
+            return;
+        }
         }
     }
 };
 ```
 
-每次调用 `Resume()`，都可以根据 `State` 恢复执行。
+然后由调度器负责恢复协程。
 
-因此，无栈协程不需要像线程那样，每次挂起都保存整个线程执行上下文。
+```cpp
+// 每帧检查协程是否可以恢复
+// 简化示意，实际还需处理增删、取消和生命周期
 
-# **四、协程底层原理：C++20 Coroutine**
-
-## **4.1 C++20 的三个关键字**
-
-|关键字|作用|
-|---|---|
-|`co_await`|等待某个对象，根据条件决定是否挂起|
-|`co_yield`|向外部产生一个值，并通过等待机制实现挂起等行为|
-|`co_return`|结束协程，并将结果交给 Promise 对象|
-
-一个函数体中包含这些协程关键字之一，就可以成为 C++ 协程函数（需要满足相应的返回类型等要求）。
-
-C++20 提供的是协程语言机制和基础库设施，并没有直接提供完整的异步任务调度器。
-
-## **4.2 协程的核心组成**
-
-<img width="738" height="582" alt="image" src="https://github.com/user-attachments/assets/965c78fb-1617-46b0-bb30-9f400e9ba2dd" />
-
-|核心组件|中文解释|
-|---|---|
-|Coroutine Frame|协程帧，保存协程执行状态|
-|Promise Type|承诺类型，控制协程与外部的交互|
-|Coroutine Handle|协程句柄，用于恢复和销毁协程|
-|Awaitable|可等待对象，能够用于 `co_await`|
-|Awaiter|等待器，决定是否挂起以及如何恢复|
-|Scheduler|调度器，负责安排协程何时及在哪个线程恢复|
-
-其中 Scheduler 并不是 C++20 协程强制提供的组件，而是实际协程框架通常需要实现的功能。
-
-## **4.3** `co_await` **的执行原理**
-
-`co_await` 最核心的三个接口：
-
-```
-struct MyAwaiter
+void UpdateCoroutines(double CurrentTime)
 {
-    bool await_ready();
+    for (FAttackCoroutine& Coroutine : Coroutines)
+    {
+        // 已经完成的协程不再执行
+        if (Coroutine.bFinished)
+        {
+            continue;
+        }
 
-    void await_suspend(std::coroutine_handle<> Handle);
-
-    void await_resume();
-};
+        // 等待条件满足
+        if (CurrentTime >= Coroutine.ResumeTime)
+        {
+            // 从之前的位置继续执行
+            Coroutine.Resume(CurrentTime);
+        }
+    }
+}
 ```
 
-|接口|作用|
+这就是协程能够暂停、保存状态、恢复执行的基本原理。
+
+实际编译器生成的代码更加复杂，还需要处理对象析构、异常、最终挂起、协程帧释放等问题。
+
+### 协程和状态机的关系
+
+| 手写状态机 | 协程 |
 |---|---|
-|`await_ready()`|判断等待条件是否已经满足|
-|`await_suspend()`|决定如何处理挂起的协程|
-|`await_resume()`|恢复执行时获取等待结果|
+| 手动定义状态枚举 | 编译器或运行时管理恢复状态 |
+| 手动记录执行位置 | 自动记录恢复位置 |
+| 手动保存跨帧变量 | 自动保存需要跨挂起点存活的变量 |
+| 手动编写状态转换 | 使用 `co_await` 等语法 |
+| 适合复杂分支和显式状态管理 | 适合具有明确先后顺序的异步流程 |
 
-<img width="738" height="685" alt="image" src="https://github.com/user-attachments/assets/70a67a2f-08f9-4670-8385-1cfdfef833ae" />
+对于技能流程、剧情流程、引导流程，协程可以明显降低代码组织的复杂度。
 
-执行过程如下：
+---
 
-1. 如果 `await_ready()` 返回 `true`，说明结果已经就绪，不需要挂起。
-2. 如果返回 `false`，协程进入挂起流程，并调用 `await_suspend()`。
-3. `await_suspend()` 可以将协程句柄交给定时器、I/O 系统或任务调度器。
-4. 当等待条件满足时，由相应机制恢复协程。
-5. 调用 `await_resume()` 获取结果，然后继续执行后续代码。
+# 七、C++20 协程底层机制
 
-实际上，`await_suspend()` 还可以返回 `bool` 或其他协程句柄，用于取消本次挂起或者转移执行控制权。
+C++20 提供了三个核心协程关键字。
 
-cppreference.com+1
+| 关键字 | 中文理解 | 作用 |
+|---|---|---|
+| `co_await` | 等待 | 等待某个操作，必要时挂起协程 |
+| `co_yield` | 产出 | 向外提供一个值，通常同时挂起 |
+| `co_return` | 协程返回 | 完成协程主体，提交返回结果 |
 
-## **4.4 一个完整的 C++20 协程示例**
+## 7.1 co_await
 
-下面通过手动调用 `Resume()`，理解协程的暂停和恢复过程。
-
+```cpp
+co_await WaitSeconds(1.0f);
 ```
+
+其底层主要涉及三个方法。
+
+```cpp
+await_ready();
+
+await_suspend();
+
+await_resume();
+```
+
+| 方法 | 作用 |
+|---|---|
+| `await_ready()` | 判断等待条件是否已经满足 |
+| `await_suspend()` | 协程挂起后，安排后续恢复方式 |
+| `await_resume()` | 获取等待结果或处理恢复逻辑 |
+
+```mermaid
+flowchart TD
+    A["执行 co_await"]
+    B{"await_ready<br/>是否已经完成？"}
+
+    A --> B
+
+    B -->|是| F["await_resume"]
+    B -->|否| C["保存协程状态并挂起"]
+
+    C --> D["await_suspend<br/>注册后续恢复操作"]
+    D --> E["等待事件或时间到达"]
+    E --> G["调用 Handle.resume"]
+    G --> F
+
+    F --> H["继续执行后续代码"]
+```
+
+上图是最常见的挂起路径。实际上 `await_suspend()` 还可以决定立即继续执行，或者将控制权转移给另一个协程。[eel.is](https://eel.is/c%2B%2Bdraft/expr.await?utm_source=chatgpt.com)
+
+### 实现一个等待时间的 Awaiter
+
+```cpp
 #include <coroutine>
-#include <iostream>
-#include <exception>
-#include <utility>
 
-struct Task
+// 等待对象
+struct FWaitSeconds
 {
-    struct promise_type;
+    float Duration;
 
-    using HandleType =
-        std::coroutine_handle<promise_type>;
-
-    // 保存协程句柄
-    HandleType Handle;
-
-    explicit Task(HandleType InHandle)
-        : Handle(InHandle)
+    // 1. 判断是否需要等待
+    bool await_ready() const noexcept
     {
+        // 时间小于等于0，直接继续执行
+        return Duration <= 0.0f;
     }
 
-    // 禁止拷贝，避免重复销毁协程
-    Task(const Task&) = delete;
-    Task& operator=(const Task&) = delete;
-
-    // 转移协程句柄的所有权
-    Task(Task&& Other) noexcept
-        : Handle(std::exchange(Other.Handle, {}))
+    // 2. 协程已经挂起，注册恢复操作
+    void await_suspend(
+        std::coroutine_handle<> Handle) const
     {
+        // 将当前协程句柄交给自定义调度器
+        Scheduler::AddTimer(Duration, Handle);
     }
 
-    struct promise_type
+    // 3. 恢复执行时调用
+    void await_resume() const noexcept
     {
-        // 创建返回给调用者的 Task 对象
-        Task get_return_object()
-        {
-            return Task{
-                HandleType::from_promise(*this)
-            };
-        }
-
-        // 创建后立即挂起，等待手动启动
-        std::suspend_always initial_suspend() noexcept
-        {
-            return {};
-        }
-
-        // 执行结束后保留协程帧，等待外部销毁
-        std::suspend_always final_suspend() noexcept
-        {
-            return {};
-        }
-
-        // 处理 co_return
-        void return_void()
-        {
-        }
-
-        // 处理未捕获异常
-        void unhandled_exception()
-        {
-            std::terminate();
-        }
-    };
-
-    void Resume()
-    {
-        // 防止恢复已经结束的协程
-        if (Handle && !Handle.done())
-        {
-            Handle.resume();
-        }
-    }
-
-    ~Task()
-    {
-        // 释放协程帧
-        if (Handle)
-        {
-            Handle.destroy();
-        }
+        // 单纯等待时间，无须返回结果
     }
 };
+```
 
-Task TestCoroutine()
+调用：
+
+```cpp
+SkillTask Attack()
 {
-    int Value = 10;
+    PlayAnimation();
 
-    std::cout << "Step 1: " << Value << '\n';
+    // 挂起协程
+    co_await FWaitSeconds{ 0.5f };
 
-    // 主动挂起协程
-    co_await std::suspend_always{};
-
-    Value += 20;
-
-    std::cout << "Step 2: " << Value << '\n';
-
-    // 再次挂起协程
-    co_await std::suspend_always{};
-
-    Value += 30;
-
-    std::cout << "Step 3: " << Value << '\n';
+    ApplyDamage();
 
     co_return;
 }
+```
 
-int main()
+调度器在时间到达时执行：
+
+```cpp
+// 假设调度器仍然合法持有该协程句柄，
+// 并且已经保证不会发生重复恢复或销毁
+Handle.resume();
+```
+
+这里的 `Scheduler` 和 `SkillTask` 是自定义框架类型，用于展示原理。
+
+**C++20 提供协程语言机制，具体的计时器、任务队列、线程切换和生命周期管理需要由框架或业务代码实现。**
+
+---
+
+## 7.2 coroutine_handle（协程句柄）
+
+协程句柄用于访问和控制协程。
+
+```cpp
+std::coroutine_handle<> Handle;
+```
+
+常见方法：
+
+| 方法 | 作用 |
+|---|---|
+| `resume()` | 恢复执行 |
+| `done()` | 判断已挂起的协程是否处于最终挂起点 |
+| `destroy()` | 销毁处于挂起状态的协程及其协程帧 |
+| `promise()` | 通过带类型的句柄访问 Promise 对象 |
+
+可以将它理解为操作某个协程执行状态的句柄。
+
+注意它本身通常不负责自动管理协程帧的所有权。
+
+重复恢复、重复销毁、访问已经销毁的协程，都可能产生未定义行为。
+
+---
+
+## 7.3 promise_type（协程承诺对象）
+
+`promise_type` 负责定义协程的行为。
+
+```cpp
+struct SkillTask
 {
-    Task MyTask = TestCoroutine();
+    struct promise_type
+    {
+        // 创建返回给调用者的对象
+        SkillTask get_return_object();
 
-    MyTask.Resume();
+        // 决定协程创建后是否立即执行
+        std::suspend_never initial_suspend();
 
-    std::cout << "Main A\n";
+        // 决定协程完成后是否保留协程帧
+        std::suspend_always final_suspend() noexcept;
 
-    MyTask.Resume();
+        // 处理 co_return
+        void return_void();
 
-    std::cout << "Main B\n";
+        // 处理未捕获的异常
+        void unhandled_exception();
+    };
+};
+```
 
-    MyTask.Resume();
+| 方法 | 作用 |
+|---|---|
+| `get_return_object()` | 创建外部持有的协程返回对象 |
+| `initial_suspend()` | 控制初始挂起行为 |
+| `final_suspend()` | 控制最终挂起行为 |
+| `return_void()` | 处理无返回值的协程结束 |
+| `return_value()` | 处理带返回值的协程结束 |
+| `yield_value()` | 处理 `co_yield` |
+| `unhandled_exception()` | 处理未捕获异常 |
+
+例如：
+
+```cpp
+std::suspend_never
+```
+
+表示不在这个挂起点暂停。
+
+```cpp
+std::suspend_always
+```
+
+表示在这个挂起点暂停。
+
+如果 `final_suspend()` 保留了协程帧，那么所有者需要在适当时机负责销毁它。
+
+---
+
+# 八、有栈协程和无栈协程
+
+协程根据实现方式，可以分为两类。
+
+## 8.1 有栈协程（Stackful Coroutine）
+
+每个协程拥有独立的调用栈或独立的栈保存机制。
+
+可以在多层函数调用过程中挂起，之后恢复整个调用关系。
+
+例如：
+
+```cpp
+void Attack()
+{
+    PlaySkill();
+}
+
+void PlaySkill()
+{
+    CalculateDamage();
+}
+
+void CalculateDamage()
+{
+    // 支持有栈协程的运行时中，
+    // 可以在深层调用位置挂起
+    Yield();
 }
 ```
 
-输出结果：
+暂停时，需要保留相应的调用栈状态。
 
-```
-Step 1: 10
-Main A
-Step 2: 30
-Main B
-Step 3: 60
-```
+常见实现包括：
 
-下面可以交互式地观察每次恢复时协程状态的变化。
+- Windows Fiber（纤程）
+- Boost.Context 支持的有栈协程
+- Lua 协程所维护的独立 Lua 执行栈
 
-<img width="739" height="521" alt="image" src="https://github.com/user-attachments/assets/194f1333-d55b-480f-b243-6a7c9518876b" />
+## 8.2 无栈协程（Stackless Coroutine）
 
-这个示例中最重要的几个细节：
+无栈协程没有为每个协程单独配置一整套原生线程调用栈。
 
-- 整个程序没有创建任何额外线程。
-- `Value` 在协程挂起后仍然保留。
-- `Resume()` 可以让协程从之前挂起的位置继续执行。
-- 协程结束后，由 `Task` 的析构函数释放协程帧。
-- 协程帧通常需要动态分配内存，但满足一定条件时，编译器可以消除这次分配。
+编译器将需要保存的数据转换为协程帧。
 
-这个示例只用于说明协程机制，没有实现异步调度器、自动恢复、线程安全或任务取消等生产环境功能。
+典型代表：
 
-# **五、线程和协程的核心区别**
+- C++20 Coroutine
+- C# async/await
+- Unity 中基于 IEnumerator 的协程
 
-## **5.1 抢占式调度与协作式调度**
+### 两者对比
 
-这是线程与协程最核心的区别之一。
+| 对比项 | 有栈协程 | 无栈协程 |
+|---|---|---|
+| 英文 | Stackful | Stackless |
+| 独立调用栈 | 通常有 | 没有独立的完整原生调用栈 |
+| 状态保存 | 栈及执行上下文 | 协程帧、状态机 |
+| 内存开销 | 通常较高 | 通常较低 |
+| 深层调用直接挂起 | 支持 | 普通函数不能直接挂起外层协程 |
+| 实现方式 | 运行时上下文切换 | 通常由编译器转换 |
+| 典型应用 | Fiber | C++20 协程 |
 
-<img width="743" height="452" alt="image" src="https://github.com/user-attachments/assets/191b6fc2-216b-44f8-be49-3b03956d0cf3" />
+需要注意，无栈协程运行时依然会使用当前线程的调用栈，只是在挂起期间不需要保留一套完整的独立线程栈。
 
-假设有两个任务：
+---
 
-```
-void TaskA()
+# 九、线程和协程的核心区别
+
+这是最需要掌握的一张表。
+
+| 对比项 | 线程 Thread | 协程 Coroutine |
+|---|---|---|
+| 本质 | CPU 调度执行单位 | 可暂停、可恢复的执行流程 |
+| 管理者 | 操作系统 | 程序、编译器和运行时 |
+| 调度方式 | 通常为抢占式 | 通常为协作式 |
+| 切换时机 | 操作系统可以主动切换 | 通常在挂起点主动让出 |
+| 独立调用栈 | 有 | 取决于实现 |
+| 创建开销 | 相对较大 | 通常较小 |
+| 切换开销 | 相对较大 | 通常较小 |
+| 内存占用 | 相对较大 | 无栈协程通常较小 |
+| 多核并行 | 支持 | 需要多个底层线程支持 |
+| 阻塞影响 | 阻塞当前线程 | 非阻塞挂起只暂停当前协程 |
+| 数据竞争 | 可能存在 | 跨线程执行时也可能存在 |
+| 典型用途 | CPU 密集型计算、并行处理 | 等待、异步流程、跨帧逻辑 |
+| UE5 应用 | 渲染、AI、动画、任务系统 | 技能流程、剧情、异步等待 |
+
+---
+
+# 十、抢占式调度和协作式调度
+
+## 10.1 抢占式调度（Preemptive Scheduling）
+
+普通操作系统线程通常采用抢占式调度。
+
+即使线程自己没有主动让出执行权，操作系统也可以将其暂停。
+
+```cpp
+void ThreadA()
 {
     while (true)
     {
-        // 大量计算，没有主动挂起
+        DoSomething();
     }
 }
+```
 
-void TaskB()
+即使线程 A 持续执行循环，操作系统仍然可以调度其他就绪线程。
+
+当然，这个循环依然可能持续占用大量 CPU 资源。
+
+## 10.2 协作式调度（Cooperative Scheduling）
+
+协程通常需要主动挂起，才能让同一线程上的其他协程通过该调度器获得执行机会。
+
+```cpp
+SkillTask CoroutineA()
 {
-    // 其他任务
-}
-```
-
-如果使用线程，操作系统通常可以抢占线程 A，让线程 B 获得执行机会。
-
-如果使用同一个线程中的协作式协程，协程 A 一直不主动挂起，那么协程 B 就可能一直得不到执行机会。
-
-这也是为什么 Unity 中即使使用了协程，如果在协程中执行大量计算，依然会导致游戏卡顿。
-
-## **5.2 阻塞线程与挂起协程的区别**
-
-假设需要等待一个网络请求返回。
-
-### **使用阻塞式线程**
-
-```
-void LoadData()
-{
-    // 阻塞当前线程，直到请求完成
-    Data Result = BlockingHttpRequest();
-
-    ProcessData(Result);
-}
-```
-
-### **使用异步协程**
-
-```
-// 伪代码
-Task LoadData()
-{
-    // 挂起协程，不阻塞底层线程
-    Data Result = co_await AsyncHttpRequest();
-
-    ProcessData(Result);
-}
-```
-
-<img width="740" height="518" alt="image" src="https://github.com/user-attachments/assets/c39dc77f-f90c-4542-b1c0-669ed8cb6bb5" />
-
-这里需要特别注意：
-
-**阻塞的线程通常也不消耗 CPU 执行时间，但是它无法继续处理其他工作。**
-
-协程挂起则可以释放底层线程的执行机会，让同一个线程继续执行其他任务。
-
-这就是协程非常适合高并发 I/O 密集型任务的原因。
-
-不过，如果协程内部调用的仍然是阻塞式 I/O，那么底层线程依然会被阻塞。
-
-## **5.3 内存开销区别**
-
-线程通常需要独立的线程栈、操作系统线程管理结构以及线程局部存储。
-
-无栈协程通常只需要保存跨挂起点存活的数据、执行状态和框架管理信息。
-
-|内存资源|线程|无栈协程|
-|---|---|---|
-|独立完整调用栈|需要|不需要|
-|操作系统线程管理结构|需要|不单独需要|
-|CPU 寄存器上下文|需要|通常不需要完整保存|
-|执行状态|需要|需要|
-|局部变量|保存在线程栈等位置|跨挂起点的数据保存在协程帧|
-|内存开销|通常较大|通常较小|
-
-线程的栈空间通常是数百 KB 到数 MB 的预留空间，但不一定全部占用实际物理内存。
-
-小型无栈协程的协程帧可能只有几十到几百字节，也可能因为局部变量、等待器、框架设计等原因变得很大。
-
-因此，一个线程可以承载大量轻量级协程。
-
-## **5.4 线程与协程完整对比**
-
-|对比项|Thread（线程）|Coroutine（协程）|
-|---|---|---|
-|本质|CPU 调度执行单元|可挂起恢复的执行结构|
-|调度者|操作系统|应用程序或运行时|
-|常见调度方式|抢占式|协作式|
-|切换位置|可以在非主动让出点切换|通常在显式挂起点|
-|切换开销|通常较高|通常较低|
-|内存开销|通常较大|通常较小|
-|是否能够独立执行|可以作为系统调度单位|必须依赖线程执行|
-|是否支持多核并行|支持|需要多个底层线程|
-|等待时|可能阻塞线程|可以挂起协程|
-|数据竞争|容易发生|多线程运行时也可能发生|
-|CPU 密集型任务|非常适合|单线程协程无法提高计算吞吐量|
-|I/O 密集型任务|可以处理|非常适合|
-|跨帧游戏逻辑|通常不直接使用|非常适合|
-
-# **六、协程与多线程如何配合？**
-
-协程与线程并不是互相替代的关系。
-
-实际的大型软件通常采用：
-
-**Thread Pool（线程池）+ Coroutine Scheduler（协程调度器）+ Asynchronous I/O（异步 I/O）**
-
-<img width="739" height="612" alt="image" src="https://github.com/user-attachments/assets/f2c6dc08-998c-4aee-b14f-1ebffa53f60a" />
-
-例如，使用 8 个工作线程管理大量协程：
-
-当一个协程需要等待资源加载时，将该协程挂起。工作线程继续执行其他协程。资源加载完成后，协程重新进入调度队列，可以由原线程或其他工作线程恢复。
-
-这种模型通常称为 M:N 调度模型，即 M 个用户态执行单元映射到 N 个操作系统线程。
-
-但并不是所有协程框架都支持跨线程恢复。
-
-例如，Unity 的普通协程主要在主线程中调度，不能自动使用多个 CPU 核心。
-
-# **七、Unity 协程的实现原理**
-
-## **7.1 Unity Coroutine 示例**
-
-```
-IEnumerator ReleaseSkill()
-{
-    // 播放攻击前摇
-    PlayAttackAnimation();
-
-    // 挂起协程，等待 0.3 秒
-    yield return new WaitForSeconds(0.3f);
-
-    // 执行攻击检测
-    PerformHitDetection();
-
-    // 等待攻击后摇
-    yield return new WaitForSeconds(0.5f);
-
-    // 技能结束
-    EndSkill();
-}
-
-void Start()
-{
-    StartCoroutine(ReleaseSkill());
-}
-```
-
-Unity 的协程主要基于 C# 的 `IEnumerator` 迭代器机制以及 Unity 引擎自身的调度系统。
-
-C# 编译器将包含 `yield return` 的函数转换为状态机对象，Unity 根据等待条件决定何时调用迭代器的 `MoveNext()`。
-
-## **7.2 Unity 常用协程挂起方式**
-
-|使用方式|作用|
-|---|---|
-|`yield return null`|等待下一帧恢复|
-|`WaitForSeconds`|等待指定的游戏时间|
-|`WaitForSecondsRealtime`|等待指定的非缩放时间|
-|`WaitUntil`|等待条件成立|
-|`WaitWhile`|等待条件不再成立|
-|`WaitForEndOfFrame`|等待帧末相关阶段|
-|`WaitForFixedUpdate`|等待固定更新相关阶段|
-|`AsyncOperation`|等待异步操作完成|
-
-## **7.3 Unity 协程为什么仍然会卡顿？**
-
-```
-IEnumerator Test()
-{
-    // 大量计算发生在主线程
-    for (int i = 0; i < 100000000; i++)
+    while (true)
     {
-        Calculate();
-    }
+        DoSomething();
 
-    yield return null;
-}
-```
-
-虽然它是一个协程，但在执行到 `yield return null` 之前，所有计算仍然发生在主线程中。
-
-如果计算耗时过长，就会导致当前帧超出帧时间预算。
-
-可以通过分帧执行缓解：
-
-```
-IEnumerator Test()
-{
-    for (int i = 0; i < 100000000; i++)
-    {
-        Calculate();
-
-        // 每处理一定数量后，主动挂起协程
-        if ((i + 1) % 1000 == 0)
-        {
-            yield return null;
-        }
+        // 主动让出执行权
+        co_await NextFrame();
     }
 }
 ```
 
-这种方式没有减少总计算量，而是将计算分散到多帧，降低单帧压力。
+如果忘记让出执行权：
 
-如果计算任务本身可以并行化，通常应该考虑 Unity Job System 或工作线程。
-
-# **八、UE5 中的线程与协程相关机制**
-
-UE5 中常用的线程、异步任务和跨帧逻辑机制如下。
-
-|UE 机制|中文解释|主要用途|
-|---|---|---|
-|`FRunnable`|可运行任务接口|自定义线程执行逻辑|
-|`FRunnableThread`|线程封装|创建独立线程|
-|`FQueuedThreadPool`|线程池|复用工作线程|
-|`Async`|异步执行接口|后台任务|
-|`AsyncTask`|异步任务接口|向指定线程等提交任务|
-|`TaskGraph`|任务图系统|并行任务与依赖管理|
-|`UE::Tasks`|UE 任务系统|任务调度与依赖关系|
-|`ParallelFor`|并行循环|批量并行计算|
-|`FTimerManager`|定时器管理器|延时和周期性逻辑|
-|`Latent Action`|潜伏动作|蓝图跨帧流程|
-|`GameplayTask`|游戏玩法任务|玩法异步流程管理|
-|`AbilityTask`|技能任务|GAS 技能异步流程管理|
-|C++20 Coroutine|C++ 协程|自定义协程框架|
-
-注意，**UE Tasks、Timer、Latent Action 和 AbilityTask 并不等于 C++20 协程**，只是它们都能在各自的使用场景中实现异步执行或者跨帧流程。
-
-## **8.1 FRunnable：独立线程**
-
-适用于需要长期运行、拥有独立生命周期的线程。
-
-```
-class FMyWorker : public FRunnable
+```cpp
+SkillTask CoroutineA()
 {
-public:
-
-    // 线程初始化
-    virtual bool Init() override
+    while (true)
     {
-        return true;
+        DoSomething();
+
+        // 没有任何挂起操作
     }
-
-    // 线程主要执行逻辑
-    virtual uint32 Run() override
-    {
-        while (!bStopRequested.Load())
-        {
-            // 执行后台工作
-            DoWork();
-
-            // 避免空转占用 CPU
-            FPlatformProcess::Sleep(0.01f);
-        }
-
-        return 0;
-    }
-
-    // 请求停止线程
-    virtual void Stop() override
-    {
-        bStopRequested.Store(true);
-    }
-
-    // Run 结束后的清理逻辑
-    virtual void Exit() override
-    {
-    }
-
-private:
-
-    // 原子变量，避免跨线程访问的数据竞争
-    TAtomic<bool> bStopRequested{false};
-
-    void DoWork();
-};
-```
-
-创建线程：
-
-```
-FMyWorker* Worker = new FMyWorker();
-
-FRunnableThread* Thread =
-    FRunnableThread::Create(
-        Worker,
-        TEXT("MyWorkerThread")
-    );
-```
-
-正常关闭：
-
-```
-Worker->Stop();
-
-// 等待工作线程退出
-Thread->WaitForCompletion();
-
-delete Thread;
-delete Worker;
-```
-
-在实际项目中，长期等待任务的线程一般更适合使用 `FEvent` 等同步机制唤醒，而不是持续使用 Sleep 轮询。上述示例也省略了线程创建失败等异常路径。
-
-## **8.2 UE::Tasks：任务调度系统**
-
-大型游戏不应该为了每个小任务都创建一个独立线程。
-
-更常见的是将任务提交给 UE 的任务调度器，由工作线程池负责执行。
-
-```
-#include "Tasks/Task.h"
-
-void StartTask()
-{
-    using namespace UE::Tasks;
-
-    FTask Task = Launch(
-        UE_SOURCE_LOCATION,
-        []()
-        {
-            // 在任务调度系统中执行计算
-            DoHeavyCalculation();
-        }
-    );
-}
-```
-
-UE Tasks 支持任务依赖、任务链、嵌套任务和任务事件，并与 TaskGraph 使用共同的底层调度体系。
-
-例如：
-
-<img width="742" height="449" alt="image" src="https://github.com/user-attachments/assets/23ec7e6b-ff28-4d32-9f6c-92f5fc562339" />
-
-## **8.3 AsyncTask：工作线程与游戏线程切换**
-
-UE 中一个非常重要的问题是：
-
-**后台线程不能随意访问和修改 Actor、Component、UObject、UMG 等游戏对象。**
-
-常见处理方式是将纯数据计算放在后台线程，计算完成后将结果提交给 Game Thread。
-
-```
-// 假设当前在游戏线程
-TWeakObjectPtr<AActor> WeakActor = TargetActor;
-
-// 将数据快照复制给后台线程
-TArray<FVector> InputData = GetInputData();
-
-Async(
-    EAsyncExecution::ThreadPool,
-    [WeakActor, InputData = MoveTemp(InputData)]()
-    {
-        // 1. 后台线程只处理纯数据
-        FVector Result = CalculateResult(InputData);
-
-        // 2. 将结果提交给游戏线程
-        AsyncTask(
-            ENamedThreads::GameThread,
-            [WeakActor, Result]()
-            {
-                // 3. 在游戏线程检查对象是否仍然有效
-                if (AActor* Actor = WeakActor.Get())
-                {
-                    // 4. 更新游戏对象
-                    Actor->SetActorLocation(Result);
-                }
-            }
-        );
-    }
-);
-```
-
-这里有三个重要的面试知识点：
-
-- 后台线程不要直接操作要求游戏线程访问的对象。
-    
-- 使用 `TWeakObjectPtr` 避免异步回调执行时目标对象已经销毁。
-    
-- 弱引用有效不代表对象的所有操作都是线程安全的。
-    
-
-此外，结果返回时还需要考虑关卡是否切换、请求是否取消、结果是否过期等问题。
-
-## **8.4 Latent Action（潜伏动作）**
-
-UE 蓝图中的 Delay 节点和协程的跨帧执行效果比较相似。
-
-<img width="740" height="259" alt="image" src="https://github.com/user-attachments/assets/6e68c318-4485-4a58-835c-d4cfd914a923" />
-
-其底层相关组件：
-
-|组件|作用|
-|---|---|
-|`FLatentActionManager`|管理 World 中的潜伏动作|
-|`FPendingLatentAction`|潜伏动作基类|
-|`FLatentActionInfo`|保存恢复执行所需要的信息|
-|`FDelayAction`|Delay 对应的潜伏动作实现|
-|`UpdateOperation()`|更新潜伏动作执行状态|
-
-Delay 节点的概念实现原理：
-
-```
-// 简化伪代码
-void FDelayAction::UpdateOperation(
-    FLatentResponse& Response)
-{
-    // 根据经过的时间更新剩余等待时间
-    RemainingTime -= Response.ElapsedTime();
-
-    // 时间到达后，触发后续蓝图逻辑
-    Response.FinishAndTriggerIf(
-        RemainingTime <= 0.0f,
-        ExecutionFunction,
-        OutputLink,
-        CallbackTarget
-    );
-}
-```
-
-它不需要单独创建线程，也不会让游戏线程 Sleep，而是由 Latent Action Manager 管理等待中的动作并推进其执行状态。
-
-# **九、动作游戏中哪些地方应该使用线程或协程？**
-
-对于鸣潮这类动作游戏的客户端架构设计，两者适合解决不同的问题。下面是通用设计方案，并非该游戏内部源码的实际实现。
-
-|游戏模块|推荐方式|原因|
-|---|---|---|
-|大量骨骼动画计算|多线程任务|CPU 密集型计算|
-|大规模寻路|多线程任务|减少游戏线程压力|
-|物理模拟|多线程任务|利用多核计算能力|
-|大量碰撞候选计算|多线程任务|可以对数据进行并行处理|
-|资源解压|工作线程|耗时计算|
-|文件、网络等待|异步 I/O、协程|避免阻塞线程|
-|技能前摇、后摇|AbilityTask、协程式流程|跨帧执行|
-|Boss 连招流程|状态机、行为树、异步任务|行为编排|
-|UI 延时显示|Timer、协程|时间等待|
-|新手引导|协程式流程、事件|多阶段顺序执行|
-|Buff 到期|Timer、GAS GE|生命周期管理|
-|场景加载|引擎异步加载系统|避免阻塞主线程|
-
-## **9.1 CPU 密集型与 I/O 密集型**
-
-### **CPU Bound（CPU 密集型）**
-
-主要耗时来自 CPU 计算。
-
-例如动画计算、寻路、物理模拟、网格生成等。
-
-这种任务优先考虑多线程并行化，而不是单线程协程。
-
-### **I/O Bound（I/O 密集型）**
-
-主要耗时来自等待外部操作。
-
-例如等待网络响应、等待文件读取、等待数据库返回。
-
-这种任务非常适合异步 I/O 与协程配合。
-
-<img width="742" height="255" alt="image" src="https://github.com/user-attachments/assets/8c408fb1-9282-4f44-b932-04fe29059854" />
-
-# **十、线程与协程高频面试问题**
-
-## **1. 线程与协程最大的区别是什么？**
-
-线程是操作系统调度的执行单元，通常采用抢占式调度，能够利用多核 CPU 实现并行计算。
-
-协程是可以挂起和恢复的程序执行结构，通常由用户态程序管理，采用协作式调度。
-
-协程必须依赖线程执行，通常拥有更低的切换和内存开销。
-
-## **2. 为什么协程比线程轻量？**
-
-主要有三个原因：
-
-- 典型协程挂起和恢复不需要操作系统线程调度。
-- 无栈协程不需要为每个协程分配独立的完整线程栈。
-- 无栈协程只需要保存恢复执行所需的状态。
-
-不过，协程也存在调度、内存分配、事件处理等开销，并不是完全没有成本。
-
-## **3. 协程能够实现多核并行吗？**
-
-单线程内的多个协程不能实现多核并行。
-
-如果协程调度器拥有多个工作线程，并且支持将不同协程分配给不同线程，那么多个协程可以并行执行。
-
-本质上，多核并行仍然由底层线程实现。
-
-## **4. 协程是否需要进行上下文切换？**
-
-需要保存和恢复执行状态，但具体方式取决于协程类型。
-
-有栈协程通常需要切换栈指针、寄存器等执行上下文。
-
-无栈协程主要通过协程帧保存局部变量和恢复位置，不需要像操作系统线程那样保存完整的线程上下文。
-
-## **5. 协程为什么能够在挂起之后恢复局部变量？**
-
-因为跨挂起点仍然存活的局部变量不会随着协程挂起而丢失。
-
-有栈协程可以通过独立调用栈保存这些变量，无栈协程通过协程帧保存这些变量。
-
-例如：
-
-```
-int Value = 10;
-
-co_await WaitEvent();
-
-// 恢复后 Value 仍然有效
-Value += 20;
-```
-
-## **6. 协程是否会阻塞线程？**
-
-协程挂起本身通常不阻塞底层线程，但协程内部执行的阻塞操作仍然会阻塞线程。
-
-```
-Task Test()
-{
-    // 阻塞当前线程，而不是挂起协程
-    std::this_thread::sleep_for(
-        std::chrono::seconds(1)
-    );
 
     co_return;
 }
 ```
 
-正确的协程式等待通常类似：
+假设该协程运行在游戏线程，那么整个游戏线程都会被持续占用。
 
-```
-// 伪代码，需要异步定时器支持
-co_await AsyncSleep(1.0f);
-```
+虽然操作系统仍然可以抢占这个游戏线程，运行其他系统线程，但是游戏线程内部的其他游戏逻辑无法正常推进。
 
-**使用协程不代表所有代码都会自动变成非阻塞代码。**
+---
 
-## **7. 单线程协程是否一定线程安全？**
+# 十一、为什么协程切换比线程切换快？
 
-在所有相关代码都只在同一线程执行的情况下，不存在这些协程之间的多线程 Data Race（数据竞争）。
+以同一线程内的 C++20 无栈协程切换为例。
 
-但仍然可能存在 Race Condition（竞态条件）。
+## 11.1 线程切换
 
-例如两个协程同时处理扣款逻辑：
+通常涉及：
 
-```
-// 协程 A 和 B 都执行该逻辑
-if (Money >= 100)
+1. 进入操作系统调度流程。
+2. 保存当前线程执行上下文。
+3. 更新线程状态。
+4. 选择下一个线程。
+5. 恢复目标线程执行上下文。
+6. 继续执行。
+
+## 11.2 协程切换
+
+通常涉及：
+
+1. 保存需要跨挂起点存活的数据。
+2. 记录恢复状态。
+3. 交还执行权。
+4. 调度其他协程。
+5. 调用目标协程的恢复函数。
+
+| 开销来源 | 线程切换 | 同线程无栈协程切换 |
+|---|---|---|
+| 操作系统调度 | 通常需要 | 通常不需要 |
+| 完整线程上下文切换 | 需要 | 不需要 |
+| 独立线程栈 | 需要 | 不需要 |
+| 保存协程状态 | 无此要求 | 需要 |
+| 用户态调度 | 可能有 | 通常有 |
+| CPU Cache 影响 | 可能较大 | 通常较小 |
+
+协程切换在许多情况下可以完全在用户态完成，因此通常具有更低的切换成本。
+
+但协程也存在内存分配、调度、队列操作、缓存访问等开销。如果协程需要跨线程恢复，依然会涉及线程间通信及同步成本。
+
+---
+
+# 十二、协程能不能提高游戏性能？
+
+**协程不会自动提高 CPU 的计算能力，但可以改善任务等待方式、分散单帧计算压力。**
+
+这里非常容易混淆。
+
+## 12.1 CPU 密集型任务
+
+例如计算大量怪物之间的距离。
+
+```cpp
+SkillTask CalculateAI()
 {
-    // 挂起，其他协程可能修改 Money
-    co_await WaitEvent();
+    for (int32 i = 0; i < 100000; ++i)
+    {
+        CalculateMonsterAI(i);
+    }
 
-    Money -= 100;
+    co_return;
 }
 ```
 
-假设初始 Money 为 100，两个协程都通过检查后挂起，随后分别恢复，就可能导致 Money 变成 -100。
+假设这段代码需要 30ms。
 
-<img width="742" height="290" alt="image" src="https://github.com/user-attachments/assets/299f642a-cc20-4b2f-b3f2-b15cf4c51c7f" />
+即使它是协程，只要中间没有挂起，并且运行在游戏线程上，依然会占用游戏线程 30ms。
 
-虽然不存在两个协程同时执行代码的情况，但是业务逻辑仍然发生错误。
+游戏仍然会卡顿。
 
-解决方法包括恢复后重新校验、使用事务式操作、保证关键操作不跨挂起点，或者使用适合协程的同步机制。
+---
 
-## **8. 协程中可以使用互斥锁吗？**
+## 12.2 使用协程进行分帧计算（Time Slicing）
 
-可以，但需要非常谨慎。
+可以将任务拆分到多个游戏帧中执行。
+
+```cpp
+SkillTask CalculateAI()
+{
+    for (int32 i = 0; i < 100000; ++i)
+    {
+        CalculateMonsterAI(i);
+
+        // 每计算10000个怪物，等待下一帧
+        if ((i + 1) % 10000 == 0)
+        {
+            co_await NextFrame();
+        }
+    }
+
+    co_return;
+}
+```
+
+假设每个怪物计算成本相同。
+
+| 方案 | 单帧计算开销 | 完成所需帧数 | 总计算量 |
+|---|---:|---:|---:|
+| 普通串行计算 | 30ms | 1 帧 | 30ms |
+| 协程分帧计算 | 约 3ms | 10 帧 | 约 30ms |
+| 4 核并行计算 | 理想约 7.5ms | 有机会在 1 帧完成 | 约 30ms 的 CPU 工作量 |
+
+协程分帧的代价是任务完成延迟增加。
+
+例如，在 60 FPS 下分散到 10 帧，整个处理过程会跨越约 150~167ms。
+
+因此需要根据业务能否接受延迟来决定。
+
+### 适合分帧的场景
+
+- 大量远距离怪物 AI 更新
+- 大规模对象初始化
+- 大地图植被生成
+- 非紧急资源数据解析
+- 大量 UI 列表创建
+- 非实时的寻路请求处理
+
+### 不适合随意分帧的场景
+
+- 当前帧的攻击命中判定
+- 完美闪避判定
+- 弹反判定
+- 当前帧的角色移动碰撞
+- 必须及时提交的网络输入
+
+这些场景对实时性和结果一致性的要求更高。
+
+---
+
+## 12.3 IO 密集型任务
+
+IO（Input/Output，输入输出）密集型任务包括：
+
+- 网络请求
+- 文件读取
+- 异步资源加载
+- 数据库查询
+
+假设需要等待服务器返回数据。
+
+```cpp
+// 协程示意代码
+SkillTask RequestPlayerData()
+{
+    // 发起异步网络请求，并挂起当前协程
+    auto Result = co_await RequestServerAsync();
+
+    // 请求完成后恢复执行
+    UpdatePlayerData(Result);
+
+    co_return;
+}
+```
+
+等待网络返回的过程中，线程能够继续执行其他工作。
+
+这类具有大量等待过程的业务非常适合协程。
+
+前提是底层网络请求本身支持异步执行。如果 `RequestServerAsync()` 内部仍然进行了同步阻塞，那么协程同样会阻塞当前线程。
+
+---
+
+# 十三、线程安全问题
+
+在游戏客户端开发中，多线程最难处理的问题之一就是线程安全。
+
+## 13.1 数据竞争（Data Race）
+
+假设两个线程同时对一个怪物造成伤害。
+
+```cpp
+int32 HP = 100;
+
+// 线程A
+HP -= 10;
+
+// 线程B
+HP -= 20;
+```
+
+从概念上，可以将减法拆分为：
+
+```cpp
+// 1. 读取数据
+int32 Temp = HP;
+
+// 2. 计算
+Temp = Temp - Damage;
+
+// 3. 写回内存
+HP = Temp;
+```
+
+可能出现下面的交错执行过程。
+
+| 执行顺序 | 线程 A | 线程 B | HP |
+|---|---|---|---:|
+| 1 | 读取 100 | | 100 |
+| 2 | | 读取 100 | 100 |
+| 3 | 计算 90 | | 100 |
+| 4 | | 计算 80 | 100 |
+| 5 | 写入 90 | | 90 |
+| 6 | | 写入 80 | 80 |
+
+期望结果是：
+
+\[
+100-10-20=70
+\]
+
+上述交错执行却可能得到 80。
+
+这是为了便于理解而做的示意。严格按照 C++ 内存模型，这种未同步的非原子并发读写构成数据竞争，行为未定义，不能保证只会出现上述结果。[eel.is](https://eel.is/c%2B%2Bdraft/intro.races?utm_source=chatgpt.com)
+
+---
+
+## 13.2 互斥锁（Mutex）
+
+UE5 可以使用 `FCriticalSection` 和 `FScopeLock`。
+
+```cpp
+// 临界区对象
+FCriticalSection HealthMutex;
+
+// 共享血量
+int32 HP = 100;
+
+void ApplyDamage(int32 Damage)
+{
+    // 加锁
+    FScopeLock Lock(&HealthMutex);
+
+    // 同一时刻只有一个持有该锁的线程
+    // 可以进入这段受保护的逻辑
+    HP -= Damage;
+
+    // 离开作用域自动解锁
+}
+```
+
+涉及同一个共享数据的其他并发访问，也必须遵守相同的同步规则。
+
+### 常见同步工具
+
+| 工具 | 中文名称 | 使用场景 |
+|---|---|---|
+| `FCriticalSection` | 临界区、互斥锁 | 保护共享数据 |
+| `FScopeLock` | 作用域锁 | 自动加锁和解锁 |
+| `FRWLock` | 读写锁 | 读多写少的数据 |
+| `std::atomic` | 原子变量 | 计数器、标志位 |
+| `FEvent` | 同步事件 | 线程间等待和通知 |
+| `TQueue` | 队列 | 使用适当并发模式传递数据 |
+
+---
+
+## 13.3 原子操作（Atomic）
+
+如果只是简单的计数操作，可以考虑原子变量。
+
+```cpp
+#include <atomic>
+
+std::atomic<int32> HP{100};
+
+void ApplyDamage(int32 Damage)
+{
+    // 原子减法
+    HP.fetch_sub(Damage);
+}
+```
+
+原子操作可以保证这个读、改、写操作作为一个不可分割的原子操作完成。
+
+但复杂业务逻辑仍然可能需要其他同步机制。
 
 例如：
 
-```
-Task Test()
+```cpp
+if (HP > 0)
 {
-    std::lock_guard<std::mutex> Lock(Mutex);
+    HP -= Damage;
 
-    // 危险：持有互斥锁时挂起协程
-    co_await WaitEvent();
+    PlayHitAnimation();
+
+    CheckDeath();
 }
 ```
 
-如果协程挂起后，同一个线程中的另一个协程尝试获取该互斥锁，可能阻塞整个线程。
+即使 HP 是原子变量，也没有保证整个逻辑的原子性，更无法让游戏对象和动画接口自动变得线程安全。
 
-原来的协程无法恢复执行，也就无法释放锁，可能造成死锁。
+---
 
-如果协程跨线程恢复，还可能违反普通互斥锁必须由持有它的线程解锁的要求。
+## 13.4 死锁（Deadlock）
 
-通常应该避免持有普通互斥锁跨越 `co_await`，必要时使用协程感知的异步锁。
+两个线程互相等待对方持有的资源，导致无法继续执行。
 
-## **9. 协程可以替代线程池吗？**
+```mermaid
+flowchart LR
+    A["线程 A"] -->|持有| B["锁 1"]
+    B -->|线程 B 等待| C["线程 B"]
+    C -->|持有| D["锁 2"]
+    D -->|线程 A 等待| A
+```
 
-不能。
+例如：
 
-线程池负责复用线程、降低线程创建和销毁的成本，并提供多核执行能力。
+```cpp
+// 线程A
+Lock1.Lock();
+Lock2.Lock();
 
-协程负责挂起、恢复以及异步流程编排。
+// 线程B
+Lock2.Lock();
+Lock1.Lock();
+```
 
-两者通常配合使用。
+当线程 A 拿到锁 1，线程 B 拿到锁 2，之后双方互相等待，就可能形成死锁。
 
-## **10. 协程为什么适合高并发服务器？**
+常见解决方法：
 
-假设有大量网络连接，每个连接都需要等待网络消息。
+- 统一加锁顺序。
+- 减少嵌套锁。
+- 缩小锁的作用范围。
+- 避免持锁等待耗时任务。
+- 优先采用数据快照和消息队列减少共享状态。
 
-如果每个连接都创建一个线程，就可能产生大量线程栈开销和调度开销。
+---
 
-如果采用异步 I/O 与协程，可以使用少量工作线程管理大量连接。
+# 十四、单线程协程是否存在线程安全问题？
 
-当连接没有数据到达时，相关协程挂起；有数据到达时，再恢复执行。
+这是一个非常常见的面试陷阱。
 
-但线程池配合事件循环同样可以实现高并发，协程的额外优势是能以接近同步代码的方式组织异步逻辑。
+如果所有协程都严格运行在同一个线程上，并且没有其他线程访问相关数据，就不会产生由多线程同时访问造成的 C++ 数据竞争。
 
-## **11. 协程、异步和并行有什么区别？**
+但是仍然可能发生**逻辑竞争（Race Condition）**。
 
-|概念|解决的问题|
+例如，角色有 100 点能量，每次技能消耗 80 点。
+
+```cpp
+int32 Energy = 100;
+
+SkillTask CastSkill()
+{
+    // 检查能量是否足够
+    if (Energy >= 80)
+    {
+        // 播放技能前摇，挂起协程
+        co_await WaitSeconds(0.5f);
+
+        // 扣除能量
+        Energy -= 80;
+
+        ReleaseSkill();
+    }
+
+    co_return;
+}
+```
+
+假设连续调用两次该协程。
+
+| 时间 | 协程 A | 协程 B | 能量 |
+|---|---|---|---:|
+| 0s | 检查通过，挂起 | | 100 |
+| 0.1s | | 检查通过，挂起 | 100 |
+| 0.5s | 扣除 80 | | 20 |
+| 0.6s | | 扣除 80 | -60 |
+
+整个过程完全可以发生在同一个游戏线程中。
+
+解决方法之一是在挂起前完成资源预扣。
+
+```cpp
+SkillTask CastSkill()
+{
+    if (Energy < 80)
+    {
+        co_return;
+    }
+
+    // 在挂起前预扣资源
+    Energy -= 80;
+
+    co_await WaitSeconds(0.5f);
+
+    ReleaseSkill();
+
+    co_return;
+}
+```
+
+实际项目还需要处理技能取消、资源返还、死亡、服务器校验等情况。
+
+**协程挂起期间，外部世界依然在发生变化。**
+
+挂起前成立的条件，恢复后可能已经不成立。
+
+这一点在动作游戏技能系统中尤其重要。
+
+---
+
+# 十五、UE5 中的线程体系
+
+结合 UE5 游戏客户端开发，需要重点掌握以下线程。
+
+| 线程 | 中文名称 | 主要职责 | 重要程度 |
+|---|---|---|---|
+| Game Thread | 游戏线程 | Actor、Gameplay、输入、技能逻辑 | ★★★★★ |
+| Render Thread | 渲染线程 | 场景渲染数据处理、组织渲染工作 | ★★★★★ |
+| RHI Thread | 渲染硬件接口线程 | 底层图形 API 命令处理和提交 | ★★★★★ |
+| Worker Thread | 工作线程 | 执行异步任务、并行计算 | ★★★★★ |
+| Async Loading Thread | 异步加载线程 | 资源包异步加载相关工作 | ★★★★★ |
+| Physics Thread | 物理线程 | Chaos 物理模拟相关工作 | ★★★★ |
+| Audio Thread | 音频线程 | 音频逻辑相关工作 | ★★★ |
+
+实际线程布局会受到 UE5 版本、平台和项目配置影响，部分工作也可能由任务系统中的工作线程执行。
+
+```mermaid
+flowchart TD
+    A["Game Thread<br/>游戏线程"]
+
+    A --> B["角色与战斗逻辑"]
+    A --> C["提交异步计算任务"]
+    A --> D["提交渲染数据"]
+    A --> E["发起异步加载"]
+
+    C --> F["Worker Threads<br/>AI、动画、数据计算"]
+    F -->|计算结果| A
+
+    D --> G["Render Thread<br/>渲染线程"]
+    G --> H["RHI Thread<br/>图形接口线程"]
+    H --> I["GPU"]
+
+    E --> J["异步加载系统"]
+    J -->|加载完成通知| A
+```
+
+---
+
+# 十六、UE5 中如何使用多线程？
+
+## 16.1 AsyncTask
+
+常见用法是将计算任务提交给工作线程，然后将计算结果提交回游戏线程。
+
+```cpp
+#include "Async/Async.h"
+
+void AMyCharacter::CalculateAsync()
+{
+    // 游戏线程中先获取数据快照
+    const FVector StartPosition = GetActorLocation();
+
+    // 使用弱引用，避免异步执行期间角色已经销毁
+    TWeakObjectPtr<AMyCharacter> WeakThis(this);
+
+    // 提交到工作线程
+    AsyncTask(
+        ENamedThreads::AnyBackgroundThreadNormalTask,
+        [WeakThis, StartPosition]()
+        {
+            // 工作线程中只处理独立的数值数据
+            const FVector Result =
+                StartPosition + FVector(100, 0, 0);
+
+            // 将结果提交回游戏线程
+            AsyncTask(
+                ENamedThreads::GameThread,
+                [WeakThis, Result]()
+                {
+                    // 检查角色是否仍然有效
+                    if (AMyCharacter* Character = WeakThis.Get())
+                    {
+                        Character->SetActorLocation(Result);
+                    }
+                }
+            );
+        }
+    );
+}
+```
+
+这里的计算非常简单，仅用于展示线程切换流程。实际开发中没有必要为一次简单的向量加法创建异步任务，还需要防止旧的异步结果覆盖角色的新位置。
+
+### 为什么需要切回游戏线程？
+
+因为 UE5 中大量 Gameplay 接口和 UObject 操作具有游戏线程访问要求。
+
+例如，通常应在游戏线程执行：
+
+```cpp
+SetActorLocation();
+
+SpawnActor();
+
+Destroy();
+
+PlayAnimMontage();
+
+ApplyDamage();
+```
+
+随意在工作线程访问 Actor、组件及其可变数据，可能导致：
+
+- 数据竞争
+- UObject 生命周期问题
+- 访问已经销毁的对象
+- 游戏线程断言
+- 偶发崩溃
+
+Epic 的多线程渲染文档也通过跨线程访问 Actor 数据的例子说明了此类风险。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/threaded-rendering-in-unreal-engine?utm_source=chatgpt.com)
+
+推荐工作流程：
+
+**游戏线程采集数据快照 → 工作线程计算 → 游戏线程校验并应用结果。**
+
+---
+
+## 16.2 UE::Tasks
+
+UE5 提供的任务系统。
+
+```cpp
+#include "Tasks/Task.h"
+
+void StartCalculation()
+{
+    UE::Tasks::FTask Task = UE::Tasks::Launch(
+        UE_SOURCE_LOCATION,
+        []()
+        {
+            // 执行独立的计算任务
+            CalculateAIData();
+        }
+    );
+}
+```
+
+带有返回值的任务：
+
+```cpp
+UE::Tasks::TTask<int32> Task =
+    UE::Tasks::Launch(
+        UE_SOURCE_LOCATION,
+        []()
+        {
+            int32 Result = 0;
+
+            for (int32 i = 0; i < 10000; ++i)
+            {
+                Result += i;
+            }
+
+            return Result;
+        }
+    );
+```
+
+任务系统还支持：
+
+- 任务依赖（Prerequisites）
+- 任务优先级（Priority）
+- 嵌套任务（Nested Tasks）
+- 任务完成事件
+- 返回值管理
+
+例如，一个怪物 AI 系统可以拆分为：
+
+```mermaid
+flowchart TD
+    A["采集怪物与玩家数据"]
+
+    A --> B["计算目标距离"]
+    A --> C["计算威胁值"]
+    A --> D["计算攻击方向"]
+
+    B --> E["选择最优攻击目标"]
+    C --> E
+    D --> E
+
+    E --> F["游戏线程应用决策"]
+```
+
+这些任务可以根据依赖关系进行调度。
+
+需要注意，如果提交异步任务后立即调用等待接口，游戏线程依然可能因等待任务完成而延迟，失去大量并行收益。
+
+---
+
+## 16.3 ParallelFor
+
+适合处理大量彼此独立、计算过程相似的数据。
+
+例如计算 10000 个怪物和玩家之间的距离。
+
+```cpp
+#include "Async/ParallelFor.h"
+
+void CalculateDistances(
+    const TArray<FVector>& MonsterPositions,
+    const FVector& PlayerPosition,
+    TArray<double>& OutDistances)
+{
+    const int32 Count = MonsterPositions.Num();
+
+    // 提前分配结果数组
+    OutDistances.SetNumUninitialized(Count);
+
+    ParallelFor(Count, [&](int32 Index)
+    {
+        // 不同任务只写入各自负责的下标
+        OutDistances[Index] =
+            FVector::DistSquared(
+                MonsterPositions[Index],
+                PlayerPosition
+            );
+    });
+}
+```
+
+注意事项：
+
+- 输入数据在并行计算期间不能被其他代码修改。
+- 提前分配好输出数组。
+- 避免多个线程同时调用 `TArray::Add()`。
+- 每个任务尽量写入独立的内存区域。
+- 避免直接在循环中读取可变 Actor 数据。
+
+**普通 `ParallelFor` 会在返回前完成所有迭代，因此它属于并行计算接口，调用者仍然需要等待整体计算完成。**
+
+这是面试中很容易被追问的知识点。
+
+---
+
+## 16.4 UE5 常用多线程方案对比
+
+| 方案 | 用途 | 典型应用 |
+|---|---|---|
+| `AsyncTask` | 提交任务到指定类型的线程 | 切回游戏线程 |
+| `Async` | 异步执行并返回 Future | 获取异步计算结果 |
+| `UE::Tasks` | 任务调度与依赖管理 | 大型并行计算 |
+| `ParallelFor` | 并行遍历数据 | 大规模怪物、数学计算 |
+| `FRunnable` | 自定义线程执行逻辑 | 长期运行的专用工作 |
+| `FRunnableThread` | 创建和管理线程 | 自定义后台线程 |
+| `FQueuedThreadPool` | 线程池 | 管理可排队工作任务 |
+
+---
+
+# 十七、UE5 中如何实现类似协程的功能？
+
+UE5 中有多种机制可以实现跨帧等待和异步流程。
+
+| 机制 | 中文名称 | 是否等同于 C++20 协程 |
+|---|---|---|
+| TimerManager | 定时器管理器 | 否 |
+| 蓝图 Delay | 延迟节点 | 否 |
+| Latent Action | 潜在动作、延迟执行动作 | 否 |
+| GAS AbilityTask | 技能异步任务 | 否 |
+| C++20 Coroutine | C++ 原生协程机制 | 是 |
+| 第三方协程框架 | 封装协程调度和等待 | 取决于实现 |
+
+它们在业务层都能实现一定程度的暂停、等待和后续执行。
+
+---
+
+## 17.1 TimerManager（定时器）
+
+例如 0.5 秒后造成伤害。
+
+```cpp
+// 成员变量
+FTimerHandle AttackTimerHandle;
+```
+
+```cpp
+void AMyCharacter::StartAttack()
+{
+    // 播放攻击动画
+    PlayAttackAnimation();
+
+    // 0.5秒后执行攻击判定
+    GetWorldTimerManager().SetTimer(
+        AttackTimerHandle,
+        this,
+        &AMyCharacter::CheckAttackHit,
+        0.5f,
+        false // 不循环
+    );
+}
+
+void AMyCharacter::CheckAttackHit()
+{
+    // 执行攻击检测
+    PerformAttackTrace();
+}
+```
+
+取消定时器：
+
+```cpp
+GetWorldTimerManager().ClearTimer(
+    AttackTimerHandle
+);
+```
+
+其基本原理是保存定时器信息，在游戏世界推进时检查到期条件，之后调用对应的函数。
+
+Gameplay Timer 的管理接口具有游戏线程要求。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/gameplay-timers-in-unreal-engine?utm_source=chatgpt.com)
+
+定时器不会为每一个等待操作创建独立的操作系统线程。
+
+---
+
+## 17.2 蓝图 Delay 的底层原理
+
+蓝图中的：
+
+```text
+Event BeginPlay
+    → Delay(2.0)
+    → Print String
+```
+
+其底层涉及：
+
+- `FLatentActionManager`
+- `FPendingLatentAction`
+- `FDelayAction`
+- `FLatentActionInfo`
+
+`FDelayAction` 继承自 `FPendingLatentAction`，负责倒计时，并在剩余时间耗尽时触发后续执行。[Epic Developer Community](https://dev.epicgames.com/documentation/en-us/unreal-engine/API/Runtime/Engine/FDelayAction?utm_source=chatgpt.com)
+
+可以近似理解为以下代码：
+
+```cpp
+// 简化原理代码
+class FDelayAction : public FPendingLatentAction
+{
+public:
+
+    // 剩余等待时间
+    float TimeRemaining;
+
+    virtual void UpdateOperation(
+        FLatentResponse& Response) override
+    {
+        // 减去经过的游戏时间
+        TimeRemaining -= Response.ElapsedTime();
+
+        // 到达目标时间后完成等待，
+        // 并触发蓝图后续执行引脚
+        Response.FinishAndTriggerIf(
+            TimeRemaining <= 0.0f,
+            ExecutionFunction,
+            OutputLink,
+            CallbackTarget
+        );
+    }
+};
+```
+
+流程如下：
+
+```mermaid
+flowchart TD
+    A["蓝图执行到 Delay"]
+
+    A --> B["创建或查找 FDelayAction"]
+    B --> C["交给 LatentActionManager 管理"]
+    C --> D["当前蓝图执行流程暂停"]
+
+    D --> E["后续帧更新剩余时间"]
+    E --> F{"剩余时间是否小于等于0？"}
+
+    F -->|否| E
+    F -->|是| G["触发蓝图后续执行引脚"]
+    G --> H["移除已完成动作"]
+```
+
+所以蓝图 Delay：
+
+- 不需要创建新线程。
+- 不需要让游戏线程休眠。
+- 可以跨帧等待。
+- 通过 Latent Action 机制继续执行后续逻辑。
+- 具有类似协程的使用效果。
+
+---
+
+## 17.3 GAS 中的 AbilityTask
+
+在 UE5 动作游戏开发中，这是非常值得掌握的内容。
+
+例如一个技能需要：
+
+1. 等待角色蓄力。
+2. 等待玩家松开按键。
+3. 等待攻击动画事件。
+4. 等待攻击动作结束。
+5. 结束技能。
+
+GAS 提供了大量 AbilityTask。
+
+| AbilityTask | 作用 |
 |---|---|
-|Coroutine（协程）|如何暂停和恢复执行|
-|Asynchronous（异步）|如何发起操作而不必同步等待其完成|
-|Concurrency（并发）|如何让多个任务在同一时间段推进|
-|Parallelism（并行）|如何让多个任务同时执行|
-|Thread（线程）|使用什么系统执行单元运行代码|
+| `WaitDelay` | 等待指定时间 |
+| `WaitInputPress` | 等待按键按下 |
+| `WaitInputRelease` | 等待按键松开 |
+| `WaitGameplayEvent` | 等待 Gameplay 事件 |
+| `WaitGameplayTagAdded` | 等待 Tag 添加 |
+| `WaitGameplayTagRemoved` | 等待 Tag 移除 |
+| `PlayMontageAndWait` | 播放蒙太奇并等待相关结束事件 |
+| `WaitTargetData` | 等待目标数据 |
 
-它们不是同一层面的概念。
+例如：
 
-异步不一定需要多线程，协程也不一定是异步的，而多线程也可以执行同步阻塞操作。
+```cpp
+#include "Abilities/Tasks/AbilityTask_WaitDelay.h"
 
-## **12. 协程会不会造成内存泄漏？**
+void UGA_Attack::StartCharge()
+{
+    // 创建等待任务
+    UAbilityTask_WaitDelay* Task =
+        UAbilityTask_WaitDelay::WaitDelay(
+            this,
+            0.5f
+        );
 
-会。
+    // 注册等待完成回调
+    Task->OnFinish.AddDynamic(
+        this,
+        &UGA_Attack::OnChargeFinished
+    );
 
-常见原因：
+    // 激活任务
+    Task->ReadyForActivation();
+}
 
-- 创建协程帧后没有正确销毁。
-- 协程永久挂起且没有取消机制。
-- 协程和回调之间形成循环引用。
-- 协程等待的事件永远没有触发。
-- 技能取消或关卡销毁后，没有清理相关协程。
+// 对应声明需要标记 UFUNCTION()
+void UGA_Attack::OnChargeFinished()
+{
+    // 蓄力完成
+    ReleaseAttack();
+}
+```
 
-对于 C++20，还需要特别注意协程参数、引用捕获以及对象生命周期。
+Epic 对 `WaitDelay` 的定义也是等待指定时间，功能上与普通 Delay 节点相同。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/API/Plugins/GameplayAbilities/Abilities/Tasks/UAbilityTask_WaitDelay/WaitDelay?application_version=5.5\&utm_source=chatgpt.com)
 
-## **13. C++20 的** `co_await` **会自动创建线程吗？**
+AbilityTask 通常通过任务对象、委托、事件及生命周期管理实现异步流程。
 
-不会。
+它与 `UE::Tasks` 虽然都包含 Task 这个单词，但是用途有明显区别。
 
-`co_await` 只定义等待与挂起恢复机制。
-
-是否创建线程、是否在后台线程执行、是否切换到游戏线程，全部取决于 Awaiter 和协程调度器的具体实现。
-
-甚至当等待对象已经就绪时，`co_await` 都不一定会发生挂起。
-
-## **14. UE 中为什么不为每个技能创建一个线程？**
-
-因为技能流程通常是跨帧等待型任务，而不是需要独立线程长期执行的 CPU 密集型任务。
-
-每个技能创建线程会增加线程创建、调度、同步和对象生命周期管理的成本，还容易引发 UObject 线程安全问题。
-
-在 GAS 中，更常见的是使用 AbilityTask、GameplayEvent、动画通知和定时器等机制管理技能流程。
-
-## **15. 如何保证异步技能任务在技能取消后不再执行？**
-
-在动作游戏中，这是非常重要的工程问题。
-
-例如角色正在释放技能，等待 0.5 秒后造成伤害，但等待期间角色死亡或者技能被打断。
-
-如果异步任务没有取消机制，就可能导致技能已经结束，却仍然执行攻击判定。
-
-常用方案包括 Cancellation Token（取消令牌）、技能实例 ID、弱引用、生命周期绑定、主动取消等待任务以及恢复执行前重新校验技能状态。
-
-在 GAS 中，还应正确管理 AbilityTask 的生命周期，并在任务结束时清理相关委托、定时器和回调。
-
-# **十一、核心知识总结**
-
-|核心概念|必须掌握的知识点|
+| Gameplay AbilityTask | UE::Tasks |
 |---|---|
-|线程|操作系统调度、线程栈、抢占式调度|
-|协程|主动挂起、状态保存、恢复执行|
-|上下文切换|寄存器、栈指针、程序计数器|
-|有栈协程|独立调用栈、用户态上下文切换|
-|无栈协程|状态机、Coroutine Frame|
-|C++20 协程|Promise、Handle、Awaiter|
-|多线程安全|Mutex、Atomic、数据竞争、死锁|
-|协程安全|跨挂起点竞态、生命周期、任务取消|
-|UE 多线程|FRunnable、UE Tasks、AsyncTask|
-|UE 跨帧逻辑|Timer、Latent Action、AbilityTask|
+| 技能流程管理 | CPU 任务调度 |
+| 等待输入、动画、Tag 等 | 并行计算、任务依赖 |
+| 通常与技能生命周期绑定 | 与计算任务生命周期相关 |
+| 通常在游戏线程处理 Gameplay 事件 | 可以使用工作线程 |
+| 强调异步业务流程 | 强调异步和并行执行 |
 
-对于 UE 游戏客户端面试，最需要理解的是下面这三句话：
+---
 
-**线程解决的是如何利用 CPU 执行任务，尤其是利用多核 CPU 进行并行计算。**
+# 十八、动作游戏中线程和协程如何结合？
 
-**协程解决的是如何暂停和恢复任务，以较低的成本管理等待和异步执行流程。**
+以鸣潮类动作游戏的战斗系统为例，以下是一种可行的工程设计。
 
-**线程用于计算并行化，协程用于异步流程编排，两者配合使用，而不是互相替代。**
+假设角色释放一个大范围技能，需要执行：
+
+- 播放技能动画
+- 等待攻击窗口
+- 计算范围内的敌人
+- 计算目标距离和夹角
+- 进行碰撞检测
+- 造成伤害
+- 播放受击动画
+- 等待技能结束
+
+可以将不同类型的任务分配给适合的机制。
+
+| 功能 | 推荐方案 |
+|---|---|
+| 技能生命周期 | GAS Ability |
+| 等待技能输入 | AbilityTask |
+| 等待攻击窗口 | AnimNotify 或战斗时间轴事件 |
+| 大量目标距离计算 | Worker Thread / ParallelFor |
+| 大量目标夹角计算 | UE::Tasks |
+| 碰撞查询 | 游戏线程或引擎支持的异步查询 |
+| 最终伤害结算 | 权威 Gameplay 逻辑 |
+| 播放技能特效 | 游戏线程提交相关操作 |
+| 等待动作结束 | AbilityTask |
+| 技能取消 | GAS 生命周期管理 |
+
+```mermaid
+sequenceDiagram
+    participant G as 游戏线程
+    participant A as GAS技能流程
+    participant W as 工作线程
+
+    G->>A: 激活技能
+    A->>G: 播放技能动画
+    A->>A: 等待攻击窗口
+
+    G->>G: 更新其他角色和游戏逻辑
+
+    G->>A: 收到攻击事件
+    A->>G: 获取候选目标数据快照
+    G->>W: 提交批量目标计算
+
+    W->>W: 距离、角度、优先级计算
+
+    W-->>G: 返回计算结果
+    G->>G: 校验目标与技能状态
+    G->>G: 命中确认与伤害结算
+
+    G->>A: 通知攻击完成
+    A->>A: 等待收招结束
+    A-->>G: EndAbility
+```
+
+实际项目需要保证后台任务及时完成。对于必须在当前攻击窗口完成的判定，需要设计明确的完成期限，必要时在游戏线程直接计算或使用有完成屏障的并行方案。
+
+另外，攻击判定窗口通常应与动画事件或明确的战斗时间轴关联，避免直接写死等待 0.5 秒，否则动画变速、受击打断、卡肉等情况可能导致技能表现与判定错位。
+
+---
+
+# 十九、线程和协程高频面试题及答案
+
+## 1. 线程和协程有什么区别？★★★★★
+
+**参考回答：**
+
+线程是操作系统进行 CPU 调度的基本单位，拥有独立的调用栈和执行上下文，通常采用抢占式调度，可以借助多个 CPU 核心实现真正的并行计算。
+
+协程是一种支持暂停和恢复的执行机制，通常采用协作式调度。以 C++20 为例，编译器会将协程转换为状态机，通过协程帧保存恢复位置和跨挂起点存活的局部变量。
+
+线程适合进行并行计算，协程适合处理异步等待和跨帧业务流程，两者可以结合使用。
+
+---
+
+## 2. 协程为什么比线程轻量？★★★★★
+
+主要有四个原因：
+
+1. 同线程协程切换通常不需要操作系统介入调度。
+2. 无栈协程不需要独立的完整线程调用栈。
+3. 只需要保存恢复执行所需的状态。
+4. 创建和销毁通常比操作系统线程更加简单。
+
+具体性能取决于协程实现、内存分配策略和调度方式。
+
+---
+
+## 3. 协程能否利用多核 CPU？★★★★★
+
+可以，但需要底层存在多个线程。
+
+假设 1000 个协程全部运行在同一个游戏线程上，那么同一时刻只能有一个协程在该线程上执行。
+
+如果协程调度器将不同协程分配给多个工作线程，就可以实现多核并行。
+
+协程本身不会自动创建新的 CPU 执行资源。
+
+---
+
+## 4. 协程是否一定运行在主线程？★★★★★
+
+不一定。
+
+取决于协程的调度器和恢复机制。
+
+例如：
+
+```cpp
+// 自定义协程框架示意
+
+co_await SwitchToWorkerThread();
+
+// 在工作线程计算
+CalculateData();
+
+co_await SwitchToGameThread();
+
+// 回到游戏线程操作角色
+UpdateCharacter();
+```
+
+C++20 协程允许在符合相关线程和同步要求的情况下，由不同线程恢复。
+
+因此不能默认 `co_await` 之后一定回到原来的线程。
+
+---
+
+## 5. 协程为什么不会阻塞主线程？★★★★★
+
+因为采用非阻塞等待时，协程在挂起点保存执行状态，然后将执行权交还给调用者或调度器。
+
+游戏线程可以继续执行其他逻辑，等待条件满足后再恢复协程。
+
+但是如果协程中执行了大量计算、同步文件读取、`Sleep()` 或长时间等待锁，仍然可能阻塞游戏线程。
+
+---
+
+## 6. 协程中的局部变量保存在哪里？★★★★★
+
+对于 C++20 无栈协程，跨挂起点仍然需要使用的局部变量通常保存在协程帧中。
+
+协程帧通常通过动态内存分配获得，也可能由编译器优化掉独立的内存分配。
+
+不需要跨挂起点存活的变量，仍然可以使用寄存器或当前线程的普通调用栈。
+
+还需要注意，协程保存引用参数时，并不会自动延长被引用对象的生命周期。
+
+---
+
+## 7. 协程和异步有什么区别？★★★★★
+
+异步（Asynchronous）描述的是任务发起与任务完成之间的执行关系。
+
+协程描述的是程序如何暂停和恢复执行。
+
+异步可以通过多种方式实现：
+
+- 回调函数
+- Future / Promise
+- 委托
+- 事件
+- 协程
+- 消息队列
+
+协程是一种组织异步代码的手段，也可以用于生成器等与异步 IO 无关的场景。
+
+---
+
+## 8. Sleep 和协程 Wait 有什么区别？★★★★★
+
+| 对比项 | Sleep | 非阻塞协程 Wait |
+|---|---|---|
+| 暂停对象 | 当前线程 | 当前协程 |
+| 当前线程能否处理其他任务 | 不能 | 可以 |
+| 是否保存执行状态 | 线程上下文 | 协程状态 |
+| 是否适合游戏线程等待 | 通常不适合 | 适合 |
+| 是否自动创建新线程 | 否 | 否 |
+
+---
+
+## 9. 为什么不能为每个怪物创建一个线程？★★★★★
+
+因为操作系统线程的创建、销毁、独立栈、上下文切换和调度都有开销。
+
+当线程数量远超 CPU 核心的有效并行处理能力时，可能出现严重的调度竞争和缓存失效问题。
+
+更合理的方式是：
+
+- 使用线程池。
+- 对怪物进行分组。
+- 使用 `ParallelFor` 批量计算。
+- 使用 `UE::Tasks` 管理任务依赖。
+- 根据距离和重要性降低 AI 更新频率。
+- 对非紧急逻辑采用分帧处理。
+
+---
+
+## 10. UE5 中能否在工作线程直接操作 UObject？★★★★★
+
+通常不能随意操作。
+
+大量 UObject、Actor 和 Gameplay 接口具有游戏线程访问要求，直接跨线程操作可能产生数据竞争和生命周期问题。
+
+推荐使用以下流程：
+
+1. 游戏线程提取所需数据。
+2. 工作线程处理独立数据。
+3. 将计算结果提交回游戏线程。
+4. 检查对象有效性和数据版本。
+5. 应用计算结果。
+
+只有明确支持线程安全的引擎接口和数据结构，才能按照其约定在工作线程访问。
+
+---
+
+## 11. 协程暂停期间对象被销毁怎么办？★★★★★
+
+例如角色释放技能：
+
+```cpp
+co_await WaitSeconds(2.0f);
+
+// 两秒后角色可能已经死亡或被销毁
+Character->ApplyDamage();
+```
+
+需要考虑：
+
+- 使用弱引用跟踪对象。
+- 在协程恢复后检查对象有效性。
+- 在对象销毁时取消相关等待。
+- 将协程生命周期与技能生命周期绑定。
+- 防止过期协程继续操作新一轮技能。
+- 防止协程帧销毁后仍被定时器恢复。
+
+在 UE5 中，通常还需要正确处理 `EndPlay`、`EndAbility` 和技能取消等生命周期事件。
+
+---
+
+## 12. 多线程一定比单线程快吗？★★★★★
+
+不一定。
+
+多线程存在额外成本：
+
+- 任务创建
+- 任务分发
+- 线程同步
+- 锁竞争
+- 上下文切换
+- Cache Miss（缓存未命中）
+- False Sharing（伪共享）
+- 等待其他任务完成
+
+如果一个任务本身只需要极少的计算时间，提交任务和同步结果的成本可能超过并行计算带来的收益。
+
+实际项目应使用 Unreal Insights 分析 Game Thread、Worker Thread 的执行时间、任务依赖和等待情况，再决定是否进行并行化。
+
+---
+
+# 二十、最终总结
+
+对于 UE5 动作游戏客户端开发，建议重点记住以下内容。
+
+| 遇到的问题 | 优先考虑的技术 |
+|---|---|
+| 需要同时利用多个 CPU 核心 | 多线程 |
+| 需要管理大量计算任务 | 线程池、UE::Tasks |
+| 需要并行遍历大量数据 | ParallelFor |
+| 需要等待 0.5 秒 | TimerManager、协程 |
+| 需要等待玩家输入 | AbilityTask、事件 |
+| 需要等待动画结束 | Montage 委托、AbilityTask |
+| 需要组织复杂跨帧技能流程 | 协程、GAS、状态机 |
+| 需要减少单帧计算压力 | 分帧处理、并行计算 |
+| 需要等待网络返回 | 异步 IO、协程 |
+| 需要长期运行独立服务 | 专用线程、FRunnable |
+| 需要保证共享数据安全 | 锁、原子操作、数据隔离 |
+
+**最后用四句话概括：**
+
+- **线程解决的是代码由谁执行，以及如何利用 CPU 并行计算的问题。**
+- **协程解决的是代码如何暂停、等待和恢复执行的问题。**
+- **线程池解决的是如何复用线程、控制并发数量的问题。**
+- **任务系统解决的是如何拆分、调度任务以及管理任务依赖的问题。**
+
+在大型 UE5 动作游戏中，通常会将这几种技术结合使用，通过多线程提高计算吞吐量，通过协程或类似机制管理战斗流程，再通过任务系统统一调度计算工作。
