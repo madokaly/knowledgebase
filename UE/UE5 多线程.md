@@ -1,492 +1,1023 @@
-# **UE5 多线程机制详解（底层原理 + C++ 实战 + 高频面试题）**
+# UE5 多线程详解（原理、底层架构、C++ 实战、性能优化、面试题）
 
-在 UE5 中，多线程不仅仅是创建一个子线程执行任务，而是一套涉及**线程管理、任务调度、线程同步、异步加载、并行渲染、动画求值、物理模拟和内存管理**的完整体系。
+在 UE5 中，多线程是游戏性能优化非常核心的一部分，尤其是《鸣潮》这类大型开放世界动作游戏，涉及大量角色、怪物 AI、骨骼动画、物理碰撞、技能计算、资源加载以及场景渲染。
 
-以鸣潮类大型商业动作游戏客户端开发为背景，多线程主要用于降低游戏主线程压力、充分利用 CPU 多核性能，以及减少资源加载和复杂计算导致的掉帧。
+如果全部放在游戏主线程中执行，很容易造成帧率下降、战斗卡顿、加载卡顿等问题。
 
-下面以 UE5 为主进行讲解，兼顾 UE4 中仍然大量使用的多线程接口。不同 UE5 小版本的底层调度实现会有所差异，源码调用链主要展示核心流程。
+下面以 **UE5 中高级游戏客户端开发、动作游戏战斗开发以及技术面试** 为背景，从基础原理一直讲到底层实现。
 
-# **一、UE 多线程整体架构**
+---
 
-## **1. UE 中有哪些线程？**
+# 一、UE5 多线程核心知识点
 
-<img width="739" height="793" alt="image" src="https://github.com/user-attachments/assets/68df1eb1-10da-48a9-9737-05d00d2c2d23" />
+建议优先掌握以下内容。
 
-|线程名称|中文名称|主要职责|
+| 知识点 | 中文解释 | 面试重要程度 |
 |---|---|---|
-|Game Thread（GT）|游戏主线程|Actor、Tick、蓝图、战斗逻辑|
-|Render Thread（RT）|渲染线程|场景渲染准备、渲染指令生成|
-|RHI Thread|渲染硬件接口线程|执行、转换及提交底层渲染指令|
-|Worker Thread|工作线程|执行任务系统分配的任务|
-|Async Loading Thread|异步加载线程|资产加载、反序列化等|
-|Physics Thread / Tasks|物理线程或任务|Chaos 物理模拟|
-|Audio Thread|音频线程|音频逻辑处理|
-|Audio Render Thread|音频渲染线程|音频混合和输出|
-|IO Thread|输入输出线程|文件读取、IO 请求处理|
-|Custom Thread|自定义线程|项目自定义后台工作|
+| Game Thread | 游戏主线程 | ★★★★★ |
+| Render Thread | 渲染线程 | ★★★★★ |
+| RHI Thread | 渲染硬件接口线程 | ★★★★★ |
+| Worker Thread | 工作线程 | ★★★★★ |
+| TaskGraph | 任务图系统 | ★★★★★ |
+| UE::Tasks | UE5 新任务系统 | ★★★★★ |
+| AsyncTask | 异步任务与线程切换 | ★★★★★ |
+| Async | 异步执行与结果获取 | ★★★★★ |
+| ParallelFor | 并行循环 | ★★★★★ |
+| FRunnable | 自定义线程 | ★★★★ |
+| Thread Pool | 线程池 | ★★★★★ |
+| Mutex | 互斥锁 | ★★★★★ |
+| Atomic | 原子操作 | ★★★★★ |
+| Deadlock | 死锁 | ★★★★★ |
+| Race Condition | 竞态条件 | ★★★★★ |
+| UObject 线程安全 | UObject 生命周期与并发访问 | ★★★★★ |
+| 异步资源加载 | AssetManager、StreamableManager | ★★★★★ |
+| 动画多线程 | 动画更新与骨骼求值 | ★★★★★ |
+| Unreal Insights | 多线程性能分析 | ★★★★★ |
+| False Sharing | 伪共享 | ★★★★ |
 
-需要注意，以上是职责划分，并不代表 UE 在所有平台上都会为每一种职责创建一个独立的操作系统线程。
+其中最重要的是理解三个问题。
 
-# **二、多线程基础概念**
+- **哪些工作可以放到其他线程执行？**
+- **多个线程之间如何安全地传递数据？**
+- **如何避免主线程等待其他线程，从而真正提升性能？**
 
-## **1. 进程、线程、任务的区别**
+---
 
-|概念|英文|解释|
-|---|---|---|
-|进程|Process|操作系统资源分配的基本单位|
-|线程|Thread|操作系统调度执行的基本单位|
-|任务|Task|一段等待执行的工作逻辑|
-|线程池|Thread Pool|一组可重复利用的线程|
-|调度器|Scheduler|决定任务由哪个工作线程执行|
-|上下文切换|Context Switch|CPU 保存当前线程状态并切换到其他线程|
+# 二、为什么游戏需要多线程？
 
-UE Tasks 中的一个 Task 并不等于一个 Thread。
+## 2.1 单线程执行的问题
 
-例如创建 1000 个任务，不代表 UE 会创建 1000 个线程。
+假设一款动作游戏，每帧需要执行以下逻辑。
 
-<img width="737" height="445" alt="image" src="https://github.com/user-attachments/assets/2a2f0e85-9459-462b-abe0-3b2ab887951e" />
+| 游戏模块 | 假设耗时 |
+|---|---:|
+| 玩家输入处理 | 0.5 ms |
+| 角色移动 | 1.5 ms |
+| 怪物 AI | 4 ms |
+| 技能与战斗计算 | 3 ms |
+| 骨骼动画 | 5 ms |
+| 物理计算 | 3 ms |
+| 渲染准备 | 6 ms |
+| 合计 | 23 ms |
 
-这样可以避免频繁创建、销毁线程，以及过多的线程上下文切换。
+假设这些工作全部串行执行，并且没有其他瓶颈。
 
-## **2. 并发、并行、异步的区别**
+那么帧率为：
 
-|概念|含义|
-|---|---|
-|并发（Concurrency）|多个任务在同一时间段内交替或同时推进|
-|并行（Parallelism）|多个任务在同一时刻真正执行|
-|异步（Asynchronous）|提交任务后，不必阻塞等待任务完成|
-|同步（Synchronous）|当前操作需要等待相关操作完成才能继续|
+\[
+FPS=\frac{1000}{23}\approx43.48
+\]
 
-<img width="735" height="455" alt="image" src="https://github.com/user-attachments/assets/0ac68c9f-9285-4edd-b2f1-6363b93ee9fc" />
+想达到不同帧率，每帧能够使用的时间为：
 
-异步不一定是多线程。例如 UE 将一个任务提交给 Game Thread，在之后的调度时机执行，也属于异步执行，但并没有真正并行计算。
+| 目标帧率 | 每帧时间预算 |
+|---|---:|
+| 30 FPS | 33.33 ms |
+| 60 FPS | 16.67 ms |
+| 90 FPS | 11.11 ms |
+| 120 FPS | 8.33 ms |
+| 144 FPS | 6.94 ms |
 
-# **三、UE 核心线程详解**
+如果目标是 60 FPS，23 ms 显然已经超出预算。
 
-## **1. Game Thread（游戏主线程）**
+---
 
-Game Thread 是游戏客户端开发最常接触的线程。
+## 2.2 多线程如何优化？
 
-主要负责：
-
-- Actor、Component 的生命周期。
-- Actor Tick、Component Tick。
-- 蓝图逻辑执行。
-- 玩家输入、角色移动和常规战斗逻辑。
-- GAS 技能激活、GameplayEffect、属性修改。
-- 常规网络 RPC、属性复制和游戏状态更新。
-- UObject、World 等对象的常规管理。
-- UMG UI 更新。
-
-### **Game Thread 源码调用链**
-
-```
-GuardedMain()
-    └── FEngineLoop::Tick()
-            └── GEngine->Tick()
-                    └── UGameEngine::Tick()
-                            └── UWorld::Tick()
-                                    ├── TickGroup 调度
-                                    ├── Actor Tick
-                                    ├── Component Tick
-                                    ├── TimerManager
-                                    ├── 网络处理
-                                    └── 其他世界逻辑
-```
-
-以上是简化的调用关系，并非严格的逐行执行顺序。
-
-相关源码：
-
-```
-Runtime/Launch/Private/LaunchEngineLoop.cpp
-Runtime/Engine/Private/GameEngine.cpp
-Runtime/Engine/Private/LevelTick.cpp
-Runtime/Engine/Private/TickTaskManager.cpp
-```
-
-### **如何判断当前是否处于 Game Thread？**
-
-```
-if (IsInGameThread())
-{
-    UE_LOG(LogTemp, Log, TEXT("当前是游戏主线程"));
-}
-```
-
-也可以使用：
-
-```
-check(IsInGameThread());
-```
-
-用于约束某个方法必须在主线程执行。
+可以将相互独立的计算分配给不同的 CPU 核心。
 
 例如：
 
+```mermaid
+flowchart TD
+    A["游戏主线程收集数据"] --> B["工作线程 1<br/>怪物 AI 计算"]
+    A --> C["工作线程 2<br/>骨骼动画计算"]
+    A --> D["工作线程 3<br/>战斗目标筛选"]
+    A --> E["游戏主线程<br/>其他游戏逻辑"]
+    B --> F["汇总计算结果"]
+    C --> F
+    D --> F
+    E --> F
+    F --> G["应用结果并继续执行"]
 ```
-void AMyCharacter::ApplyDamage(float Damage)
-{
-    // 保证角色属性只能在游戏主线程修改
-    check(IsInGameThread());
 
-    Health -= Damage;
+假设存在三个独立任务。
+
+- AI 计算 4 ms
+- 动画计算 5 ms
+- 战斗计算 3 ms
+
+串行执行需要：
+
+\[
+T_{串行}=4+5+3=12ms
+\]
+
+理想并行执行需要：
+
+\[
+T_{并行}=\max(4,5,3)=5ms
+\]
+
+实际执行还需要考虑任务创建、线程调度、数据复制、线程同步以及 CPU 资源竞争。
+
+因此不一定能达到理论上的 5 ms。
+
+---
+
+## 2.3 多线程、并发、并行、异步的区别
+
+这是非常常见的面试基础题。
+
+| 名词 | 英文 | 含义 |
+|---|---|---|
+| 多线程 | Multithreading | 程序中存在多个执行线程 |
+| 并发 | Concurrency | 多个任务在一段时间内交替或同时推进 |
+| 并行 | Parallelism | 多个任务在同一时刻真正同时执行 |
+| 异步 | Asynchronous | 发起工作后，调用方可以继续执行其他逻辑 |
+| 同步 | Synchronous | 调用方需要在当前流程中获得执行结果 |
+| 阻塞 | Blocking | 当前执行线程等待某个条件满足 |
+
+### 多线程就一定是并行吗？
+
+不一定。
+
+假设 CPU 只有一个核心，它也可以运行多个线程。
+
+操作系统通过时间片轮转，在不同线程之间不断切换执行。
+
+这种情况下存在并发，但没有真正的多核并行。
+
+### 异步就一定是多线程吗？
+
+也不一定。
+
+例如：
+
+```cpp
+GetWorldTimerManager().SetTimer(
+    TimerHandle,
+    this,
+    &AMyCharacter::ExecuteSkill,
+    1.0f,
+    false
+);
+```
+
+这个函数会延迟 1 秒执行。
+
+它具备异步延迟执行的效果，但回调通常仍然在游戏主线程中执行。
+
+同理，蓝图中的 `Delay` 节点也不会因此创建一个新的操作系统线程。
+
+**异步描述任务的执行和结果获取方式，多线程描述程序的执行资源。**
+
+---
+
+# 三、UE5 整体线程架构
+
+这是 UE5 多线程中最重要的一张架构图。
+
+```mermaid
+flowchart TD
+    A["UE5 引擎"] --> B["Game Thread<br/>游戏主线程"]
+    A --> C["Render Thread<br/>渲染线程"]
+    A --> D["任务调度系统"]
+    A --> E["资源加载与 I/O 系统"]
+    A --> F["音频系统"]
+
+    B --> G["Actor、Component、Gameplay"]
+    B --> H["输入、技能、网络逻辑"]
+    B --> D
+
+    D --> I["Worker Thread 1"]
+    D --> J["Worker Thread 2"]
+    D --> K["Worker Thread N"]
+
+    I --> L["AI、动画、物理、批量计算"]
+    J --> L
+    K --> L
+
+    B -->|"提交渲染数据"| C
+    C --> M["RHI Thread<br/>渲染硬件接口线程"]
+    M --> N["GPU"]
+```
+
+这里是逻辑架构示意。实际线程数量、任务分配、物理及资源加载方式会受到平台、引擎版本和运行配置影响。
+
+## 3.1 常见线程及职责
+
+| 线程 | 中文名称 | 主要职责 |
+|---|---|---|
+| Game Thread | 游戏主线程 | 游戏逻辑、Actor、组件、蓝图、输入 |
+| Render Thread | 渲染线程 | 场景渲染、组织绘制命令 |
+| RHI Thread | 渲染硬件接口线程 | 处理底层图形 API 命令 |
+| Worker Thread | 工作线程 | 执行各种并行计算任务 |
+| Async Loading Thread | 异步加载线程 | 资源包加载、反序列化等工作 |
+| Audio Thread | 音频逻辑线程 | 音频相关逻辑 |
+| Audio Render Thread | 音频渲染线程 | 音频混合与输出计算 |
+| Physics 相关线程或任务 | 物理计算 | Chaos 物理模拟与相关任务 |
+| I/O 相关线程 | 输入输出线程 | 文件读取、资源数据传输 |
+
+需要注意，UE5 中的 AI、动画、物理等系统不一定各自拥有固定的独立线程。大量计算会通过任务系统提交给共享的工作线程执行。
+
+---
+
+# 四、Game Thread 游戏主线程
+
+## 4.1 Game Thread 负责什么？
+
+Game Thread，简称 GT，是 UE 游戏运行过程中最核心的线程。
+
+常见职责包括：
+
+- 玩家输入处理
+- Actor 生命周期管理
+- Actor 和 Component 的常规 Tick
+- 蓝图事件执行
+- Gameplay 游戏逻辑
+- GAS 技能激活与属性修改
+- 角色移动逻辑
+- AI 决策结果应用
+- 网络复制与 RPC 的游戏逻辑处理
+- UI 更新
+- 向渲染系统提交数据
+
+例如：
+
+```cpp
+void AMyCharacter::Tick(float DeltaTime)
+{
+    Super::Tick(DeltaTime);
+
+    // 更新角色状态
+    UpdateCharacterState();
+
+    // 更新技能逻辑
+    UpdateSkill();
+
+    // 更新战斗状态
+    UpdateCombat();
 }
 ```
 
-## **2. Render Thread（渲染线程）**
+默认情况下，这些逻辑在 Game Thread 执行。
 
-渲染线程主要负责 CPU 侧的渲染工作，而不是直接代替 GPU 完成渲染。
+---
 
-例如场景渲染准备、可见性处理、构建渲染 Pass、生成渲染指令等。这些工作的一部分还可以通过任务系统进一步并行化。
+## 4.2 游戏主线程底层调用过程
 
-Game Thread 中的 `UPrimitiveComponent` 与 Render Thread 中的 `FPrimitiveSceneProxy` 是典型的跨线程数据隔离设计。
+下面是简化后的主循环调用链，省略了编辑器、平台和其他模块的分支。
 
-<img width="737" height="393" alt="image" src="https://github.com/user-attachments/assets/61ed531a-0038-4b0f-8d8a-b0dd51a16337" />
-
-为什么不直接让渲染线程访问 Actor？
-
-因为 Game Thread 可能正在修改 Actor 的属性，甚至销毁 Actor。Render Thread 直接访问这些数据会造成数据竞争或悬空指针问题。
-
-因此 UE 通常采用：
-
-**主线程准备数据 → 提交渲染命令 → 渲染线程消费自己的数据。**
-
-### **提交渲染线程任务**
-
+```mermaid
+flowchart TD
+    A["GuardedMain"] --> B["FEngineLoop::Tick"]
+    B --> C["UGameEngine::Tick"]
+    C --> D["UWorld::Tick"]
+    D --> E["FTickTaskManager"]
+    E --> F["执行各个 Tick Group"]
+    F --> G["Actor Tick"]
+    F --> H["Component Tick"]
+    F --> I["物理及其他系统更新"]
+    G --> J["游戏逻辑执行"]
+    H --> J
 ```
+
+建议重点阅读以下引擎源码文件。
+
+| 源码文件 | 主要内容 |
+|---|---|
+| `LaunchEngineLoop.cpp` | 引擎主循环 |
+| `GameEngine.cpp` | 游戏引擎更新 |
+| `LevelTick.cpp` | World 更新与 Tick 流程 |
+| `TickTaskManager.cpp` | Tick 任务调度 |
+| `Actor.cpp` | Actor 生命周期与更新 |
+| `ActorComponent.cpp` | 组件生命周期与更新 |
+
+这些文件通常位于 `Engine/Source/Runtime` 下相应模块的 `Private` 目录中。
+
+---
+
+## 4.3 为什么很多操作必须在 Game Thread 执行？
+
+因为游戏世界存在大量相互关联的可变数据。
+
+例如角色释放技能时：
+
+```cpp
+void AMyCharacter::ReleaseSkill()
+{
+    // 修改角色状态
+    CurrentState = ECharacterState::Attack;
+
+    // 扣除体力
+    Stamina -= 20;
+
+    // 播放攻击动画
+    PlayAnimMontage(AttackMontage);
+
+    // 创建技能特效
+    SpawnSkillEffect();
+
+    // 开启攻击判定
+    EnableAttackCollision();
+}
+```
+
+如果多个线程同时操作这个角色，可能产生以下问题。
+
+| 线程 A | 线程 B | 可能的问题 |
+|---|---|---|
+| 播放攻击动画 | 播放死亡动画 | 状态冲突 |
+| 扣除体力 | 恢复体力 | 数据竞争 |
+| 查询 Actor | 销毁 Actor | 访问失效对象 |
+| 遍历组件 | 删除组件 | 容器失效 |
+| 修改角色位置 | 进行移动更新 | 位置错误 |
+
+因此，在普通 Gameplay 开发中，推荐明确划分数据所有权。
+
+**Game Thread 管理游戏对象和游戏状态，Worker Thread 负责可以独立执行的数据计算。**
+
+---
+
+# 五、Render Thread 和 RHI Thread
+
+## 5.1 Render Thread 渲染线程
+
+Render Thread，简称 RT。
+
+主要负责将游戏世界中的可渲染信息组织成绘制工作。
+
+包括：
+
+- 场景可见性处理
+- 渲染对象管理
+- 阴影渲染
+- Base Pass
+- 光照计算的命令组织
+- 后处理
+- Mesh Draw Command
+- 渲染资源管理
+- 向 RHI 提交命令
+
+部分渲染准备工作也会继续并行分发给 Worker Thread。
+
+---
+
+## 5.2 RHI Thread 渲染硬件接口线程
+
+RHI 全称为：
+
+**Rendering Hardware Interface（渲染硬件接口）**
+
+它对不同平台的图形 API 进行抽象。
+
+例如：
+
+- DirectX 12
+- Vulkan
+- Metal
+
+```mermaid
+flowchart TD
+    A["Game Thread<br/>更新游戏世界"] --> B["Render Thread<br/>构建渲染命令"]
+    B --> C["RHI 命令列表"]
+    C --> D["RHI Thread<br/>转换与执行命令"]
+    D --> E["DirectX 12 / Vulkan / Metal"]
+    E --> F["GPU 执行渲染"]
+```
+
+RHI Thread 是否独立启用，取决于具体平台、图形后端及运行配置。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/graphics-programming-overview-for-unreal-engine?lang=en-US\&utm_source=chatgpt.com)
+
+---
+
+## 5.3 游戏线程和渲染线程为什么可以同时执行？
+
+因为它们可以采用流水线方式工作。
+
+假设：
+
+- 游戏线程耗时 6 ms
+- 渲染线程耗时 5 ms
+- RHI 线程耗时 2 ms
+- GPU 耗时 8 ms
+
+理想情况下，不同线程可以处理不同帧的数据。
+
+| 时间阶段 | Game Thread | Render Thread | RHI Thread | GPU |
+|---|---|---|---|---|
+| 阶段 1 | 第 1 帧 | — | — | — |
+| 阶段 2 | 第 2 帧 | 第 1 帧 | — | — |
+| 阶段 3 | 第 3 帧 | 第 2 帧 | 第 1 帧 | — |
+| 阶段 4 | 第 4 帧 | 第 3 帧 | 第 2 帧 | 第 1 帧 |
+| 阶段 5 | 第 5 帧 | 第 4 帧 | 第 3 帧 | 第 2 帧 |
+
+这是理想流水线示意，实际引擎并不强制每个阶段恰好落后一整帧。
+
+在流水线稳定运行、没有额外同步开销的情况下，吞吐量对应的帧时间近似为：
+
+\[
+T_{Frame}\approx\max(T_{GT},T_{RT},T_{RHI},T_{GPU})
+\]
+
+因此：
+
+\[
+T_{Frame}\approx8ms
+\]
+
+理论吞吐量约为：
+
+\[
+FPS\approx125
+\]
+
+但输入到最终显示的端到端延迟，还受到流水线深度、帧同步、显示刷新以及 GPU 排队的影响。
+
+### 高频面试题
+
+**为什么 Game Thread 10 ms、Render Thread 8 ms、GPU 12 ms，最终不是 30 ms？**
+
+因为它们可以重叠执行。在稳定流水线且没有其他限制的条件下，帧率通常主要受最慢阶段和关键依赖路径影响。
+
+---
+
+## 5.4 游戏线程和渲染线程如何保证数据安全？
+
+这是非常重要的 UE 底层设计。
+
+假设游戏线程中存在：
+
+```cpp
+UStaticMeshComponent
+```
+
+渲染线程需要读取它的位置、模型、材质等信息。
+
+如果渲染线程直接操作正在被游戏线程修改的组件，就可能出现数据竞争，甚至访问已经被销毁的 UObject。
+
+UE 使用了非常重要的设计机制。
+
+### Scene Proxy（场景代理）
+
+| 游戏线程对象 | 渲染线程对应对象 |
+|---|---|
+| `UPrimitiveComponent` | `FPrimitiveSceneProxy` |
+| `UStaticMeshComponent` | `FStaticMeshSceneProxy` |
+| `USkeletalMeshComponent` | `FSkeletalMeshSceneProxy` |
+| `ULightComponent` | `FLightSceneProxy` |
+
+```mermaid
+flowchart TD
+    subgraph GT["Game Thread"]
+        A["UStaticMeshComponent"]
+        B["位置、材质、模型等游戏数据"]
+        A --> B
+    end
+
+    subgraph RT["Render Thread"]
+        C["FStaticMeshSceneProxy"]
+        D["渲染线程需要的数据"]
+        C --> D
+    end
+
+    B -->|"复制数据或提交渲染命令"| C
+    D --> E["生成绘制命令"]
+```
+
+两个线程分别管理各自的数据，通过明确的数据传递机制进行通信。
+
+Epic 在多线程渲染文档中也专门以 Scene Proxy 持有 Actor 并跨线程读取数据为例，说明了竞态与 GC 风险。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/threaded-rendering-in-unreal-engine?utm_source=chatgpt.com)
+
+这种设计同样非常适合战斗系统、AI 系统和动画系统。
+
+---
+
+## 5.5 如何向渲染线程发送任务？
+
+使用：
+
+```cpp
+ENQUEUE_RENDER_COMMAND
+```
+
+例如：
+
+```cpp
 #include "RenderingThread.h"
 
-void SubmitRenderTask()
+void UpdateRenderData()
 {
-    int32 Value = 100;
+    // 在游戏线程准备数据
+    const FVector Position(100, 200, 300);
 
-    ENQUEUE_RENDER_COMMAND(MyRenderCommand)(
-        [Value](FRHICommandListImmediate& RHICmdList)
+    // 将任务加入渲染命令队列
+    ENQUEUE_RENDER_COMMAND(UpdateMyRenderData)(
+        [Position](FRHICommandListImmediate& RHICmdList)
         {
-            // 在渲染命令执行上下文中处理数据
-            // 正常多线程渲染模式下由渲染线程执行
+            // 在渲染线程上下文中执行
+            check(IsInRenderingThread());
 
-            UE_LOG(LogTemp, Log, TEXT("%d"), Value);
+            // 使用复制过来的数据
+            // 在这里更新对应的渲染资源
         }
     );
+
+    // 游戏线程可以继续执行后续逻辑
 }
 ```
 
-这里使用值捕获 `[Value]`，防止原函数执行结束后，渲染命令访问已经失效的局部变量。
+这里最重要的是：
 
-## **3. RHI Thread（渲染硬件接口线程）**
-
-RHI 全称 Rendering Hardware Interface，即渲染硬件接口。
-
-UE 通过 RHI 屏蔽不同图形 API 之间的差异，例如 DirectX 12、Vulkan、Metal。
-
-典型流程：
-
-```
-Game Thread
-    ↓ 提交场景数据
-
-Render Thread
-    ↓ 生成渲染命令列表
-
-RHI Thread（启用时）
-    ↓ 转换并提交底层图形指令
-
-DirectX / Vulkan / Metal
-    ↓
-
-GPU 执行
+```cpp
+[Position]
 ```
 
-RHI Thread 能进一步降低 Render Thread 的压力，但是否使用独立的 RHI Thread 取决于平台、RHI 后端及引擎配置。
+使用值捕获，把需要的数据复制到任务中。
 
-## **4. Game Thread、Render Thread、GPU 如何并行？**
+如果捕获的是指针，即使采用值捕获，也只是复制了指针地址，仍然需要保证指针指向对象的生命周期。
 
-<img width="738" height="457" alt="image" src="https://github.com/user-attachments/assets/e74446a3-07ee-4478-bc2f-2c95db573aeb" />
+### FlushRenderingCommands
 
-当 Game Thread 正在计算下一帧的战斗逻辑时，Render Thread 可能正在准备上一帧的渲染，而 GPU 正在执行更早提交的命令。
-
-这种流水线并行能够提高吞吐量，但也可能增加输入到画面显示的延迟。
-
-# **四、UE 多线程的六种常用实现方式**
-
-这是 UE 客户端开发及面试中最核心的部分。
-
-|方式|主要用途|推荐程度|
-|---|---|---|
-|`AsyncTask`|简单异步任务、切回主线程|很常用|
-|`Async`|异步计算、获取返回值|很常用|
-|`UE::Tasks`|UE5 任务依赖和并行调度|推荐优先掌握|
-|`TaskGraph`|引擎任务图、线程调度|源码必学|
-|`ParallelFor`|大量独立数据并行计算|很常用|
-|`FRunnable`|自定义长期运行线程|特定场景使用|
-
-另外还有 `FAsyncTask`、`FAutoDeleteAsyncTask` 和底层的 `FQueuedThreadPool`，后面也会介绍。
-
-## **1. AsyncTask —— 简单异步任务**
-
-头文件：
-
-```
-#include "Async/Async.h"
+```cpp
+FlushRenderingCommands();
 ```
 
-`AsyncTask` 可以将一个 Lambda 提交到指定线程或工作线程中执行。
+这个函数用于等待此前提交的相关渲染命令被渲染线程处理。
 
-### **基本用法**
+频繁调用会破坏游戏线程和渲染线程之间的并行执行。
 
-```
-AsyncTask(ENamedThreads::AnyBackgroundThreadNormalTask, []()
+通常用于某些特殊资源销毁、编辑器操作、初始化或必须同步的场景。
+
+它也不等同于等待 GPU 完成全部工作。
+
+---
+
+# 六、Worker Thread 与线程池
+
+## 6.1 什么是 Worker Thread？
+
+Worker Thread 即工作线程。
+
+它专门用于执行调度系统分配的任务。
+
+例如：
+
+- 怪物 AI 评分
+- 大量距离计算
+- 动画骨骼求值
+- 部分物理计算
+- 数据解析
+- 大批量数学运算
+- 程序化地形计算
+- 部分渲染准备工作
+
+---
+
+## 6.2 为什么需要线程池？
+
+假设一款游戏中有 1000 只怪物。
+
+如果每只怪物都创建一个线程：
+
+```cpp
+for (int32 i = 0; i < 1000; ++i)
 {
-    // 工作线程：执行耗时计算
-    int32 Result = 0;
-
-    for (int32 i = 0; i < 10000; ++i)
-    {
-        Result += i;
-    }
-
-    // 将计算结果提交回游戏主线程
-    AsyncTask(ENamedThreads::GameThread, [Result]()
-    {
-        // Game Thread：安全地处理游戏逻辑
-        UE_LOG(LogTemp, Log, TEXT("结果：%d"), Result);
-    });
-});
+    // 每只怪物创建一个线程
+    CreateThreadForMonster(i);
+}
 ```
 
-### **执行过程**
+会带来很大的额外开销。
 
-<img width="737" height="574" alt="image" src="https://github.com/user-attachments/assets/408c38f6-ea1a-4eb9-8d5f-929b275e9105" />
+包括：
 
-### **常用线程类型**
+- 创建线程的系统调用开销
+- 销毁线程的开销
+- 每个线程的栈内存
+- 操作系统调度开销
+- CPU 上下文切换
+- CPU 缓存命中率下降
 
-|枚举|作用|
+因此，通常使用线程池。
+
+### Thread Pool（线程池）
+
+提前创建一定数量的工作线程，反复利用这些线程执行任务。
+
+```mermaid
+flowchart TD
+    A["1000 只怪物"] --> B["生成若干批次计算任务"]
+    B --> C["任务队列与调度器"]
+    C --> D["Worker 1"]
+    C --> E["Worker 2"]
+    C --> F["Worker 3"]
+    C --> G["Worker N"]
+    D --> H["汇总计算结果"]
+    E --> H
+    F --> H
+    G --> H
+    H --> I["游戏线程应用结果"]
+```
+
+例如将 1000 只怪物分成 20 批，每批处理 50 只。
+
+由多个工作线程不断领取任务。
+
+实际批次数量需要结合单个任务耗时以及目标设备测试决定。
+
+---
+
+## 6.3 线程与任务的区别
+
+这是理解 UE 多线程架构的关键。
+
+| 对比 | Thread 线程 | Task 任务 |
+|---|---|---|
+| 本质 | 操作系统执行单元 | 一段需要执行的工作 |
+| 创建成本 | 相对较高 | 相对较低 |
+| 生命周期 | 通常较长 | 通常较短 |
+| 数量 | 通常有限 | 可以很多 |
+| 调度 | 主要由操作系统负责 | UE 任务调度器负责分配 |
+| 典型用途 | 持续运行的后台服务 | AI、动画、批量计算 |
+
+可以将线程理解为工人，任务理解为工人需要完成的工作。
+
+1000 个任务完全可以由 8 个工作线程依次完成。
+
+---
+
+## 6.4 UE 中的线程池有哪些？
+
+需要区分以下两类执行体系。
+
+| 执行体系 | 典型 API | 特点 |
+|---|---|---|
+| 任务调度系统 | `UE::Tasks`、TaskGraph、`ParallelFor` | 适合大量短任务与任务依赖 |
+| 队列线程池 | `GThreadPool`、`FQueuedThreadPool` | 适合一般后台异步工作 |
+| 独立线程 | `FRunnableThread` | 适合长生命周期的专用工作 |
+
+**UE::Tasks 和 TaskGraph 共用底层调度器及工作线程。** `Async(EAsyncExecution::ThreadPool, ...)` 则使用全局队列线程池。不要简单地将这些 API 理解成同一个任务队列。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/tasks-systems-in-unreal-engine?lang=en-US\&utm_source=chatgpt.com)
+
+---
+
+# 七、TaskGraph 任务图系统
+
+这是 UE 多线程面试的核心内容之一。
+
+## 7.1 什么是 TaskGraph？
+
+TaskGraph 通过任务之间的依赖关系，将复杂工作拆分成多个可以并行执行的小任务。
+
+其核心数据结构可以理解为：
+
+**DAG（Directed Acyclic Graph，有向无环图）**
+
+例如，角色进行一次攻击。
+
+需要执行：
+
+1. 获取攻击者数据。
+2. 获取敌人数据。
+3. 计算距离。
+4. 计算攻击角度。
+5. 计算目标优先级。
+6. 汇总结果。
+7. 应用攻击结果。
+
+其中部分任务可以同时执行。
+
+```mermaid
+flowchart TD
+    A["收集战斗数据"] --> B["距离计算"]
+    A --> C["攻击角度计算"]
+    A --> D["目标优先级计算"]
+    B --> E["汇总候选目标"]
+    C --> E
+    D --> E
+    E --> F["游戏线程复核与应用"]
+```
+
+B、C、D 三个任务相互独立，可以并行。
+
+E 必须等待 B、C、D 都完成。
+
+F 必须在 E 完成后执行。
+
+这就是任务图的基本思想。
+
+---
+
+## 7.2 TaskGraph 相关核心类
+
+| 类型 | 中文解释 |
 |---|---|
-|`ENamedThreads::GameThread`|游戏主线程|
-|`ENamedThreads::AnyThread`|由任务系统选择执行线程|
-|`ENamedThreads::AnyNormalThreadNormalTask`|普通优先级工作线程任务|
-|`ENamedThreads::AnyBackgroundThreadNormalTask`|后台优先级工作线程任务|
-|`ENamedThreads::AnyHiPriThreadNormalTask`|高优先级工作线程任务|
+| `FTaskGraphInterface` | TaskGraph 调度系统接口 |
+| `TGraphTask` | 图任务模板 |
+| `FGraphEvent` | 任务完成事件 |
+| `FGraphEventRef` | 任务完成事件的引用 |
+| `FGraphEventArray` | 多个任务事件组成的数组 |
+| `FFunctionGraphTask` | 使用函数或 Lambda 创建的任务 |
+| `ENamedThreads` | 指定任务执行的线程类型 |
 
-这些枚举表达的是任务调度目标或优先级类别，不意味着每次调用都会创建一个新线程。
+---
 
-### **底层原理**
+## 7.3 使用 TaskGraph 创建任务
 
-典型调用关系：
+```cpp
+#include "Async/TaskGraphInterfaces.h"
 
-```
-AsyncTask()
-    ↓
-FFunctionGraphTask::CreateAndDispatchWhenReady()
-    ↓
-创建 TaskGraph 任务
-    ↓
-检查前置依赖
-    ↓
-提交到调度系统
-    ↓
-目标线程执行 Lambda
-```
-
-`AsyncTask` 本质上是对任务图相关接口的便捷封装。
-
-优点是使用简单，缺点是没有直接返回用于获取结果的 Future，也不适合构建复杂的任务依赖关系。
-
-## **2. Async —— 支持异步返回值**
-
-`Async` 可以通过 `TFuture` 获取异步任务的执行结果。
-
-```
-#include "Async/Async.h"
-
-TFuture<int32> Future = Async(
-    EAsyncExecution::ThreadPool,
-    []() -> int32
-    {
-        // 在线程池中执行
-        int32 Result = 0;
-
-        for (int32 i = 0; i < 10000; ++i)
-        {
-            Result += i;
-        }
-
-        return Result;
-    }
-);
-```
-
-### **获取执行结果**
-
-```
-// 判断任务是否已经执行完成
-if (Future.IsReady())
+void ExecuteTaskGraph()
 {
-    int32 Result = Future.Get();
+    // 创建一个后台计算任务
+    FGraphEventRef Task =
+        FFunctionGraphTask::CreateAndDispatchWhenReady(
+            []()
+            {
+                // 执行数学运算
+                double Result = 0;
 
-    UE_LOG(LogTemp, Log, TEXT("%d"), Result);
+                for (int32 i = 0; i < 100000; ++i)
+                {
+                    Result += FMath::Sqrt(double(i));
+                }
+
+                UE_LOG(
+                    LogTemp,
+                    Log,
+                    TEXT("Result = %f"),
+                    Result
+                );
+            },
+            TStatId(),
+            nullptr,
+            ENamedThreads::AnyBackgroundThreadNormalTask
+        );
+
+    // 当前线程可继续执行其他工作
 }
 ```
 
-也可以直接调用：
+这里的：
 
+```cpp
+FGraphEventRef Task
 ```
-int32 Result = Future.Get();
-```
 
-但如果任务尚未完成，`Get()` 将阻塞当前线程。
+保存的是任务完成事件的引用，可以用于判断任务是否完成、建立依赖或等待任务。
 
-如果在 Game Thread 上立即调用 `Get()`，就可能导致主线程等待，失去异步处理的意义。
+---
 
-### **EAsyncExecution 常用类型**
+## 7.4 TaskGraph 如何处理任务依赖？
 
-|类型|执行方式|适用场景|
-|---|---|---|
-|`TaskGraph`|任务系统|短时间计算|
-|`ThreadPool`|通用线程池|相对较重的后台工作|
-|`LargeThreadPool`|大型线程池（视环境而定）|特定的大量后台任务|
-|`Thread`|创建独立线程|较长时间运行的任务|
-|`TaskGraphMainThread`|游戏主线程任务|返回主线程处理|
-|`TaskGraphMainTick`|主线程合适的 Tick 调度时机|需要避开不合适执行上下文的任务|
-
-具体枚举及支持情况与 UE 版本有关。
-
-### **TPromise 和 TFuture 的关系**
-
-- `TPromise`：负责设置异步结果。
-- `TFuture`：负责获取异步结果。
-- Shared State：Promise 和 Future 共同关联的结果状态。
-
-```
-TPromise<int32> Promise;
-
-// 获取与 Promise 对应的 Future
-TFuture<int32> Future = Promise.GetFuture();
-
-AsyncTask(
-    ENamedThreads::AnyBackgroundThreadNormalTask,
-    [Promise = MoveTemp(Promise)]() mutable
-    {
-        // 生产结果
-        Promise.SetValue(100);
-    }
-);
-
-// 后续检查结果是否准备完成
-if (Future.IsReady())
+```cpp
+void ExecuteCombatTasks()
 {
-    int32 Result = Future.Get();
+    // 任务 A：距离计算
+    FGraphEventRef DistanceTask =
+        FFunctionGraphTask::CreateAndDispatchWhenReady(
+            []()
+            {
+                // 计算所有候选目标的距离
+            },
+            TStatId(),
+            nullptr,
+            ENamedThreads::AnyNormalThreadNormalTask
+        );
+
+    // 任务 B：角度计算
+    FGraphEventRef AngleTask =
+        FFunctionGraphTask::CreateAndDispatchWhenReady(
+            []()
+            {
+                // 计算所有候选目标的攻击角度
+            },
+            TStatId(),
+            nullptr,
+            ENamedThreads::AnyNormalThreadNormalTask
+        );
+
+    // 收集前置任务
+    FGraphEventArray Prerequisites;
+
+    Prerequisites.Add(DistanceTask);
+    Prerequisites.Add(AngleTask);
+
+    // 任务 C：等 A 和 B 都完成后执行
+    FGraphEventRef FinishTask =
+        FFunctionGraphTask::CreateAndDispatchWhenReady(
+            []()
+            {
+                // 在游戏线程汇总结果
+                check(IsInGameThread());
+            },
+            TStatId(),
+            &Prerequisites,
+            ENamedThreads::GameThread
+        );
 }
 ```
 
-`Async` 内部就会使用类似的结果传递机制。
+这里最重要的地方是：
 
-## **3. UE::Tasks —— UE5 新任务系统（重点）**
-
-`UE::Tasks` 是 UE5 提供的现代任务系统，适合构建复杂的异步计算和任务依赖关系。
-
-它与传统 TaskGraph 在现代 UE5 中共享底层调度器和工作线程，并不是两套完全独立的线程池。
-
-### **基本用法**
-
+```cpp
+&Prerequisites
 ```
+
+它告诉任务调度器，最后一个任务必须等前置任务执行完成才能开始。
+
+Game Thread 不需要主动停下来等待。
+
+---
+
+# 八、UE::Tasks —— UE5 新任务系统
+
+在现代 UE5 C++ 开发中，建议重点掌握 `UE::Tasks`。
+
+它提供了更方便的任务创建、任务依赖、结果返回和任务组合机制。
+
+Epic 官方说明，Tasks System 在 TaskGraph 的基础上改进了任务编程接口，并且两者共享底层调度系统。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/tasks-systems-in-unreal-engine?lang=en-US\&utm_source=chatgpt.com)
+
+## 8.1 核心 API
+
+| API | 作用 |
+|---|---|
+| `UE::Tasks::Launch` | 创建并启动任务 |
+| `UE::Tasks::FTask` | 无返回值任务句柄 |
+| `UE::Tasks::TTask<T>` | 带返回值任务句柄 |
+| `IsCompleted()` | 判断任务是否完成 |
+| `Wait()` | 等待任务完成 |
+| `GetResult()` | 获取任务返回值 |
+| `Prerequisites()` | 设置多个前置任务 |
+| `AddNested()` | 添加嵌套任务 |
+| `FTaskEvent` | 任务事件 |
+| `FPipe` | 让多个任务串行执行 |
+| `ETaskPriority` | 任务调度优先级 |
+
+---
+
+## 8.2 创建一个普通异步任务
+
+```cpp
 #include "Tasks/Task.h"
 
-using namespace UE::Tasks;
+void StartMyTask()
+{
+    UE::Tasks::FTask Task =
+        UE::Tasks::Launch(
+            UE_SOURCE_LOCATION,
+            []()
+            {
+                // 执行后台计算
+                UE_LOG(
+                    LogTemp,
+                    Log,
+                    TEXT("Task Running")
+                );
+            }
+        );
 
-FTask Task = Launch(
-    UE_SOURCE_LOCATION,
-    []()
-    {
-        // 执行异步任务
-        UE_LOG(LogTemp, Log, TEXT("执行 Task"));
-    }
-);
+    // 继续执行其他逻辑
+}
 ```
 
 其中：
 
-|名词|中文解释|
-|---|---|
-|`FTask`|无返回值任务的句柄|
-|`TTask<T>`|带返回值的任务句柄|
-|`Launch`|创建并调度任务|
-|`UE_SOURCE_LOCATION`|提供源码位置等调试信息|
-|`ETaskPriority`|任务优先级|
-|Prerequisite|前置依赖任务|
-|Nested Task|嵌套任务|
-
-### **带返回值的任务**
-
+```cpp
+UE_SOURCE_LOCATION
 ```
-TTask<int32> Task = Launch(
-    UE_SOURCE_LOCATION,
-    []() -> int32
-    {
-        return 100 + 200;
-    }
-);
 
-if (Task.IsCompleted())
+用于提供任务调试信息，方便定位任务来源和性能分析。
+
+注意，即使局部变量 `Task` 离开作用域，也不代表任务会被取消。任务系统会持有执行任务所需要的内部引用。
+
+---
+
+## 8.3 创建带返回值的任务
+
+```cpp
+#include "Tasks/Task.h"
+
+void CalculateDistance()
 {
-    int32 Result = Task.GetResult();
+    const FVector PlayerPos(0, 0, 0);
+    const FVector EnemyPos(300, 400, 0);
+
+    UE::Tasks::TTask<double> DistanceTask =
+        UE::Tasks::Launch(
+            UE_SOURCE_LOCATION,
+            [PlayerPos, EnemyPos]()
+            {
+                // 使用复制过来的位置进行计算
+                return FVector::Dist(PlayerPos, EnemyPos);
+            }
+        );
+
+    // 主线程执行其他不依赖结果的逻辑
+    UpdateOtherLogic();
+
+    // 获取最终结果
+    const double Distance = DistanceTask.GetResult();
+
+    // 此时 Distance 为 500
 }
 ```
 
-`GetResult()` 在任务尚未完成时也可能产生等待。
+这里有一个非常重要的问题。
 
-### **任务依赖（Prerequisites）**
-
-例如战斗系统中有三个计算任务：
-
-- A：计算基础攻击伤害。
-- B：计算属性加成。
-- C：等待 A、B 完成后，计算最终伤害。
-
-<img width="737" height="407" alt="image" src="https://github.com/user-attachments/assets/d1f542c2-096d-42f3-bc38-8f8b74412f30" />
-
+```cpp
+DistanceTask.GetResult();
 ```
+
+如果此时任务尚未完成，当前调用流程需要等待任务完成。
+
+因此，如果刚提交任务就立即获取结果，可能会失去大部分异步收益。
+
+`GetResult()` 返回任务内部结果的引用，使用时也要注意任务句柄及结果的生命周期。[Epic Developer Community](https://dev.epicgames.com/documentation/en-us/unreal-engine/tasks-system-references-in-unreal-engine?utm_source=chatgpt.com)
+
+---
+
+## 8.4 为什么创建了多线程却没有提升性能？
+
+假设存在一批怪物目标评分工作。
+
+- 收集数据需要 1 ms。
+- 单线程完成评分需要 8 ms。
+- 其他独立逻辑需要 4 ms。
+- 应用结果需要 1 ms。
+- 派发任务额外需要 0.4 ms。
+
+下面可以调整任务并行份数和工作线程排队时间，观察主线程的等待变化。这里使用理想均分任务的教学模型，数值并非真实 UE 项目的实测数据。
+
+
+
+
+
+
+
+关键在于尽量让工作线程的计算与游戏主线程的其他工作重叠，并且在真正需要计算结果时再进行汇合。
+
+---
+
+## 8.5 使用任务依赖代替主动等待
+
+```cpp
+#include "Tasks/Task.h"
+
+void ExecuteTaskDependency()
+{
+    using namespace UE::Tasks;
+
+    // 任务 A：计算距离评分
+    TTask<int32> TaskA = Launch(
+        UE_SOURCE_LOCATION,
+        []()
+        {
+            return 100;
+        }
+    );
+
+    // 任务 B：计算仇恨评分
+    TTask<int32> TaskB = Launch(
+        UE_SOURCE_LOCATION,
+        []()
+        {
+            return 200;
+        }
+    );
+
+    // 任务 C：依赖任务 A 和任务 B
+    TTask<int32> TaskC = Launch(
+        UE_SOURCE_LOCATION,
+        [TaskA, TaskB]() mutable
+        {
+            // 此任务开始执行时，
+            // 前置任务已经完成
+            return TaskA.GetResult()
+                + TaskB.GetResult();
+        },
+        Prerequisites(TaskA, TaskB)
+    );
+
+    // 此处没有主动等待
+    // 实际项目可以将 TaskC 保存为成员变量
+    // 在之后需要结果时进行检查
+}
+```
+
+相比在任务 C 中主动等待 A、B，使用前置依赖可以让调度器先执行其他就绪任务。
+
+---
+
+## 8.6 AddNested 嵌套任务
+
+假设任务 A 在执行过程中创建了任务 B。
+
+如果没有额外设置，任务 A 的任务体执行结束时，B 可能还没有完成。
+
+```cpp
 using namespace UE::Tasks;
 
-TTask<float> TaskA = Launch(
-    UE_SOURCE_LOCATION,
-    []()
-    {
-        return 100.0f;
-    }
-);
-
-TTask<float> TaskB = Launch(
-    UE_SOURCE_LOCATION,
-    []()
-    {
-        return 1.5f;
-    }
-);
-
-// TaskC 依赖 TaskA 和 TaskB
-TTask<float> TaskC = Launch(
-    UE_SOURCE_LOCATION,
-    [TaskA, TaskB]()
-    {
-        // 前置任务已经完成，因此可以获取结果
-        return TaskA.GetResult() * TaskB.GetResult();
-    },
-    Prerequisites(TaskA, TaskB)
-);
-```
-
-任务 C 在前置任务完成之前不会进入正常的可执行状态，因此不需要占用一个 Worker Thread 不断等待 A 和 B。
-
-这里用伤害计算演示任务依赖，并不意味着实际项目中应该为每一次简单的伤害乘法创建三个任务。任务粒度太小反而会降低性能。
-
-### **Nested Task（嵌套任务）**
-
-父任务的完成可以依赖其内部创建的子任务。
-
-```
 FTask ParentTask = Launch(
     UE_SOURCE_LOCATION,
     []()
@@ -495,310 +1026,725 @@ FTask ParentTask = Launch(
             UE_SOURCE_LOCATION,
             []()
             {
-                // 子任务
+                // 子任务执行复杂计算
             }
         );
 
-        // 将子任务加入当前任务的完成依赖
+        // 将子任务加入父任务的完成依赖
         AddNested(ChildTask);
     }
 );
 ```
 
-这样，父任务函数体即使已经执行完毕，父任务的完成状态仍然会等待嵌套子任务。
+此时父任务的任务体可以提前结束，但只有嵌套任务也完成，父任务才会被标记为整体完成。
 
-相比在父任务内部直接调用 `ChildTask.Wait()`，这种方式通常能减少不必要的阻塞。
+适合动态拆分任务。
 
-### **FPipe（任务管道）**
+例如：
 
-`FPipe` 可以让同一管道内的任务互斥、串行执行，适合保护一份共享的数据。
+- 一个怪物管理任务动态创建多个区域更新任务。
+- 一个地形生成任务动态生成多个区块计算任务。
+- 一个动画处理任务进一步拆分多个计算阶段。
 
-```
+---
+
+## 8.7 FPipe 串行任务管道
+
+假设有三个任务需要修改同一个普通 C++ 数据对象。
+
+直接并行执行会产生数据竞争。
+
+可以通过 `FPipe` 限制同一批任务之间的并发。
+
+```cpp
 #include "Tasks/Pipe.h"
 
-// Pipe 的生命周期必须覆盖相关任务
-FPipe Pipe(TEXT("CombatDataPipe"));
+// 实际项目中通常作为长期存活的成员变量
+UE::Tasks::FPipe DataPipe{ UE_SOURCE_LOCATION };
 
-FTask TaskA = Pipe.Launch(
-    UE_SOURCE_LOCATION,
-    []()
-    {
-        // 修改共享数据
-    }
-);
-
-FTask TaskB = Pipe.Launch(
-    UE_SOURCE_LOCATION,
-    []()
-    {
-        // 处理同一份共享数据
-    }
-);
-```
-
-需要注意，`FPipe` 保证的是管道内任务不会并发执行，不保证它们一定在同一条操作系统线程上运行；存在额外前置依赖时，也不能简单地把它理解为严格的提交顺序 FIFO 队列。
-
-### **FTaskEvent（任务事件）**
-
-```
-FTaskEvent Event{UE_SOURCE_LOCATION};
-
-// 等待 Event 被触发
-FTask Task = Launch(
-    UE_SOURCE_LOCATION,
-    []()
-    {
-        // 事件触发后才能执行
-    },
-    Event
-);
-
-// 解除任务的事件依赖
-Event.Trigger();
-```
-
-这适合等待数据准备、其他模块完成初始化等场景。
-
-### **Wait 的重要底层细节**
-
-UE Tasks 的 `Wait()` 不一定只是让调用线程进入休眠。对于尚未开始执行的任务，调度系统在满足条件时可能尝试直接在等待线程上执行相关任务（Task Retraction，任务撤回执行）。
-
-此外，UE5.5 起引入的 Oversubscription（超额线程调度）机制可以在部分等待场景中唤醒备用线程，缓解工作线程被阻塞导致的调度问题。
-
-因此：
-
-**使用** `UE::Tasks::Launch()` **不代表任务必然在某个固定的子线程上运行。**
-
-## **4. TaskGraph —— 传统任务图系统（底层重点）**
-
-TaskGraph 是 UE 大量引擎模块使用的任务调度接口。
-
-核心类型：
-
-|类型|作用|
-|---|---|
-|`FTaskGraphInterface`|任务图系统接口|
-|`TGraphTask`|模板化的任务对象|
-|`FGraphEvent`|任务完成及依赖管理|
-|`FGraphEventRef`|任务完成事件句柄|
-|`FGraphEventArray`|多个任务完成事件集合|
-|`FFunctionGraphTask`|基于函数或 Lambda 的图任务|
-|`ENamedThreads`|目标线程及优先级描述|
-
-### **创建任务**
-
-```
-#include "Async/TaskGraphInterfaces.h"
-
-FGraphEventRef TaskA =
-    FFunctionGraphTask::CreateAndDispatchWhenReady(
-        []()
-        {
-            UE_LOG(LogTemp, Log, TEXT("TaskA"));
-        },
-        TStatId(),
-        nullptr,
-        ENamedThreads::AnyThread
-    );
-```
-
-### **创建有依赖关系的任务**
-
-```
-FGraphEventArray Prerequisites;
-Prerequisites.Add(TaskA);
-
-FGraphEventRef TaskB =
-    FFunctionGraphTask::CreateAndDispatchWhenReady(
-        []()
-        {
-            // TaskA 完成之后才执行
-            UE_LOG(LogTemp, Log, TEXT("TaskB"));
-        },
-        TStatId(),
-        &Prerequisites,
-        ENamedThreads::GameThread
-    );
-```
-
-这里 TaskB 不仅依赖 TaskA，还被指定到 Game Thread 执行。
-
-### **TaskGraph 与 UE::Tasks 的区别**
-
-|对比|TaskGraph|UE::Tasks|
-|---|---|---|
-|历史|UE4 已广泛使用|UE5 现代任务接口|
-|API|相对复杂|更简洁|
-|返回值|通常自行管理|原生支持 `TTask<T>`|
-|前置依赖|支持|支持|
-|嵌套任务|支持相应完成依赖机制|`AddNested`|
-|指定命名线程|常用|有相应扩展优先级及调度方式|
-|串行任务管道|通常自行组织|`FPipe`|
-|新项目选择|兼容现有引擎模块|优先考虑纯计算任务|
-
-## **5. ParallelFor —— 并行循环**
-
-`ParallelFor` 是将一个循环拆分给多个工作线程处理的工具。
-
-头文件：
-
-```
-#include "Async/ParallelFor.h"
-```
-
-普通循环：
-
-```
-for (int32 i = 0; i < Count; ++i)
+void UpdateData()
 {
-    Results[i] = Calculate(i);
+    DataPipe.Launch(
+        UE_SOURCE_LOCATION,
+        []()
+        {
+            // 修改共享数据
+        }
+    );
+
+    DataPipe.Launch(
+        UE_SOURCE_LOCATION,
+        []()
+        {
+            // 修改同一份共享数据
+        }
+    );
 }
 ```
 
-并行循环：
+同一个 Pipe 内的任务不会同时执行。
 
+需要注意：
+
+- Pipe 不保证所有任务始终在同一个操作系统线程执行。
+- 存在前置依赖时，实际执行顺序可能与提交顺序不同。
+- 共享数据的其他访问也需要遵守相同的同步规则。
+
+因此，它适合需要串行访问的普通数据处理，不适合直接替代要求在 Game Thread 上执行的操作。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/tasks-systems-in-unreal-engine?lang=en-US\&utm_source=chatgpt.com)
+
+---
+
+# 九、UE5 任务调度系统底层原理
+
+这一部分是中高级 UE 客户端开发比较重要的知识。
+
+## 9.1 任务提交之后发生了什么？
+
+当调用：
+
+```cpp
+UE::Tasks::Launch(...)
 ```
-ParallelFor(Count, [&](int32 Index)
+
+底层可以简化理解为以下过程。
+
+```mermaid
+flowchart TD
+    A["Launch 创建任务"] --> B["分配任务对象并保存 Lambda"]
+    B --> C["注册前置任务依赖"]
+    C --> D{"前置任务是否完成"}
+    D -->|"否"| E["等待依赖解除"]
+    E --> D
+    D -->|"是"| F["提交给底层调度器"]
+    F --> G["工作线程获取任务"]
+    G --> H["执行任务体"]
+    H --> I["保存返回结果"]
+    I --> J["处理嵌套任务与完成状态"]
+    J --> K["通知后续依赖任务"]
+    K --> L["释放相应任务引用"]
+```
+
+上图描述的是概念执行流程，等待依赖通常由任务完成通知驱动，无须持续轮询。具体实现与函数调用细节会随 UE5 小版本变化。
+
+---
+
+## 9.2 引擎源码主要位置
+
+以现代 UE5 源码目录为例。
+
+| 源码路径，相对于 `Runtime/Core` | 主要作用 |
+|---|---|
+| `Public/Tasks/Task.h` | 新任务系统的公开接口 |
+| `Public/Tasks/TaskPrivate.h` | 任务内部数据结构 |
+| `Public/Tasks/Pipe.h` | 串行任务管道 |
+| `Public/Async/TaskGraphInterfaces.h` | TaskGraph 接口 |
+| `Private/Async/TaskGraph.cpp` | TaskGraph 实现 |
+| `Public/Async/Fundamental/Scheduler.h` | 底层调度器 |
+| `Private/Async/Fundamental/Scheduler.cpp` | 调度器实现 |
+| `Public/Async/ParallelFor.h` | 并行循环 |
+| `Public/Async/Async.h` | Async 与 AsyncTask |
+| `Public/HAL/Runnable.h` | 自定义线程执行接口 |
+| `Public/HAL/RunnableThread.h` | 底层线程封装 |
+
+重点关注以下类型。
+
+```cpp
+UE::Tasks::FTask
+UE::Tasks::TTask
+UE::Tasks::Private::FTaskBase
+
+LowLevelTasks::FTask
+LowLevelTasks::FScheduler
+```
+
+`FTaskBase` 管理任务相关的依赖、引用和执行状态，`FScheduler` 属于底层调度系统。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/Core/FTaskBase_1?utm_source=chatgpt.com)
+
+---
+
+## 9.3 Work Stealing 工作窃取
+
+这是现代任务调度系统常用的负载均衡思想。
+
+假设存在 4 个工作线程。
+
+| 工作线程 | 待执行任务数量 |
+|---|---:|
+| Worker 1 | 20 |
+| Worker 2 | 10 |
+| Worker 3 | 0 |
+| Worker 4 | 0 |
+
+如果任务只能由原来的线程执行，那么 Worker 3 和 Worker 4 就会处于空闲状态。
+
+工作窃取允许空闲线程从其他线程可共享的任务队列中获取任务。
+
+```mermaid
+flowchart TD
+    A["Worker 1<br/>大量待执行任务"] --> B["本地任务队列"]
+    C["Worker 2<br/>部分待执行任务"] --> D["本地任务队列"]
+    E["Worker 3<br/>当前空闲"] -->|"获取可执行任务"| B
+    F["Worker 4<br/>当前空闲"] -->|"获取可执行任务"| D
+```
+
+收益包括：
+
+- 提高 CPU 利用率。
+- 减少工作线程空闲时间。
+- 降低任务分配不均造成的性能损失。
+- 减少所有线程竞争单一全局队列的压力。
+
+但具有明确线程亲和性限制的任务，例如指定 Game Thread 的任务，不能随意交给普通 Worker 执行。
+
+---
+
+## 9.4 为什么不建议在任务中大量 Wait？
+
+假设 8 个工作线程全部执行以下逻辑。
+
+```cpp
+// 示意代码
+void WorkerTask()
 {
-    Results[Index] = Calculate(Index);
-});
+    auto ChildTask = CreateAnotherTask();
+
+    ChildTask.Wait();
+}
 ```
 
-### **实战示例：批量计算敌人与玩家的距离**
+如果所有工作线程都占用着执行资源，并且同时等待其他尚未执行的任务，就可能产生任务饥饿、严重等待，甚至在特定依赖结构下导致死锁。
 
-```
-TArray<FVector> EnemyPositions;
-TArray<float> Distances;
+UE 的调度器具有相应的等待处理机制。
 
-// 假设已经在主线程收集敌人坐标
-const FVector PlayerPosition = FVector(100, 200, 0);
+特别需要注意版本差异，Epic 从 UE5.5 开始弃用了原有的 Busy Waiting（忙等待）机制，引入 Oversubscription（超额调度）机制，在等待期间可以唤醒其他线程继续处理工作。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/tasks-systems-in-unreal-engine?lang=en-US\&utm_source=chatgpt.com)
 
-// 提前分配结果数组
-Distances.SetNum(EnemyPositions.Num());
+但调度器的改进无法解决所有循环依赖问题。
 
-ParallelFor(EnemyPositions.Num(), [&](int32 Index)
+实际项目仍然应该优先使用任务依赖。
+
+---
+
+# 十、AsyncTask 异步任务与线程切换
+
+`AsyncTask` 是日常 UE Gameplay 开发中非常常用的接口。
+
+## 10.1 将任务切换到后台线程
+
+```cpp
+#include "Async/Async.h"
+
+void StartAsyncCalculation()
 {
-    // 每个任务写入不同的数组元素
-    // 不修改数组容量，也不直接访问 Actor
+    AsyncTask(
+        ENamedThreads::AnyBackgroundThreadNormalTask,
+        []()
+        {
+            // 后台计算
 
-    Distances[Index] = FVector::DistSquared(
-        PlayerPosition,
-        EnemyPositions[Index]
+            double Value = 0;
+
+            for (int32 i = 0; i < 100000; ++i)
+            {
+                Value += FMath::Sqrt(double(i));
+            }
+        }
     );
+}
+```
+
+---
+
+## 10.2 将计算结果切换回游戏主线程
+
+这是实际项目中最常用的写法之一。
+
+```cpp
+void AMyCharacter::CalculatePowerAsync()
+{
+    // 游戏线程复制需要的属性
+    const float AttackSnapshot = Attack;
+
+    const float CritSnapshot = CritRate;
+
+    // 使用弱引用保存当前角色
+    TWeakObjectPtr<AMyCharacter> WeakThis(this);
+
+    AsyncTask(
+        ENamedThreads::AnyBackgroundThreadNormalTask,
+
+        [WeakThis, AttackSnapshot, CritSnapshot]()
+        {
+            // 工作线程只使用普通数据
+            const float Result =
+                AttackSnapshot * (1.0f + CritSnapshot);
+
+            // 计算完成后切回游戏线程
+            AsyncTask(
+                ENamedThreads::GameThread,
+
+                [WeakThis, Result]()
+                {
+                    // 在游戏线程检查对象是否仍然有效
+                    if (AMyCharacter* Character =
+                            WeakThis.Get())
+                    {
+                        // 在游戏线程应用计算结果
+                        Character->CombatPower = Result;
+                    }
+                }
+            );
+        }
+    );
+}
+```
+
+执行流程：
+
+```mermaid
+sequenceDiagram
+    participant GT as Game Thread
+    participant WT as Worker Thread
+
+    GT->>GT: 复制角色攻击力与暴击率
+    GT->>WT: 提交异步任务
+
+    par 并行执行
+        WT->>WT: 计算战斗力
+        GT->>GT: 执行其他游戏逻辑
+    end
+
+    WT->>GT: 提交结果回调
+    GT->>GT: 检查角色是否有效
+    GT->>GT: 更新战斗力
+```
+
+这里示例中的数学运算非常简单，实际没有必要专门异步化，主要用于说明线程切换方法。高频更新还需要增加请求版本校验，避免旧结果覆盖新结果。
+
+---
+
+## 10.3 ENamedThreads 常用类型
+
+| 类型 | 作用 |
+|---|---|
+| `GameThread` | 游戏主线程 |
+| `ActualRenderingThread` | 实际渲染线程 |
+| `RHIThread` | RHI 线程 |
+| `AnyNormalThreadNormalTask` | 普通优先级工作任务 |
+| `AnyBackgroundThreadNormalTask` | 后台优先级工作任务 |
+| `AnyHiPriThreadNormalTask` | 高优先级工作线程相关任务 |
+
+需要注意，给一个任务设置高优先级，并不保证它马上执行，也无法消除其前置依赖。
+
+---
+
+# 十一、Async、TFuture 和 TPromise
+
+## 11.1 Async 是什么？
+
+`Async` 可以指定异步执行方式，并且返回一个 `TFuture`，用于之后获取任务结果。
+
+```cpp
+#include "Async/Async.h"
+
+TFuture<int32> Future = Async(
+    EAsyncExecution::ThreadPool,
+    []()
+    {
+        int32 Result = 0;
+
+        for (int32 i = 0; i < 1000; ++i)
+        {
+            Result += i;
+        }
+
+        return Result;
+    }
+);
+```
+
+这里：
+
+```cpp
+TFuture<int32>
+```
+
+表示未来可以获得一个 `int32` 类型的结果。
+
+---
+
+## 11.2 如何获取结果？
+
+```cpp
+// 判断异步任务是否已经完成
+if (Future.IsReady())
+{
+    // 获取计算结果
+    const int32 Result = Future.Get();
+
+    UE_LOG(
+        LogTemp,
+        Log,
+        TEXT("Result = %d"),
+        Result
+    );
+}
+```
+
+如果直接调用：
+
+```cpp
+Future.Get();
+```
+
+任务没有完成时会发生等待。
+
+---
+
+## 11.3 EAsyncExecution 常用类型
+
+| 类型 | 作用 |
+|---|---|
+| `TaskGraph` | 使用任务图系统执行短任务 |
+| `TaskGraphMainThread` | 在主线程任务系统中执行 |
+| `TaskGraphMainTick` | 在主线程 Tick 的相应执行位置执行 |
+| `Thread` | 在受支持的平台创建独立线程 |
+| `ThreadPool` | 使用全局队列线程池 |
+| `LargeThreadPool` | 使用大型线程池，受构建环境等条件影响 |
+
+具体枚举及可用性以当前引擎版本为准。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/Core/EAsyncExecution?lang=en-US\&utm_source=chatgpt.com)
+
+---
+
+## 11.4 TPromise 是什么？
+
+`TPromise` 可以理解为结果提供者。
+
+`TFuture` 是结果获取者。
+
+```cpp
+#include "Async/Future.h"
+
+TPromise<int32> Promise;
+
+// 获取对应的 Future
+TFuture<int32> Future = Promise.GetFuture();
+
+// 将 Promise 所有权移动给后台任务
+AsyncTask(
+    ENamedThreads::AnyBackgroundThreadNormalTask,
+
+    [Promise = MoveTemp(Promise)]() mutable
+    {
+        // 后台计算
+        int32 Result = 999;
+
+        // 将结果写入 Promise
+        Promise.SetValue(Result);
+    }
+);
+```
+
+之后可以使用 `Future` 获取结果。
+
+```mermaid
+flowchart LR
+    A["后台计算"] --> B["TPromise<br/>设置结果"]
+    B --> C["共享结果状态"]
+    C --> D["TFuture<br/>获取结果"]
+```
+
+适合需要自己控制结果产生时间的异步流程，例如将已有回调式接口包装成 Future 接口。
+
+---
+
+# 十二、ParallelFor 并行循环
+
+这是动作游戏中非常实用的多线程优化方法。
+
+## 12.1 普通 For 循环
+
+假设需要计算 10000 只怪物与玩家之间的距离。
+
+```cpp
+for (int32 i = 0; i < MonsterPositions.Num(); ++i)
+{
+    Distances[i] = FVector::DistSquared(
+        PlayerPosition,
+        MonsterPositions[i]
+    );
+}
+```
+
+普通循环会依次执行每一个元素。
+
+如果计算量很大，就会占用较多主线程时间。
+
+---
+
+## 12.2 使用 ParallelFor 优化
+
+```cpp
+#include "Async/ParallelFor.h"
+
+void CalculateMonsterDistances(
+    const FVector& PlayerPosition,
+    const TArray<FVector>& MonsterPositions,
+    TArray<double>& OutDistances)
+{
+    const int32 Count = MonsterPositions.Num();
+
+    // 提前分配数组空间
+    OutDistances.SetNumUninitialized(Count);
+
+    ParallelFor(
+        Count,
+
+        [&](int32 Index)
+        {
+            // 每个任务处理独立的数据位置
+            OutDistances[Index] =
+                FVector::DistSquared(
+                    PlayerPosition,
+                    MonsterPositions[Index]
+                );
+        }
+    );
+
+    // ParallelFor 返回时，
+    // 本次循环计算已经全部完成
+}
+```
+
+执行原理：
+
+```mermaid
+flowchart TD
+    A["10000 个怪物位置"] --> B["ParallelFor 拆分工作"]
+    B --> C["批次 1"]
+    B --> D["批次 2"]
+    B --> E["批次 3"]
+    B --> F["批次 N"]
+    C --> G["等待全部批次完成"]
+    D --> G
+    E --> G
+    F --> G
+    G --> H["继续后续逻辑"]
+```
+
+`ParallelFor` 使用任务系统分发循环工作，引擎可以动态调整实际分块及执行线程。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/Core/ParallelFor?utm_source=chatgpt.com)
+
+---
+
+## 12.3 ParallelFor 是同步还是异步？
+
+**对于调用者，普通 ParallelFor 是同步汇合的并行接口。**
+
+例如：
+
+```cpp
+ParallelFor(10000, [](int32 Index)
+{
+    // 复杂计算
 });
 
-// ParallelFor 返回后，所有循环任务已经完成
+// 必须等上面的并行循环结束
+ApplyResult();
 ```
 
-<img width="740" height="396" alt="image" src="https://github.com/user-attachments/assets/3eae6e64-f2f4-46fc-a46c-aa0043902ac6" />
+虽然内部可能由多个线程同时计算，但执行到 `ApplyResult()` 时，前面的循环已经全部完成。
 
-### **错误用法**
+调用线程本身也可能参与部分计算。
 
-```
+这是非常高频的面试题。
+
+---
+
+## 12.4 ParallelFor 常见错误
+
+### 错误一：多个线程同时 Add
+
+```cpp
 TArray<int32> Results;
 
-ParallelFor(1000, [&](int32 Index)
+ParallelFor(10000, [&](int32 Index)
 {
-    // 错误：多个线程同时修改 TArray
+    // 错误！多个线程同时修改数组结构
     Results.Add(Index);
 });
 ```
 
-原因是 `TArray::Add()` 可能修改数组长度、容量并触发内存重新分配。
+原因：
 
-正确写法：
+`TArray::Add()` 可能涉及：
 
-```
+- 修改元素数量。
+- 分配新的内存。
+- 扩容。
+- 移动原有元素。
+- 释放旧内存。
+
+多个线程同时执行这些操作会产生数据竞争。
+
+即使提前调用 `Reserve()`，也没有解决多个线程同时修改元素数量的问题。
+
+### 正确写法
+
+```cpp
 TArray<int32> Results;
-Results.SetNum(1000);
 
-ParallelFor(1000, [&](int32 Index)
+// 提前创建固定数量的元素
+Results.SetNumUninitialized(10000);
+
+ParallelFor(10000, [&](int32 Index)
 {
-    // 每个线程处理独立元素
-    Results[Index] = Index * 2;
+    // 每个任务只写自己的独立元素
+    Results[Index] = Index;
 });
 ```
 
-前提是元素之间独立，并且其他线程不会同时调整数组结构。
+前提是执行期间数组不会扩容、缩容或被其他线程修改相同元素，各个元素自身也不存在共享可变状态。
 
-### **ParallelFor 是异步还是同步？**
+---
 
-这是非常经典的面试问题。
+### 错误二：直接修改 Actor
 
-**ParallelFor 内部是并行执行的，但对于调用者来说是同步接口。**
-
-调用线程通常也可以参与计算，并且必须等待整个循环结束后才能继续执行后面的代码。
-
-### **适用场景**
-
-适合批量距离计算、AI 评分、空间数据处理、顶点计算、纯数学运算等相互独立的 CPU 任务。
-
-不适合直接遍历并修改 Actor、批量执行 GAS 技能、执行存在复杂数据依赖的逻辑，或者每个元素计算量非常小的循环。
-
-## **6. FRunnable + FRunnableThread —— 自定义线程**
-
-前面的接口主要是向现有调度系统提交任务。
-
-`FRunnableThread` 则可以创建独立线程，`FRunnable` 定义该线程具体执行什么工作。
-
-### **FRunnable 生命周期**
-
-<img width="740" height="577" alt="image" src="https://github.com/user-attachments/assets/999c92d1-e9ac-4ed4-84a9-dfe385c36fa8" />
-
-|方法|作用|
-|---|---|
-|`Init()`|线程初始化，返回 false 表示初始化失败|
-|`Run()`|线程真正执行的逻辑|
-|`Stop()`|请求线程停止|
-|`Exit()`|正常退出时的清理工作|
-|`WaitForCompletion()`|等待线程彻底结束|
-
-### **完整 C++ 示例**
-
-下面创建一个带事件唤醒机制的长期工作线程，避免使用无限循环持续占用 CPU。
-
+```cpp
+ParallelFor(Monsters.Num(), [&](int32 Index)
+{
+    // 危险！直接跨线程修改 Actor
+    Monsters[Index]->SetActorLocation(
+        FVector::ZeroVector
+    );
+});
 ```
+
+推荐分成三个阶段。
+
+```mermaid
+flowchart TD
+    A["Game Thread<br/>获取所有怪物位置"] --> B["普通 FVector 数据数组"]
+    B --> C["ParallelFor<br/>计算新的目标位置"]
+    C --> D["结果数组"]
+    D --> E["Game Thread<br/>应用移动结果"]
+```
+
+实际角色移动还需要遵守碰撞和 CharacterMovementComponent 的更新规则。
+
+---
+
+## 12.5 什么情况下适合 ParallelFor？
+
+| 场景 | 推荐程度 |
+|---|---|
+| 大量怪物距离计算 | ★★★★★ |
+| 大量目标角度筛选 | ★★★★★ |
+| 大量 AI 效用评分 | ★★★★★ |
+| 大量独立数学运算 | ★★★★★ |
+| 批量顶点或位置计算 | ★★★★★ |
+| 批量数据解码 | ★★★★ |
+| 只有几个简单对象 | 不推荐 |
+| 每个循环都需要加同一把锁 | 不推荐 |
+| 直接调用 Actor 修改接口 | 不推荐 |
+| 循环中进行长时间阻塞 I/O | 不推荐 |
+
+---
+
+# 十三、FRunnable 自定义线程
+
+## 13.1 什么是 FRunnable？
+
+`FRunnable` 是 UE 对自定义线程执行逻辑的抽象接口。
+
+`FRunnableThread` 负责创建和管理真正的线程执行环境。
+
+适合以下场景：
+
+- 长时间运行的后台计算。
+- 持续监听专用设备。
+- 自定义网络数据处理服务。
+- 持续消费后台任务队列。
+- 第三方 SDK 的线程接入。
+- 有特殊线程亲和性要求的工作。
+
+---
+
+## 13.2 FRunnable 生命周期
+
+| 函数 | 作用 |
+|---|---|
+| `Init()` | 在线程中初始化 |
+| `Run()` | 执行线程主要逻辑 |
+| `Stop()` | 请求线程停止 |
+| `Exit()` | 退出前清理 |
+| `WaitForCompletion()` | 等待线程真正执行完毕 |
+
+```mermaid
+flowchart TD
+    A["创建 FRunnable 对象"] --> B["FRunnableThread::Create"]
+    B --> C["Init 初始化"]
+    C --> D{"初始化成功"}
+    D -->|"是"| E["Run 执行线程循环"]
+    D -->|"否"| I["结束线程"]
+    F["外部调用 Stop"] --> G["设置停止标记并唤醒"]
+    G --> E
+    E --> H["Run 返回"]
+    H --> J["Exit 清理"]
+    J --> I
+    I --> K["等待完成并释放对象"]
+```
+
+正常初始化成功时，线程按 `Init → Run → Exit` 的流程执行。`Stop()` 一般由外部请求停止，并不代表线程已经退出。[Epic Developer Community](https://dev.epicgames.com/documentation/en-us/unreal-engine/API/Runtime/Core/FRunnable?utm_source=chatgpt.com)
+
+---
+
+## 13.3 完整 C++ 示例
+
+以下实现一个能够接收任务、休眠等待和安全退出的后台工作线程。
+
+```cpp
 #include "CoreMinimal.h"
 #include "HAL/Runnable.h"
 #include "HAL/RunnableThread.h"
 #include "HAL/PlatformProcess.h"
 #include "HAL/Event.h"
-#include "Templates/Atomic.h"
+#include "Containers/Queue.h"
+#include <atomic>
 
-class FMyWorker final : public FRunnable
+class FCombatWorker : public FRunnable
 {
-private:
+public:
 
-    // 操作系统线程的 UE 封装
+    // 控制线程是否需要停止
+    std::atomic<bool> bStopRequested{false};
+
+    // 底层线程对象
     FRunnableThread* Thread = nullptr;
 
-    // 用于线程停止与跨线程通信
-    TAtomic<bool> bRunning{true};
-
-    // 自动重置事件：没有工作时让线程等待
+    // 用于唤醒线程
     FEvent* WakeEvent = nullptr;
+
+    // 多生产者，单消费者任务队列
+    TQueue<int32, EQueueMode::Mpsc> JobQueue;
 
 public:
 
-    FMyWorker()
+    FCombatWorker()
     {
+        // 创建自动重置事件
         WakeEvent =
             FPlatformProcess::GetSynchEventFromPool(false);
     }
 
     bool Start()
     {
-        // 防止重复创建线程
-        if (Thread != nullptr)
+        if (Thread || bStopRequested.load())
         {
             return false;
         }
 
-        bRunning.Store(true);
-
+        // 创建工作线程
         Thread = FRunnableThread::Create(
             this,
-            TEXT("MyCustomWorker")
+            TEXT("CombatWorker")
         );
 
         return Thread != nullptr;
@@ -806,1525 +1752,2287 @@ public:
 
     virtual bool Init() override
     {
-        // 初始化线程相关资源
+        // 初始化线程内部需要的数据
         return true;
     }
 
     virtual uint32 Run() override
     {
-        while (bRunning.Load())
+        while (!bStopRequested.load())
         {
-            // 无工作时进入等待状态
+            // 没有任务时阻塞等待
+            // 避免空循环占满 CPU
             WakeEvent->Wait();
 
-            if (!bRunning.Load())
-            {
-                break;
-            }
+            int32 Job;
 
-            // 被唤醒后执行后台工作
-            DoWork();
+            // 取出队列中的任务
+            while (!bStopRequested.load()
+                && JobQueue.Dequeue(Job))
+            {
+                ProcessJob(Job);
+            }
         }
 
         return 0;
     }
 
-    void NotifyWork()
+    void ProcessJob(int32 Job)
     {
-        // 通知后台线程有工作需要处理
+        // 使用普通数据进行计算
+        // 不直接操作游戏世界中的 UObject
+
+        const int64 Result =
+            int64(Job) * int64(Job);
+
+        UE_LOG(
+            LogTemp,
+            Log,
+            TEXT("Result = %lld"),
+            static_cast<long long>(Result)
+        );
+    }
+
+    void AddJob(int32 Job)
+    {
+        // 放入线程安全队列
+        JobQueue.Enqueue(Job);
+
+        // 唤醒工作线程
         WakeEvent->Trigger();
     }
 
     virtual void Stop() override
     {
-        // 设置退出标记
-        bRunning.Store(false);
+        // 发出停止请求
+        bStopRequested.store(true);
 
-        // 防止线程还阻塞在 Wait 中
+        // 防止线程仍阻塞在 Wait 中
         WakeEvent->Trigger();
     }
 
     virtual void Exit() override
     {
-        // 清理工作线程内部资源
+        // 清理线程内部资源
     }
 
-    void DoWork()
+    virtual ~FCombatWorker() override
     {
-        // 执行后台计算
-        // 不直接修改 Actor、Component、UI
-    }
-
-    virtual ~FMyWorker() override
-    {
-        // 由拥有者线程调用析构
         Stop();
 
         if (Thread)
         {
-            // 确保 Run 已经结束
+            // 等待 Run 完全退出
             Thread->WaitForCompletion();
 
+            // 释放线程
             delete Thread;
             Thread = nullptr;
         }
 
-        // 此时线程已不再访问 Event
-        FPlatformProcess::ReturnSynchEventToPool(WakeEvent);
-        WakeEvent = nullptr;
+        if (WakeEvent)
+        {
+            // 归还事件对象
+            FPlatformProcess::ReturnSynchEventToPool(
+                WakeEvent
+            );
+
+            WakeEvent = nullptr;
+        }
     }
 };
 ```
 
 使用方式：
 
-```
-TUniquePtr<FMyWorker> Worker = MakeUnique<FMyWorker>();
+```cpp
+// 通常作为管理器的成员变量长期保存
+TUniquePtr<FCombatWorker> Worker;
+
+// 创建后台线程
+Worker = MakeUnique<FCombatWorker>();
 
 if (Worker->Start())
 {
-    Worker->NotifyWork();
+    // 提交任务
+    Worker->AddJob(100);
+    Worker->AddJob(200);
 }
 
-// 不再使用时，由拥有者线程释放
+// 在系统关闭时执行
+// 先确保其他生产者已经停止提交任务
 Worker.Reset();
 ```
 
-这个示例演示的是事件通知和安全退出。如果每次通知都代表一条必须执行的独立工作，还需要搭配任务队列，因为多次 `Trigger()` 可能合并为一次唤醒。
+这个示例采用停止时允许丢弃积压任务的策略。实际项目如果要求所有任务必须完成，需要增加停止接收、清空队列和退出确认机制。
 
-### **FRunnable 的适用场景**
+此外，销毁操作应由外部所有者执行，避免工作线程等待自己退出。
 
-例如长期 Socket 接收、外部硬件通信、持续数据流处理、独立文件服务，以及需要专用线程上下文的第三方 SDK。
+---
 
-如果只是计算一次敌人距离或者执行一次资源处理，通常没有必要创建 FRunnableThread，直接使用任务系统或线程池更合适。
+## 13.4 为什么不直接使用 while 死循环？
 
-# **五、UE 线程池（Thread Pool）底层原理**
+错误写法：
 
-## **1. 为什么需要线程池？**
-
-假设有 1000 个敌人需要进行 AI 计算。
-
-如果为每个敌人创建一个操作系统线程，会产生大量的线程栈内存开销、线程创建和销毁开销、上下文切换开销。
-
-线程池则提前创建一定数量的工作线程，并让这些线程重复执行不同的任务。
-
-<img width="737" height="530" alt="image" src="https://github.com/user-attachments/assets/5d38f3b7-9d0f-407f-a157-7ace103d4f8f" />
-
-## **2. UE 线程池核心类型**
-
-|类型|中文解释|
-|---|---|
-|`FQueuedThreadPool`|线程池抽象接口|
-|`FQueuedThreadPoolBase`|常见线程池实现|
-|`FQueuedThread`|线程池中的工作线程封装|
-|`IQueuedWork`|等待执行的工作接口|
-|`GThreadPool`|全局通用线程池|
-|`FEvent`|用于等待与唤醒的同步事件|
-
-典型源码位置：
-
-```
-Runtime/Core/Public/Misc/QueuedThreadPool.h
-Runtime/Core/Private/HAL/ThreadingBase.cpp
-Runtime/Core/Public/Async/AsyncWork.h
-```
-
-## **3. 线程池执行过程**
-
-以传统 `FQueuedThreadPool` 实现为例：
-
-```
-AddQueuedWork()
-    │
-    ├── 存在空闲线程
-    │       ├── 将工作交给空闲线程
-    │       └── 触发事件唤醒线程
-    │
-    └── 不存在空闲线程
-            └── 将任务加入等待队列
-
-Worker Thread
-    │
-    ├── FEvent::Wait()
-    ├── 被唤醒
-    ├── IQueuedWork::DoThreadedWork()
-    ├── 尝试获取下一个工作
-    └── 无工作时重新进入等待状态
-```
-
-线程池核心思想是：
-
-**生产者负责提交任务，消费者负责执行任务，没有任务时休眠，有任务时唤醒。**
-
-## **4. FAsyncTask**
-
-`FAsyncTask` 是基于传统后台工作和线程池的任务封装。
-
-```
-#include "Async/AsyncWork.h"
-
-class FCalculateTask : public FNonAbandonableTask
+```cpp
+while (!bStopRequested)
 {
-    friend class FAsyncTask<FCalculateTask>;
+    if (HasTask())
+    {
+        ExecuteTask();
+    }
+}
+```
 
+即使没有任务，它仍然会不停地查询。
+
+这会浪费 CPU 时间。
+
+更好的方式是使用：
+
+```cpp
+WakeEvent->Wait();
+```
+
+没有任务时让线程进入等待状态。
+
+当任务到来时：
+
+```cpp
+WakeEvent->Trigger();
+```
+
+唤醒线程继续执行。
+
+---
+
+# 十四、多线程同步机制
+
+多线程开发中，最麻烦的问题通常是多个线程共同访问一份数据。
+
+## 14.1 常见同步方式
+
+| 同步方式 | UE / C++ 类型 | 主要用途 |
+|---|---|---|
+| 互斥锁 | `FCriticalSection` | 保护共享资源 |
+| 作用域锁 | `FScopeLock` | 自动加锁和解锁 |
+| 读写锁 | `FRWLock` | 多读少写场景 |
+| 原子操作 | `std::atomic` | 计数器、停止标记 |
+| 事件 | `FEvent` | 线程等待与唤醒 |
+| 线程安全队列 | `TQueue` | 多线程消息传递 |
+| 任务依赖 | `Prerequisites` | 控制任务执行顺序 |
+| 任务管道 | `FPipe` | 避免多个任务同时访问资源 |
+| 双缓冲 | Double Buffer | 隔离读写数据 |
+
+---
+
+# 十五、Race Condition 竞态条件
+
+## 15.1 什么是竞态条件？
+
+当多个线程的执行先后顺序影响程序最终结果时，就可能产生竞态条件。
+
+例如：
+
+```cpp
+int32 KillCount = 0;
+```
+
+两个线程同时执行：
+
+```cpp
+KillCount++;
+```
+
+很多人认为执行完后必然等于 2。
+
+实际上，普通自增操作通常涉及：
+
+1. 从内存读取数据。
+2. 加 1。
+3. 将结果写回内存。
+
+可以用下面的交错过程理解丢失更新的现象。
+
+| 步骤 | 线程 A | 线程 B | KillCount |
+|---|---|---|---:|
+| 1 | 读取 0 | — | 0 |
+| 2 | — | 读取 0 | 0 |
+| 3 | 计算 0+1 | — | 0 |
+| 4 | — | 计算 0+1 | 0 |
+| 5 | 写入 1 | — | 1 |
+| 6 | — | 写入 1 | 1 |
+
+最终可能只得到 1。
+
+更严格地说，C++ 中没有同步保护的并发读写普通变量构成 **Data Race（数据竞争）**，属于未定义行为，实际结果并不限于上面的情况。
+
+---
+
+# 十六、Mutex 互斥锁与 FScopeLock
+
+## 16.1 FCriticalSection
+
+互斥锁能够确保同一时间只有一个线程进入受保护的临界区。
+
+```cpp
+#include "HAL/CriticalSection.h"
+#include "Misc/ScopeLock.h"
+
+class FCombatStatistics
+{
 private:
 
-    int32 Result = 0;
+    int32 KillCount = 0;
+
+    mutable FCriticalSection Mutex;
 
 public:
 
-    void DoWork()
+    void AddKill()
     {
-        // 后台线程执行的工作
-        for (int32 i = 0; i < 10000; ++i)
-        {
-            Result += i;
-        }
-    }
-
-    int32 GetResult() const
-    {
-        return Result;
-    }
-
-    FORCEINLINE TStatId GetStatId() const
-    {
-        RETURN_QUICK_DECLARE_CYCLE_STAT(
-            FCalculateTask,
-            STATGROUP_ThreadPoolAsyncTasks
-        );
-    }
-};
-```
-
-启动任务：
-
-```
-FAsyncTask<FCalculateTask>* Task =
-    new FAsyncTask<FCalculateTask>();
-
-// 提交到后台线程池
-Task->StartBackgroundTask();
-```
-
-后续检查任务：
-
-```
-if (Task && Task->IsDone())
-{
-    Task->EnsureCompletion();
-
-    int32 Result = Task->GetTask().GetResult();
-
-    delete Task;
-    Task = nullptr;
-}
-```
-
-如果对象即将销毁而任务尚未完成，需要先确保任务结束，再释放任务对象。
-
-## **5. FAutoDeleteAsyncTask**
-
-与 `FAsyncTask` 类似，但是任务完成后自动销毁自身。
-
-```
-(new FAutoDeleteAsyncTask<FMyTask>())
-    ->StartBackgroundTask();
-```
-
-|对比|FAsyncTask|FAutoDeleteAsyncTask|
-|---|---|---|
-|生命周期|手动管理|完成后自动销毁|
-|获取结果|可以|需要额外结果传递机制|
-|完成状态查询|可以|不应持有对象指针进行查询|
-|适用场景|需要管理任务状态|提交后无需管理任务对象|
-
-# **六、UE5 任务调度器底层原理**
-
-这是中高级 UE 客户端面试的重要内容。
-
-## **1. 为什么任务系统比普通线程池更复杂？**
-
-普通线程池主要解决：
-
-```
-有任务 → 分配线程 → 执行任务
-```
-
-任务系统还需要处理：
-
-任务优先级、任务依赖、命名线程、嵌套任务、负载均衡、工作窃取和线程等待。
-
-现代 UE5 的任务调度可以重点关注以下源码：
-
-```
-Runtime/Core/Public/Tasks/Task.h
-Runtime/Core/Public/Tasks/TaskPrivate.h
-Runtime/Core/Public/Tasks/Pipe.h
-
-Runtime/Core/Public/Async/TaskGraphInterfaces.h
-Runtime/Core/Private/Async/TaskGraph.cpp
-
-Runtime/Core/Public/Async/Fundamental/Task.h
-Runtime/Core/Public/Async/Fundamental/Scheduler.h
-Runtime/Core/Private/Async/Fundamental/Scheduler.cpp
-```
-
-## **2. LowLevelTasks（底层任务系统）**
-
-现代 UE5 的任务系统可以从逻辑上分为三层。
-
-<img width="737" height="511" alt="image" src="https://github.com/user-attachments/assets/f30842af-f427-488f-a87f-2e93c641d4e0" />
-
-其中：
-
-`LowLevelTasks::FTask` 表示底层可执行任务，`LowLevelTasks::FScheduler` 负责底层任务调度及工作线程管理。
-
-上层 `UE::Tasks` 负责组织更丰富的任务依赖、完成状态和结果。
-
-## **3. DAG 有向无环图**
-
-DAG 全称 Directed Acyclic Graph。
-
-任务系统通过 DAG 表达任务之间的执行依赖。
-
-<img width="737" height="470" alt="image" src="https://github.com/user-attachments/assets/7760ec98-2e94-47e9-9cd8-bf8695a1bb40" />
-
-在概念上，可以通过依赖计数来理解调度过程：
-
-```
-// 伪代码，不是 UE 实际源码
-struct FTaskNode
-{
-    // 尚未完成的前置任务数量
-    Atomic<int> PendingDependencies;
-
-    // 当前任务完成后可以尝试调度的后续任务
-    Array<FTaskNode*> SubsequentTasks;
-};
-```
-
-任务 A 完成：
-
-```
-// 伪代码
-for (FTaskNode* Next : SubsequentTasks)
-{
-    // 原子操作减少依赖数量
-    if (--Next->PendingDependencies == 0)
-    {
-        // 所有依赖都已完成
-        Scheduler.Enqueue(Next);
-    }
-}
-```
-
-实际 UE 实现还涉及任务状态、原子操作、任务生命周期和竞争条件处理，但核心思想相同：只有依赖满足后，任务才能进入可执行状态。
-
-## **4. Work Stealing（工作窃取）**
-
-如果每个线程只处理自己的任务队列，可能导致负载不均衡。
-
-<img width="737" height="381" alt="image" src="https://github.com/user-attachments/assets/6bd2e8d8-86bd-43f0-9118-1fb1b82510eb" />
-
-工作窃取的作用主要是减少线程空闲、改善负载均衡、降低所有线程竞争同一个中央队列的压力。
-
-需要注意，并不是 UE 所有线程池都采用完全相同的工作窃取实现。传统 `FQueuedThreadPool` 和现代 `LowLevelTasks` 调度器应当区分理解。
-
-# **七、UE 线程安全与线程同步（面试重点）**
-
-多线程开发中，最困难的不是如何创建线程，而是如何保证多个线程正确访问数据。
-
-## **1. Race Condition（竞态条件）**
-
-例如：
-
-```
-int32 Health = 100;
-```
-
-线程 A：
-
-```
-Health -= 20;
-```
-
-线程 B：
-
-```
-Health -= 30;
-```
-
-预期结果是 50，但实际可能出现错误。
-
-因为 `Health -= 20` 通常包含读取、计算、写回三个逻辑步骤。
-
-<img width="737" height="234" alt="image" src="https://github.com/user-attachments/assets/853e395d-74f8-4699-927d-e87820d5547b" />
-
-这是典型的丢失更新问题。从 C++ 内存模型角度来说，这种未同步的并发读写属于 Data Race（数据竞争），会导致未定义行为，实际结果不局限于图中的两种情况。
-
-## **2. UE 常用线程同步工具**
-
-|类型|中文名称|用途|
-|---|---|---|
-|`FCriticalSection`|临界区 / 互斥锁|保护共享数据|
-|`FScopeLock`|作用域锁|自动加锁、解锁|
-|`FRWLock`|读写锁|多线程读、独占写|
-|`FReadScopeLock`|读作用域锁|共享读取|
-|`FWriteScopeLock`|写作用域锁|独占修改|
-|`TAtomic`|原子变量|原子读写及修改|
-|`FEvent`|同步事件|等待和唤醒线程|
-|`TQueue`|队列|支持特定模式的线程通信|
-|`FPlatformAtomics`|平台原子操作|底层原子指令封装|
-|`thread_local`|线程局部存储|每个线程拥有独立数据|
-
-## **3. FCriticalSection（互斥锁）**
-
-```
-#include "HAL/CriticalSection.h"
-
-FCriticalSection Mutex;
-int32 Health = 100;
-```
-
-线程安全地修改：
-
-```
-Mutex.Lock();
-
-Health -= 20;
-
-Mutex.Unlock();
-```
-
-当线程 A 获得锁后，线程 B 如果也尝试获得该锁，必须等待线程 A 释放锁。
-
-### **更推荐 FScopeLock**
-
-```
-#include "Misc/ScopeLock.h"
-
-void ModifyHealth(int32 Damage)
-{
-    // 构造时自动加锁
-    FScopeLock Lock(&Mutex);
-
-    Health -= Damage;
-
-    // 函数退出时自动解锁
-}
-```
-
-这属于 RAII（Resource Acquisition Is Initialization，资源获取即初始化）思想。
-
-```
-{
-    FScopeLock Lock(&Mutex);
-
-    // 临界区
-    ModifySharedData();
-
-} // Lock 对象析构，自动解锁
-```
-
-优点是即使函数提前 `return`，锁对象也会正常析构，不容易发生忘记解锁的问题。
-
-### **锁粒度**
-
-错误设计：
-
-```
-void Process()
-{
-    FScopeLock Lock(&Mutex);
-
-    // 整个耗时计算都在锁内
-    HeavyCalculation();
-
-    SharedResult = 100;
-}
-```
-
-更合理的设计：
-
-```
-void Process()
-{
-    // 假设计算不依赖共享可变数据
-    int32 Result = HeavyCalculation();
-
-    {
-        // 只对共享数据写入进行保护
+        // 加锁
         FScopeLock Lock(&Mutex);
 
-        SharedResult = Result;
+        ++KillCount;
+
+        // 函数结束自动解锁
     }
-}
+
+    int32 GetKillCount() const
+    {
+        // 读取同样需要遵守加锁规则
+        FScopeLock Lock(&Mutex);
+
+        return KillCount;
+    }
+};
 ```
 
-锁保护的范围越大，其他线程等待的时间通常就越长。
+---
 
-## **4. FRWLock（读写锁）**
+## 16.2 FScopeLock 原理
 
-普通互斥锁同一时刻只允许一个线程进入。
+`FScopeLock` 使用 C++ 的 RAII 机制。
 
-读写锁允许多个线程同时读，但是写入必须独占。
+RAII：
 
-<img width="737" height="218" alt="image" src="https://github.com/user-attachments/assets/96f1225a-c034-4f59-8192-675703bd696d" />
+**Resource Acquisition Is Initialization（资源获取即初始化）**
 
-代码：
+简化理解：
 
-```
-#include "HAL/PlatformRWLock.h"
-#include "Misc/ScopeRWLock.h"
-
-FRWLock RWLock;
-TMap<int32, float> SkillData;
-```
-
-读取数据：
-
-```
-float GetDamage(int32 SkillID)
+```cpp
+class FSimpleScopeLock
 {
-    FReadScopeLock Lock(RWLock);
+private:
 
-    // 多个线程可以同时读取
-    return SkillData.FindRef(SkillID);
-}
+    FCriticalSection* Mutex;
+
+public:
+
+    FSimpleScopeLock(FCriticalSection* InMutex)
+        : Mutex(InMutex)
+    {
+        // 构造时加锁
+        Mutex->Lock();
+    }
+
+    ~FSimpleScopeLock()
+    {
+        // 析构时解锁
+        Mutex->Unlock();
+    }
+};
 ```
 
-修改数据：
+即使函数中途 `return`，作用域结束时也会自动解锁。
 
+---
+
+## 16.3 如何降低锁竞争？
+
+错误写法：
+
+```cpp
+FScopeLock Lock(&Mutex);
+
+// 持有锁期间执行大量计算
+CalculateAllMonsterAI();
+
+SharedResults.Add(Result);
 ```
-void SetDamage(int32 SkillID, float Damage)
+
+其他线程在此期间无法进入相同的临界区。
+
+优化写法：
+
+```cpp
+// 先计算自己的数据
+FResult Result = CalculateMonsterAI();
+
+// 只在提交共享数据时加锁
 {
-    FWriteScopeLock Lock(RWLock);
+    FScopeLock Lock(&Mutex);
 
-    // 写入操作独占
-    SkillData.Add(SkillID, Damage);
+    SharedResults.Add(MoveTemp(Result));
 }
 ```
 
-比较适合读多写少的数据，例如技能数值查询表、AI 配置缓存等。
+核心原则：
 
-但是读写锁不一定比互斥锁快。数据量很小、锁持有时间很短或读写竞争严重时，读写锁自身的管理成本可能更高。
+**尽量缩小临界区，避免持有锁时进行耗时计算、等待其他任务和执行未知回调。**
 
-## **5. TAtomic（原子变量）**
+---
 
-原子操作是从其他线程观察时不可分割的操作。
+# 十七、Atomic 原子操作
 
+## 17.1 什么是原子操作？
+
+原子操作确保其他线程不会观察到该原子操作执行一半的中间状态。
+
+例如多个线程同时累加击杀数量。
+
+```cpp
+#include <atomic>
+
+std::atomic<int32> KillCount{0};
+
+void AddKill()
+{
+    KillCount.fetch_add(
+        1,
+        std::memory_order_relaxed
+    );
+}
 ```
-#include "Templates/Atomic.h"
 
-TAtomic<int32> Counter{0};
-```
-
-多个线程执行：
-
-```
-Counter.FetchAdd(1);
-```
+在单纯统计数量的场景下，`relaxed` 可以满足需求。
 
 读取：
 
-```
-int32 Value = Counter.Load();
-```
-
-设置：
-
-```
-Counter.Store(100);
-```
-
-### **原子操作的底层原理**
-
-CPU 通常通过硬件提供的原子读改写指令及缓存一致性机制实现原子操作。
-
-常见概念：
-
-|名词|中文解释|
-|---|---|
-|CAS|Compare And Swap，比较并交换|
-|RMW|Read Modify Write，读改写操作|
-|Memory Barrier|内存屏障|
-|Cache Coherence|缓存一致性|
-|Memory Ordering|内存顺序|
-|Acquire|获取语义|
-|Release|释放语义|
-
-CAS 可以理解为：
-
-```
-// 逻辑伪代码，实际过程由原子操作完成
-
-if (CurrentValue == ExpectedValue)
-{
-    CurrentValue = NewValue;
-    return true;
-}
-
-return false;
-```
-
-### **原子变量能代替锁吗？**
-
-不能完全代替。
-
-例如：
-
-```
-TAtomic<int32> Health{100};
-TAtomic<int32> Shield{50};
-```
-
-虽然两个变量各自是原子的，但下面的组合逻辑不是一个整体原子操作：
-
-```
-// 检查护盾
-if (Shield.Load() >= 20)
-{
-    Shield.FetchSub(20);
-}
-else
-{
-    Health.FetchSub(20);
-}
-```
-
-多个线程可能同时通过护盾判断，导致扣除结果错误。
-
-因此原子变量适合简单计数、状态标记等场景；涉及多个变量的一致性或复杂业务逻辑，通常需要锁或专门的并发算法。
-
-## **6. FEvent（线程事件）**
-
-`FEvent` 主要用于线程间的等待和通知。
-
-```
-FEvent* Event =
-    FPlatformProcess::GetSynchEventFromPool(false);
-```
-
-线程 A：
-
-```
-// 阻塞当前线程，直到事件被触发
-Event->Wait();
-```
-
-线程 B：
-
-```
-// 唤醒等待事件的线程
-Event->Trigger();
-```
-
-使用完毕，并确保没有线程继续访问事件后：
-
-```
-FPlatformProcess::ReturnSynchEventToPool(Event);
-```
-
-### **自动重置与手动重置**
-
-|类型|行为|
-|---|---|
-|Auto Reset|通常释放一个等待者后自动恢复未触发状态|
-|Manual Reset|触发后保持有信号状态，直到主动调用 Reset|
-
-```
-// 自动重置
-FEvent* AutoEvent =
-    FPlatformProcess::GetSynchEventFromPool(false);
-
-// 手动重置
-FEvent* ManualEvent =
-    FPlatformProcess::GetSynchEventFromPool(true);
-```
-
-相比下面这种不断轮询的写法：
-
-```
-while (!bHasWork.Load())
-{
-    // 持续占用 CPU
-}
-```
-
-使用 `FEvent` 能让没有工作可做的线程进入等待状态。
-
-## **7. TQueue（线程安全队列）**
-
-`TQueue` 非常适合在工作线程和 Game Thread 之间传递计算结果。
-
-```
-#include "Containers/Queue.h"
-
-TQueue<int32, EQueueMode::Mpsc> ResultQueue;
-```
-
-工作线程：
-
-```
-ResultQueue.Enqueue(100);
-ResultQueue.Enqueue(200);
-```
-
-主线程：
-
-```
-int32 Result;
-
-while (ResultQueue.Dequeue(Result))
-{
-    // 处理后台线程计算结果
-    UE_LOG(LogTemp, Log, TEXT("%d"), Result);
-}
-```
-
-### **SPSC 和 MPSC**
-
-|模式|英文|含义|
-|---|---|---|
-|SPSC|Single Producer Single Consumer|单生产者、单消费者|
-|MPSC|Multiple Producers Single Consumer|多生产者、单消费者|
-|MPMC|Multiple Producers Multiple Consumers|多生产者、多消费者|
-
-UE 的 `TQueue` 支持 SPSC、MPSC 等模式，但不能直接将 MPSC 当成 MPMC 使用。
-
-<img width="738" height="405" alt="image" src="https://github.com/user-attachments/assets/b093c7b8-8234-493d-a14f-594140b80668" />
-
-这种设计非常适合大型动作游戏，将数据计算和游戏状态修改分离。
-
-# **八、多线程常见问题**
-
-## **1. Deadlock（死锁）**
-
-线程 A 持有锁 A，等待锁 B。
-
-线程 B 持有锁 B，等待锁 A。
-
-<img width="740" height="404" alt="image" src="https://github.com/user-attachments/assets/f70ff4be-b30e-4487-863e-abaaf41d19cc" />
-
-错误代码：
-
-```
-// 线程 A
-{
-    FScopeLock LockA(&MutexA);
-    FScopeLock LockB(&MutexB);
-}
-```
-
-```
-// 线程 B
-{
-    FScopeLock LockB(&MutexB);
-    FScopeLock LockA(&MutexA);
-}
-```
-
-解决办法之一是统一锁的获取顺序：
-
-```
-// 所有线程都按照 A -> B 的顺序加锁
-
-FScopeLock LockA(&MutexA);
-FScopeLock LockB(&MutexB);
-```
-
-### **UE 中另一种常见死锁**
-
-```
-Game Thread
-    ↓
-等待 Worker 完成
-
-Worker Thread
-    ↓
-等待 Game Thread 执行回调
-
-双方互相等待
-    ↓
-游戏卡死
-```
-
-例如主线程调用 Future.Get()，而后台任务必须等待主线程处理某个任务后才能返回结果。
-
-这种问题即使没有显式互斥锁，也可能发生。
-
-## **2. Thread Starvation（线程饥饿）**
-
-某些任务因为优先级、资源竞争等原因，长时间得不到执行机会。
-
-例如大量高优先级计算持续进入调度器，低优先级任务一直无法及时执行。
-
-## **3. Priority Inversion（优先级反转）**
-
-高优先级线程需要等待低优先级线程持有的锁，而低优先级线程又没有及时获得 CPU 执行机会。
-
-所以不能单纯通过提高任务优先级来解决所有性能问题。
-
-## **4. False Sharing（伪共享）**
-
-这是多线程性能优化中的经典问题。
-
-假设两个线程分别修改不同变量：
-
-```
-struct FThreadCounters
-{
-    TAtomic<int32> CounterA{0};
-    TAtomic<int32> CounterB{0};
-};
-```
-
-两个变量虽然没有直接发生数据竞争，却可能处在同一条 CPU Cache Line（缓存行）中。
-
-<img width="737" height="470" alt="image" src="https://github.com/user-attachments/assets/d8edbbaa-6e6a-47df-a13d-cfda9e454cf4" />
-
-可以根据平台缓存行大小进行对齐：
-
-```
-// 假设目标平台缓存行大小为 64 字节
-struct alignas(64) FThreadCounter
-{
-    TAtomic<int32> Counter{0};
-};
-
-FThreadCounter CounterA;
-FThreadCounter CounterB;
-```
-
-缓存行常见大小为 64 字节，但具体应以目标硬件为准。
-
-另外，优先考虑让每个线程维护自己的局部计数，最后统一汇总，往往比频繁执行共享原子操作更高效。
-
-# **九、UObject 与多线程（UE 面试必问）**
-
-## **1. 为什么不能随意在子线程访问 UObject？**
-
-因为 UE 大量 Gameplay API 是围绕 Game Thread 设计的。
-
-例如：
-
-```
-AsyncTask(ENamedThreads::AnyThread, [this]()
-{
-    // 不推荐：在任意工作线程直接修改 Actor
-    SetActorLocation(FVector(100, 200, 300));
-
-    // 不推荐：可能涉及多个游戏系统
-    Destroy();
-
-    // 不推荐：可能访问非线程安全数据
-    GetWorld()->SpawnActor<AActor>();
-});
-```
-
-主要存在以下风险：
-
-|风险|原因|
-|---|---|
-|数据竞争|主线程可能同时读写对象|
-|生命周期问题|Actor 可能在任务执行期间被销毁|
-|GC 竞争|对象引用及回收需要遵守引擎规则|
-|容器竞争|UObject 内部可能使用非线程安全容器|
-|系统状态不一致|Transform、碰撞、渲染、网络可能相互关联|
-
-并不是所有 UObject 操作都绝对禁止在工作线程执行。引擎内部存在专门支持多线程的 UObject 加载、动画及其他接口。
-
-但对于普通 Gameplay 开发，应遵循：
-
-**除非 API 明确支持线程安全访问，否则将 Actor、Component、World 和 UI 的常规操作放在 Game Thread。**
-
-## **2. Lambda 捕获 this 的危险**
-
-```
-AsyncTask(ENamedThreads::AnyThread, [this]()
-{
-    HeavyCalculation();
-
-    Health = 100;
-});
-```
-
-问题在于：
-
-```
-提交异步任务
-    ↓
-角色被销毁或关卡切换
-    ↓
-异步任务开始执行
-    ↓
-访问已经失效的 this
-    ↓
-可能崩溃
-```
-
-`[this]` 捕获的是当前对象指针，不会自动延长 UObject 的生命周期。
-
-## **3. 正确使用 TWeakObjectPtr**
-
-```
-void AMyCharacter::StartAsyncCalculation()
-{
-    // 必须从主线程获取所需的数据
-    check(IsInGameThread());
-
-    TWeakObjectPtr<AMyCharacter> WeakThis(this);
-
-    // 创建数据快照
-    const FVector Position = GetActorLocation();
-
-    AsyncTask(
-        ENamedThreads::AnyBackgroundThreadNormalTask,
-        [WeakThis, Position]()
-        {
-            // 工作线程只使用快照数据
-            const float Result = Position.SizeSquared();
-
-            AsyncTask(
-                ENamedThreads::GameThread,
-                [WeakThis, Result]()
-                {
-                    // 回到主线程后检查对象是否仍然有效
-                    if (AMyCharacter* Character = WeakThis.Get())
-                    {
-                        Character->ApplyCalculationResult(Result);
-                    }
-                }
-            );
-        }
-    );
-}
-```
-
-这个设计解决了两个问题：
-
-第一，后台任务不需要直接访问角色对象；第二，角色销毁后，回到主线程的任务不会再使用失效对象。
-
-但是 `TWeakObjectPtr` 本身并不会让 UObject 的成员和方法变成线程安全的。
-
-## **4. TSharedPtr 的线程安全**
-
-```
-TSharedPtr<FMyData, ESPMode::ThreadSafe> Data =
-    MakeShared<FMyData, ESPMode::ThreadSafe>();
-```
-
-`ESPMode::ThreadSafe` 主要保证共享指针控制块的引用计数操作具备线程安全性。
-
-它并不保证：
-
-```
-Data->Health -= 10;
-```
-
-这类对象成员操作是线程安全的，也不意味着可以无同步地并发修改同一个 `TSharedPtr` 变量。
-
-另外，`TSharedPtr` 一般用于普通 C++ 对象，不应用来管理 UObject 的生命周期。
-
-# **十、UE 引擎内部多线程应用**
-
-## **1. Tick 多线程调度**
-
-UE 中的 Tick 不是简单地将所有 Actor 依次调用 Tick。
-
-引擎通过 TickTaskManager 对 Tick 进行分组、依赖管理和任务调度。
-
-常见 Tick Group：
-
-|Tick Group|中文解释|
-|---|---|
-|`TG_PrePhysics`|物理模拟前|
-|`TG_DuringPhysics`|物理模拟期间|
-|`TG_PostPhysics`|物理模拟后|
-|`TG_PostUpdateWork`|后续更新工作|
-
-<img width="740" height="481" alt="image" src="https://github.com/user-attachments/assets/a2c6cb48-ffa7-4fe3-9f2b-98c30da2f462" />
-
-### **Tick 依赖**
-
-```
-PrimaryActorTick.AddPrerequisite(
-    OtherActor,
-    OtherActor->PrimaryActorTick
+```cpp
+int32 Count = KillCount.load(
+    std::memory_order_relaxed
 );
 ```
 
-表示当前 Actor 的 Tick 依赖 OtherActor 的 Tick。
+UE 历史项目中也经常见到 `TAtomic`、`FThreadSafeCounter` 等类型。现代 C++ 代码可以优先考虑 `std::atomic`，并根据项目引擎版本及编码规范选择。
 
-### **并行 Tick**
+---
 
-`FTickFunction` 提供：
+## 17.2 原子操作和互斥锁有什么区别？
 
-```
-bRunOnAnyThread = true;
-```
-
-用于允许适合的 TickFunction 在非游戏主线程执行。
-
-但不能简单给所有 Actor 的 Tick 打开这个选项，因为其中大量逻辑依赖主线程 API。
-
-## **2. 动画多线程**
-
-大型动作游戏中，骨骼动画是 CPU 性能的重要消耗来源。
-
-UE 支持 Parallel Animation Update（并行动画更新）和 Parallel Animation Evaluation（并行动画求值）。
-
-<img width="738" height="577" alt="image" src="https://github.com/user-attachments/assets/4be6551e-008b-4545-985d-4c7ce6c939a5" />
-
-重点源码类型和方法：
-
-```
-USkeletalMeshComponent
-UAnimInstance
-FAnimInstanceProxy
-
-FParallelAnimationEvaluationTask
-FParallelAnimationCompletionTask
-
-NativeThreadSafeUpdateAnimation()
-```
-
-`FAnimInstanceProxy` 是理解 UE 动画多线程设计的核心之一。
-
-游戏对象提供动画需要的数据，工作线程在受控的数据访问规则下进行动画计算，然后由主线程完成结果处理。并不是所有动画更新都可以并行，例如某些 Root Motion 需求可能要求立即更新。
-
-Epic Developer Community+1
-
-## **3. 物理多线程**
-
-UE5 Chaos 物理系统可以通过物理任务、异步物理模拟等方式利用多核 CPU。
-
-典型流程：
-
-```
-Game Thread
-    ↓
-提交物理输入、位置、作用力等
-
-Chaos Physics
-    ├── Broad Phase（粗检测）
-    ├── Narrow Phase（精细检测）
-    ├── Contact Generation（接触生成）
-    ├── Constraint Solver（约束求解）
-    └── Integration（积分更新）
-    ↓
-
-物理结果同步至游戏逻辑
-```
-
-异步物理模拟可能使用独立时间步长，与 Game Thread 不完全同步。
-
-所以在异步物理回调中不能随意读写普通游戏对象，需要使用物理系统提供的线程安全接口和数据同步机制。
-
-## **4. 异步资源加载**
-
-UE5 的资源加载涉及 Async Loading、IoDispatcher、Package Loader、AssetManager 等系统。
-
-常见接口：
-
-```
-TSoftObjectPtr<UStaticMesh> MeshAsset;
-
-FStreamableManager& Streamable =
-    UAssetManager::GetStreamableManager();
-
-TSharedPtr<FStreamableHandle> Handle =
-    Streamable.RequestAsyncLoad(
-        MeshAsset.ToSoftObjectPath(),
-        FStreamableDelegate::CreateLambda([]()
-        {
-            // 加载完成后的处理逻辑
-        })
-    );
-```
-
-典型过程：
-
-```
-Game Thread 发起资源加载请求
-    ↓
-IoDispatcher / IO 系统读取文件
-    ↓
-异步 Package 加载
-    ↓
-资源反序列化、对象构建等
-    ↓
-必要的主线程初始化和渲染资源创建
-    ↓
-加载完成回调
-```
-
-需要注意：
-
-**异步加载并不意味着所有资源加载过程都在子线程完成，也不意味着异步加载一定不会引起主线程卡顿。**
-
-某些 UObject 初始化、PostLoad、渲染资源创建以及 GPU 上传仍可能产生明显的性能开销。
-
-# **十一、大型动作游戏如何设计多线程战斗系统？**
-
-以鸣潮类动作游戏的通用架构为例（并非鸣潮实际内部源码）。
-
-## **1. 哪些战斗模块适合多线程？**
-
-|模块|是否适合|原因|
+| 对比 | Atomic 原子操作 | Mutex 互斥锁 |
 |---|---|---|
-|批量距离计算|适合|数据之间独立|
-|目标筛选与排序|适合|可以使用数据快照|
-|AI 效用评分|适合|大量纯数学计算|
-|自定义空间查询预处理|适合|可设计独立数据结构|
-|大批量伤害预计算|视情况|必须保证状态依赖正确|
-|动画姿态求值|适合|UE 已有并行动画体系|
-|技能资源预加载|适合异步|减少加载阻塞|
-|GAS 技能激活|通常不适合自行并行|涉及 ASC 和游戏状态|
-|GameplayEffect 应用|通常放主线程|属性、标签、委托等相互关联|
-|Actor 生成和销毁|通常放主线程|涉及 UObject、World|
-|实际扣血、死亡判定|通常放主线程|需要维护战斗状态一致性|
+| 保护范围 | 单个原子对象的操作 | 一整段临界区 |
+| 使用场景 | 计数器、标记 | 多变量、复杂数据结构 |
+| 线程阻塞 | 常见基础类型可无锁实现 | 竞争时可能阻塞 |
+| 使用复杂度 | 简单操作容易，复杂协议困难 | 临界区相对直观 |
+| 典型应用 | 任务计数、停止信号 | 共享数组、共享配置更新 |
 
-## **2. 推荐的三阶段设计**
+### 原子变量也可能产生逻辑错误
 
-<img width="738" height="640" alt="image" src="https://github.com/user-attachments/assets/4118deec-5d4b-4f15-abad-125c6e76dcf8" />
+```cpp
+std::atomic<int32> Ammo{1};
 
-这种架构可以概括为：
-
-**主线程收集数据，工作线程进行纯计算，主线程校验并提交结果。**
-
-## **3. C++ 实战：异步目标筛选**
-
-先定义独立于 UObject 的数据：
-
-```
-struct FTargetSnapshot
+if (Ammo.load() > 0)
 {
+    Ammo.fetch_sub(1);
+}
+```
+
+两个线程可能同时判断弹药大于 0，然后都执行扣减。
+
+最终得到 -1。
+
+原因是“检查”和“扣除”是两次独立操作。
+
+可以使用 CAS。
+
+```cpp
+bool TryConsumeAmmo()
+{
+    int32 Expected = Ammo.load();
+
+    while (Expected > 0)
+    {
+        // 只有当前值仍等于 Expected 时
+        // 才将它修改为 Expected - 1
+        if (Ammo.compare_exchange_weak(
+                Expected,
+                Expected - 1))
+        {
+            return true;
+        }
+
+        // 失败后 Expected 会更新为当前值
+    }
+
+    return false;
+}
+```
+
+CAS：
+
+**Compare And Swap（比较并交换）**
+
+---
+
+## 17.3 内存可见性与内存序
+
+原子操作除了保护变量自身，也可以用于在线程之间建立数据发布顺序。
+
+```cpp
+struct FSharedResult
+{
+    int32 Result = 0;
+
+    std::atomic<bool> bReady{false};
+};
+```
+
+生产者线程：
+
+```cpp
+// 先写入普通数据
+Data.Result = 100;
+
+// 发布计算完成的信号
+Data.bReady.store(
+    true,
+    std::memory_order_release
+);
+```
+
+消费者线程：
+
+```cpp
+if (Data.bReady.load(
+        std::memory_order_acquire))
+{
+    // 可以读取发布前写入的结果
+    int32 Value = Data.Result;
+}
+```
+
+这里假设数据只发布一次，发布后生产者不会继续并发修改 `Result`。
+
+| 内存序 | 中文解释 |
+|---|---|
+| `relaxed` | 只要求当前操作具有原子性 |
+| `acquire` | 获取其他线程发布的数据 |
+| `release` | 发布此前完成的数据修改 |
+| `acq_rel` | 同时具备获取与发布语义 |
+| `seq_cst` | 提供更强的全局顺序约束 |
+
+### 高频误区
+
+```cpp
+volatile bool bFinished;
+```
+
+C++ 的 `volatile` 不能代替原子操作、锁或正确的线程同步。
+
+---
+
+# 十八、FRWLock 读写锁
+
+假设有一份技能配置数据。
+
+- 大量线程需要读取。
+- 极少数时候需要热更新修改。
+
+普通互斥锁会限制多个读线程同时读取。
+
+读写锁允许多个读取者同时进入，但写入时需要独占访问。
+
+```cpp
+#include "Misc/ScopeRWLock.h"
+
+class FSkillConfigManager
+{
+private:
+
+    mutable FRWLock ConfigLock;
+
+    TMap<int32, float> DamageMap;
+
+public:
+
+    float GetDamage(int32 SkillID) const
+    {
+        // 获取读锁
+        FReadScopeLock Lock(ConfigLock);
+
+        return DamageMap.FindRef(SkillID);
+    }
+
+    void UpdateDamage(
+        int32 SkillID,
+        float Damage)
+    {
+        // 获取写锁
+        FWriteScopeLock Lock(ConfigLock);
+
+        DamageMap.Add(SkillID, Damage);
+    }
+};
+```
+
+锁的兼容关系：
+
+| 当前操作 | 其他线程读取 | 其他线程写入 |
+|---|---|---|
+| 读取 | 允许 | 等待 |
+| 写入 | 等待 | 等待 |
+
+适合：
+
+- 技能配置管理。
+- 战斗数值配置。
+- 大量只读缓存。
+- AI 查询数据。
+
+如果配置几乎不发生变化，还可以考虑使用不可变数据快照，进一步降低读取时的同步成本。
+
+---
+
+# 十九、Deadlock 死锁
+
+## 19.1 死锁如何产生？
+
+假设存在两把锁。
+
+```cpp
+FCriticalSection LockA;
+FCriticalSection LockB;
+```
+
+线程 1：
+
+```cpp
+FScopeLock A(&LockA);
+
+FScopeLock B(&LockB);
+```
+
+线程 2：
+
+```cpp
+FScopeLock B(&LockB);
+
+FScopeLock A(&LockA);
+```
+
+如果线程 1 已经获得 A，线程 2 已经获得 B。
+
+那么：
+
+```mermaid
+flowchart TD
+    A["线程 1"] -->|"持有"| B["锁 A"]
+    B -->|"线程 2 正在等待"| C["线程 2"]
+    C -->|"持有"| D["锁 B"]
+    D -->|"线程 1 正在等待"| A
+```
+
+双方都无法继续执行。
+
+这就是死锁。
+
+---
+
+## 19.2 死锁产生的四个必要条件
+
+| 条件 | 解释 |
+|---|---|
+| 互斥条件 | 资源同时只能由一个执行者占有 |
+| 请求与保持 | 持有已有资源的同时请求新的资源 |
+| 不可抢占 | 资源不能被随意强制夺走 |
+| 循环等待 | 多个执行者形成循环依赖 |
+
+常见解决方案：
+
+- 保证所有线程使用相同的加锁顺序。
+- 缩小锁的作用域。
+- 避免嵌套持有多把锁。
+- 避免持锁等待其他线程。
+- 使用消息队列传递数据。
+- 使用任务依赖组织执行顺序。
+
+---
+
+## 19.3 UE 中非常常见的另一种死锁
+
+主线程：
+
+```cpp
+// 游戏线程等待后台线程完成
+WorkerThread->WaitForCompletion();
+```
+
+后台线程：
+
+```cpp
+// 请求游戏线程完成一项操作
+AsyncTask(
+    ENamedThreads::GameThread,
+    []()
+    {
+        // 完成某个操作并发出信号
+    }
+);
+
+// 等待游戏线程发出信号
+Event->Wait();
+```
+
+此时：
+
+```mermaid
+flowchart LR
+    A["Game Thread"] -->|"等待后台线程退出"| B["Worker Thread"]
+    B -->|"等待主线程执行回调"| A
+```
+
+最终游戏可能永久卡住。
+
+这种问题在以下场景很常见：
+
+- 退出游戏。
+- 切换地图。
+- 销毁后台管理器。
+- 第三方 SDK 关闭。
+- 停止网络服务。
+- Android 应用切换后台。
+
+尤其是 Android 游戏中，如果应用退出流程长期阻塞，也可能出现 ANR（应用无响应）。
+
+---
+
+# 二十、线程安全队列 TQueue
+
+在游戏开发中，消息传递通常比大量共享可变数据更容易维护。
+
+## 20.1 TQueue 两种常用模式
+
+| 类型 | 中文解释 |
+|---|---|
+| `EQueueMode::Spsc` | 单生产者、单消费者 |
+| `EQueueMode::Mpsc` | 多生产者、单消费者 |
+
+MPSC：
+
+**Multiple Producer Single Consumer（多生产者单消费者）**
+
+特别适合多个后台线程提交计算结果，由游戏主线程统一处理。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/Core/TQueue?lang=en-US\&utm_source=chatgpt.com)
+
+---
+
+## 20.2 战斗结果队列示例
+
+```cpp
+#include "Containers/Queue.h"
+
+struct FCombatResult
+{
+    int32 AttackerID;
+
     int32 TargetID;
-    FVector Position;
-    float Health;
-    bool bIsEnemy;
+
+    float Damage;
+
+    uint64 AttackSequence;
 };
 
-struct FTargetResult
+// 多个线程生产数据
+// 游戏主线程消费数据
+TQueue<FCombatResult, EQueueMode::Mpsc>
+    CombatResultQueue;
+```
+
+后台线程：
+
+```cpp
+void CalculateDamage()
 {
-    int32 TargetID;
-    float DistanceSquared;
-};
+    FCombatResult Result;
+
+    Result.AttackerID = 1001;
+    Result.TargetID = 2001;
+    Result.Damage = 500;
+    Result.AttackSequence = 10;
+
+    // 线程安全地提交结果
+    CombatResultQueue.Enqueue(Result);
+}
 ```
 
-异步计算：
+游戏主线程：
 
-```
-void UMyCombatComponent::StartTargetSearch(
-    TArray<FTargetSnapshot> Targets,
-    FVector PlayerPosition,
-    float SearchRadius)
+```cpp
+void UCombatManager::Tick(float DeltaTime)
 {
     check(IsInGameThread());
 
-    // 用于判断结果是否属于当前请求
-    const uint64 RequestID = ++CurrentRequestID;
+    FCombatResult Result;
 
-    TWeakObjectPtr<UMyCombatComponent> WeakThis(this);
+    // 限制每帧消费数量
+    int32 Budget = 100;
 
+    while (Budget-- > 0 &&
+           CombatResultQueue.Dequeue(Result))
+    {
+        // 检查结果对应的攻击是否仍有效
+        if (ValidateCombatResult(Result))
+        {
+            ApplyCombatResult(Result);
+        }
+    }
+}
+```
+
+```mermaid
+flowchart TD
+    A["Worker 1"] --> D["MPSC 线程安全队列"]
+    B["Worker 2"] --> D
+    C["Worker 3"] --> D
+    D --> E["Game Thread"]
+    E --> F["结果校验"]
+    F --> G["修改属性与游戏状态"]
+```
+
+实际项目还需要处理：
+
+- 队列积压与容量控制。
+- 同一场战斗内的结果执行顺序。
+- 过期任务结果。
+- 重复结果。
+- 地图切换时的清理。
+- 权威服务器的结算规则。
+
+涉及当前帧必须生效的伤害时，不能直接采用可能无限延后的普通预算队列。
+
+---
+
+# 二十一、UE 多线程最重要的问题——UObject 线程安全
+
+这是 UE 游戏客户端岗位非常高频的面试题。
+
+## 21.1 子线程可以访问 UObject 吗？
+
+建议这样回答：
+
+**普通 Gameplay 开发中，应默认 UObject、Actor、Component 及其游戏逻辑由 Game Thread 管理。只有明确保证生命周期、并发访问安全，并且 API 支持对应线程上下文时，才考虑在其他线程访问。**
+
+不能笼统地认为所有 UObject 在任何情况下都绝对无法跨线程访问，因为 UE 引擎内部本身存在异步加载、动画代理、并行 GC 等专门机制。
+
+但对于日常战斗开发，直接从后台线程操作 UObject 风险很高。
+
+---
+
+## 21.2 常见危险操作
+
+| 操作 | 普通后台计算线程是否建议直接执行 |
+|---|---|
+| `SpawnActor` | ❌ |
+| `Destroy()` | ❌ |
+| `SetActorLocation()` | ❌ |
+| `PlayAnimMontage()` | ❌ |
+| 修改 Widget | ❌ |
+| 激活 GAS 技能 | ❌ |
+| 修改 GAS Attribute | ❌ |
+| 调用普通蓝图事件 | ❌ |
+| 直接读取正在变化的 Actor 属性 | ❌ |
+| 调用普通同步 World 查询 | 不应假设支持 |
+| `FVector` 独立数学计算 | ✅ |
+| 读取不可变普通结构体 | ✅ |
+| 修改线程独占的数组 | ✅ |
+| 使用线程安全队列 | ✅ |
+| 执行独立的纯 C++ 算法 | ✅ |
+
+---
+
+## 21.3 为什么 UObject 会发生崩溃？
+
+例如：
+
+```cpp
+void AMyCharacter::StartAsyncTask()
+{
     AsyncTask(
         ENamedThreads::AnyBackgroundThreadNormalTask,
-        [
-            WeakThis,
-            Targets = MoveTemp(Targets),
-            PlayerPosition,
-            SearchRadius,
-            RequestID
-        ]()
+
+        [this]()
         {
-            TArray<FTargetResult> Results;
+            // 模拟耗时计算
+            CalculateDamage();
 
-            const float RadiusSquared =
-                FMath::Square(SearchRadius);
-
-            for (const FTargetSnapshot& Target : Targets)
-            {
-                // 纯数据筛选，不访问 Actor
-                if (!Target.bIsEnemy || Target.Health <= 0)
-                {
-                    continue;
-                }
-
-                const float DistanceSquared =
-                    FVector::DistSquared(
-                        PlayerPosition,
-                        Target.Position
-                    );
-
-                if (DistanceSquared <= RadiusSquared)
-                {
-                    Results.Add({
-                        Target.TargetID,
-                        DistanceSquared
-                    });
-                }
-            }
-
-            // 按照距离从近到远排序
-            Results.Sort(
-                [](const FTargetResult& A,
-                   const FTargetResult& B)
-                {
-                    return A.DistanceSquared <
-                           B.DistanceSquared;
-                }
-            );
-
-            // 返回主线程
-            AsyncTask(
-                ENamedThreads::GameThread,
-                [
-                    WeakThis,
-                    Results = MoveTemp(Results),
-                    RequestID
-                ]()
-                {
-                    if (UMyCombatComponent* Component =
-                        WeakThis.Get())
-                    {
-                        // 丢弃已经过期的计算结果
-                        if (Component->CurrentRequestID !=
-                            RequestID)
-                        {
-                            return;
-                        }
-
-                        // 内部还需校验目标是否存活等
-                        Component->ApplyTargetResults(Results);
-                    }
-                }
-            );
+            // 危险
+            Health -= 100;
         }
     );
 }
 ```
 
-其中 `CurrentRequestID` 是该组件由主线程管理的 `uint64` 成员变量。
+可能发生以下情况。
 
-### **为什么需要 RequestID？**
+```mermaid
+sequenceDiagram
+    participant GT as Game Thread
+    participant WT as Worker Thread
 
-假设连续发起两次锁敌请求：
-
+    GT->>WT: 提交任务并捕获 this
+    WT->>WT: 开始计算
+    GT->>GT: 角色死亡
+    GT->>GT: 销毁角色并进入回收流程
+    WT->>WT: 计算结束
+    WT->>WT: 使用已失效的 this
+    WT->>WT: 可能崩溃或破坏内存
 ```
-请求 A：第 100 帧发起
-请求 B：第 101 帧发起
 
-请求 B 先完成
-请求 A 后完成
+即使没有执行 GC，也可能存在两个线程同时读取和修改同一属性的问题。
+
+这里需要解决三个完全不同的问题。
+
+| 问题 | 对应含义 | 常见解决方案 |
+|---|---|---|
+| 生命周期安全 | 对象是否仍然存在 | 弱引用、正确的强引用管理 |
+| 数据访问安全 | 是否发生并发读写 | 数据快照、锁、任务依赖 |
+| 业务状态有效性 | 结果是否仍适用 | 请求 ID、版本号、重新验证 |
+
+---
+
+## 21.4 TWeakObjectPtr 能保证线程安全吗？
+
+不能。
+
+```cpp
+TWeakObjectPtr<AActor> WeakActor;
 ```
 
-如果没有版本校验，后完成的 A 可能覆盖更新的 B，导致角色突然锁定到过时的敌人。
+它主要用于跟踪 UObject 的有效性，不会让 Actor 的全部成员函数自动具备线程安全性。
 
-因此商业项目中的异步任务除了考虑线程安全，还要考虑：
+即使对象仍然存活，也不能因此随意在 Worker Thread 上调用：
 
-**结果时效性、任务取消、对象生命周期、场景切换、请求顺序和数据版本。**
+```cpp
+Actor->SetActorLocation(...);
+```
 
-对于需要同帧完成的攻击判定，不能直接用无时限保证的后台计算替代正常判定流程。
+较新 UE5 版本还提供了 `TWeakObjectPtr::Pin()`，用于在对象仍然有效时取得 `TStrongObjectPtr`，帮助管理访问期间的 GC 生命周期。
 
-## **4. Double Buffer（双缓冲）**
+这依然需要单独保证所访问数据和 API 的线程安全性。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/object-pointers-in-unreal-engine?lang=en-US\&utm_source=chatgpt.com)
 
-如果每帧都需要向工作线程传递大量数据，可以考虑双缓冲设计。
+---
 
-### **双缓冲读写演示**
+## 21.5 TSharedPtr 的 ThreadSafe 是什么意思？
 
-<img width="738" height="510" alt="image" src="https://github.com/user-attachments/assets/6f802a85-460a-4aea-a666-6e9458fe57db" />
+```cpp
+TSharedPtr<FCombatData, ESPMode::ThreadSafe> Data;
+```
 
-<img width="737" height="513" alt="image" src="https://github.com/user-attachments/assets/80209e8d-de03-4325-83fc-94762974c5c0" />
+这里的 `ThreadSafe` 主要保证共享引用计数相关操作具有线程安全性。
 
-双缓冲的优点是减少锁竞争，避免工作线程读取到更新一半的数据。
+并不自动保证：
 
-缺点是增加内存占用，并且可能使工作线程使用上一帧的数据。如果工作线程无法及时完成，还需要等待、丢帧策略或者采用更多缓冲区。
+```cpp
+Data->Damage += 100;
+```
 
-# **十二、多线程一定能提高性能吗？**
+这类成员访问具备线程安全性。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/smart-pointers-in-unreal-engine?utm_source=chatgpt.com)
 
-不一定。
+另外：
 
-## **1. Amdahl's Law（阿姆达尔定律）**
+**不要使用普通 `TSharedPtr` 管理 UObject 的生命周期。**
 
-假设程序中有一部分代码必须串行执行，那么无论 CPU 有多少核心，理论加速比都存在上限。
+UObject 由 UE 的对象系统及垃圾回收机制管理。
 
-公式：
+---
 
-$$
-S(N)=\frac{1}{(1-P)+\frac{P}{N}}
-$$
+# 二十二、动作游戏实战——多线程怪物索敌系统
+
+下面以一款类似《鸣潮》的动作游戏为背景，设计一个多线程目标筛选系统。
+
+这是通用的工程设计示例，不代表某款商业游戏已公开的内部实现。
+
+## 22.1 需求分析
+
+假设场景中存在 3000 只怪物。
+
+玩家需要根据以下条件进行自动锁敌：
+
+- 距离。
+- 是否在攻击方向。
+- 当前目标优先级。
+- 怪物威胁值。
+- 是否在攻击范围内。
+- 是否存活。
+
+如果每帧直接遍历所有 Actor，并查询各种组件，会出现大量主线程开销。
+
+推荐先通过空间分区进行候选筛选，再使用后台任务进行复杂评分。
+
+---
+
+## 22.2 整体架构
+
+```mermaid
+flowchart TD
+    A["Game Thread"] --> B["空间查询得到候选怪物"]
+    B --> C["生成只读数据快照"]
+    C --> D["UE::Tasks 后台任务"]
+    D --> E["距离计算"]
+    D --> F["目标方向计算"]
+    D --> G["仇恨与优先级计算"]
+    E --> H["得到最佳目标 ID"]
+    F --> H
+    G --> H
+    H --> I["游戏线程获取结果"]
+    I --> J{"目标与请求仍然有效"}
+    J -->|"是"| K["更新锁定目标"]
+    J -->|"否"| L["丢弃过期结果"]
+```
+
+---
+
+## 22.3 第一步，定义线程使用的数据快照
+
+```cpp
+// 不包含 UObject 指针
+struct FTargetSnapshot
+{
+    // 怪物唯一标识
+    int32 TargetID = INDEX_NONE;
+
+    // 对象池复用版本
+    uint32 Generation = 0;
+
+    // 怪物的位置快照
+    FVector Position = FVector::ZeroVector;
+
+    // 威胁评分，约定范围为 0~1
+    float Threat = 0.0f;
+
+    // 收集数据时是否存活
+    bool bAlive = false;
+};
+```
+
+定义请求数据：
+
+```cpp
+struct FTargetSearchInput
+{
+    FVector PlayerPosition = FVector::ZeroVector;
+
+    FVector PlayerForward = FVector::ForwardVector;
+
+    // 搜索半径，UE 默认长度单位为厘米
+    double SearchRadius = 2000.0;
+
+    // 请求版本号
+    uint64 RequestID = 0;
+
+    // 所有候选目标的快照
+    TArray<FTargetSnapshot> Targets;
+};
+```
+
+定义结果数据：
+
+```cpp
+struct FTargetSearchResult
+{
+    int32 TargetID = INDEX_NONE;
+
+    uint32 Generation = 0;
+
+    uint64 RequestID = 0;
+
+    double Score = -DBL_MAX;
+};
+```
+
+这些结构体可以独立交给工作线程使用，无须直接读取游戏世界中的 Actor。
+
+---
+
+## 22.4 第二步，后台线程计算目标评分
+
+```cpp
+FTargetSearchResult FindBestTarget(
+    const FTargetSearchInput& Input)
+{
+    FTargetSearchResult Best;
+
+    Best.RequestID = Input.RequestID;
+
+    const double RadiusSq =
+        FMath::Square(Input.SearchRadius);
+
+    if (RadiusSq <= 0.0)
+    {
+        return Best;
+    }
+
+    for (const FTargetSnapshot& Target : Input.Targets)
+    {
+        // 过滤死亡目标
+        if (!Target.bAlive)
+        {
+            continue;
+        }
+
+        // 计算指向怪物的方向向量
+        FVector ToTarget =
+            Target.Position - Input.PlayerPosition;
+
+        // 使用距离平方进行范围过滤
+        double DistanceSq = ToTarget.SizeSquared();
+
+        if (DistanceSq > RadiusSq)
+        {
+            continue;
+        }
+
+        // 获得单位方向
+        FVector Direction =
+            ToTarget.GetSafeNormal();
+
+        // 点乘计算目标与玩家朝向的关系
+        double Dot = FVector::DotProduct(
+            Input.PlayerForward,
+            Direction
+        );
+
+        // 忽略玩家身后的目标
+        if (Dot < 0.0)
+        {
+            continue;
+        }
+
+        // 距离越近，评分越高
+        double DistanceScore =
+            1.0 - DistanceSq / RadiusSq;
+
+        // 最终综合评分
+        double Score =
+            DistanceScore * 0.5
+            + Dot * 0.3
+            + Target.Threat * 0.2;
+
+        // 记录最佳目标
+        if (Score > Best.Score)
+        {
+            Best.Score = Score;
+            Best.TargetID = Target.TargetID;
+            Best.Generation = Target.Generation;
+        }
+    }
+
+    return Best;
+}
+```
+
+评分公式：
+
+\[
+Score=0.5D+0.3A+0.2T
+\]
 
 其中：
 
-- \(P\)：可以并行执行的代码比例。
-- \(N\)：并行执行单元数量。
-- \(S(N)\)：理想情况下的加速比。
+- \(D\) 为距离评分。
+- \(A\) 为方向评分。
+- \(T\) 为威胁评分。
 
-<img width="737" height="639" alt="image" src="https://github.com/user-attachments/assets/41ae8926-764b-4ae1-b165-5571038ce0c1" />
+权重由游戏策划需求决定。这里使用示例权重，并假设传入的玩家朝向已归一化。
 
-## **2. 任务粒度（Task Granularity）**
+---
 
-假设一个计算任务本身只需要很少的时间，但是任务创建、入队、调度和同步的成本超过了计算本身，那么多线程反而会降低性能。
+## 22.5 第三步，提交异步任务
 
-错误设计：
+```cpp
+#include "Tasks/Task.h"
 
+// 以下变量作为目标管理器成员保存
+
+UE::Tasks::TTask<FTargetSearchResult> SearchTask;
+
+bool bSearching = false;
+
+uint64 CurrentRequestID = 0;
 ```
+
+提交任务：
+
+```cpp
+void UTargetManager::StartSearch(
+    FTargetSearchInput Input)
+{
+    check(IsInGameThread());
+
+    // 防止每帧无限重复创建任务
+    if (bSearching)
+    {
+        return;
+    }
+
+    bSearching = true;
+
+    // 生成本次查询的版本号
+    Input.RequestID = ++CurrentRequestID;
+
+    SearchTask = UE::Tasks::Launch(
+        UE_SOURCE_LOCATION,
+
+        [Input = MoveTemp(Input)]()
+        {
+            // 后台线程只访问任务独占的数据
+            // FindBestTarget 为普通独立函数
+            return FindBestTarget(Input);
+        }
+    );
+}
+```
+
+这里有两个关键点。
+
+### 第一，MoveTemp
+
+```cpp
+[Input = MoveTemp(Input)]
+```
+
+将数组所持有的数据移动到异步任务中。
+
+对于大型数组，可以避免一次不必要的深拷贝。
+
+### 第二，没有捕获 this
+
+后台任务不需要知道 `UTargetManager` 是否仍然存在。
+
+即使管理器已经结束生命周期，后台任务仍然可以安全地完成自己的普通数据计算。
+
+---
+
+## 22.6 第四步，主线程获取任务结果
+
+```cpp
+void UTargetManager::UpdateSearch()
+{
+    check(IsInGameThread());
+
+    if (!bSearching)
+    {
+        return;
+    }
+
+    // 任务没完成，当前帧直接返回
+    // 不主动阻塞主线程
+    if (!SearchTask.IsCompleted())
+    {
+        return;
+    }
+
+    // 将结果复制出来
+    FTargetSearchResult Result =
+        SearchTask.GetResult();
+
+    bSearching = false;
+
+    // 检查请求是否已经失效
+    if (Result.RequestID != CurrentRequestID)
+    {
+        return;
+    }
+
+    // 没有筛选出有效目标
+    if (Result.TargetID == INDEX_NONE)
+    {
+        return;
+    }
+
+    // 在游戏线程中通过 ID 找到 Actor
+    AMonster* Target =
+        FindMonsterByID(Result.TargetID);
+
+    if (!IsValid(Target))
+    {
+        return;
+    }
+
+    // 检查对象池是否已经复用该对象
+    if (Target->GetGeneration() != Result.Generation)
+    {
+        return;
+    }
+
+    // 检查怪物是否已经死亡
+    if (Target->IsDead())
+    {
+        return;
+    }
+
+    // 重新检查当前是否允许锁定
+    if (!CanLockTarget(Target))
+    {
+        return;
+    }
+
+    // 应用锁定结果
+    SetLockedTarget(Target);
+}
+```
+
+当角色切换、退出战斗或锁定请求被取消时：
+
+```cpp
+void UTargetManager::InvalidateSearch()
+{
+    check(IsInGameThread());
+
+    // 让此前正在执行的任务结果失效
+    ++CurrentRequestID;
+}
+```
+
+这种方式属于逻辑取消。已经启动的计算仍然可能继续运行，但不会错误应用失效结果。
+
+这里采用一次只允许一个任务执行的策略。如果游戏要求及时处理最新请求，还可以保存一份待处理的最新输入，在旧任务结束后立即调度。
+
+以上 C++ 为工程设计示例，`FindMonsterByID`、`CanLockTarget` 等函数需要由具体项目提供，未在实际 UE 工程中编译验证。
+
+---
+
+## 22.7 为什么需要版本号？
+
+假设发生以下事件。
+
+| 时间 | 事件 |
+|---|---|
+| 第 100 帧 | 玩家开始锁敌，提交请求 10 |
+| 第 101 帧 | 玩家主动取消锁敌 |
+| 第 102 帧 | 玩家切换角色，请求版本变为 11 |
+| 第 103 帧 | 后台任务 10 完成 |
+
+如果没有版本检查，旧任务就可能把当前角色重新锁定到一个已经不需要的目标。
+
+即使整个过程中没有任何数据竞争，也依然存在游戏逻辑错误。
+
+这就是多线程项目中非常容易忽略的**异步结果过期问题**。
+
+---
+
+# 二十三、动作游戏哪些模块适合多线程？
+
+| 游戏模块 | 是否适合多线程 | 具体方案 |
+|---|---|---|
+| 怪物索敌 | 非常适合 | 数据快照、并行评分 |
+| AI 效用计算 | 非常适合 | 批量任务 |
+| 大规模怪物更新 | 非常适合 | 分区、批处理、并行计算 |
+| 技能数值预计算 | 适合 | 纯数据计算 |
+| 自动瞄准 | 适合 | 候选目标评分 |
+| 骨骼动画 | 非常适合 | 引擎并行动画机制 |
+| 物理模拟 | 非常适合 | Chaos 任务系统 |
+| 武器轨迹数学计算 | 适合 | 快照、轨迹插值、几何计算 |
+| 最终攻击命中结算 | 谨慎 | 保证时序与权威判定 |
+| GAS 技能激活 | 通常主线程 | ASC、Ability、GameplayEffect |
+| 角色状态机切换 | 通常主线程 | 保证状态一致性 |
+| Actor 创建和销毁 | 主线程 | 管理 UObject 生命周期 |
+| UI 更新 | 主线程 | UMG 与游戏逻辑 |
+| 资源加载 | 非常适合 | UE 异步加载系统 |
+| 网络数据解析 | 适合 | 独立数据包解析 |
+| 网络状态应用 | 通常主线程 | 更新游戏世界 |
+
+特别需要注意动作游戏对于帧时序的要求。
+
+---
+
+## 23.1 为什么攻击判定不能随意异步化？
+
+假设：
+
+| 帧 | 战斗事件 |
+|---|---|
+| 第 100 帧 | 玩家攻击进入有效窗口 |
+| 第 101 帧 | 怪物进入无敌状态 |
+| 第 102 帧 | 攻击计算任务完成 |
+
+如果第 102 帧才读取怪物当前无敌状态，可能把第 100 帧本应命中的攻击判定成未命中。
+
+反过来也可能出现原本无敌的目标受到伤害。
+
+因此战斗判定需要确定：
+
+- 攻击属于哪个模拟帧。
+- 使用哪个时间点的位置。
+- 使用哪个时间点的无敌状态。
+- 伤害结算的先后顺序。
+- 是否存在服务器回溯。
+- 技能实例是否已经被取消。
+- 当前结果是否允许跨帧返回。
+
+### 推荐设计
+
+将攻击检测拆分成多个阶段。
+
+```mermaid
+flowchart TD
+    A["攻击有效窗口开启"] --> B["记录攻击序号与模拟时间"]
+    B --> C["采集武器与目标数据"]
+    C --> D["并行执行允许的几何计算"]
+    D --> E["在指定战斗阶段汇合"]
+    E --> F["按对应模拟时间复核"]
+    F --> G["权威伤害结算"]
+    G --> H["受击、特效与属性更新"]
+```
+
+如果必须当前模拟帧结算，就要设计明确的汇合点，或者保留必要的同步计算。
+
+UE 自带的 `UWorld::AsyncLineTraceByChannel()` 也有明确的跨帧语义。官方文档说明，第 X 帧发起查询，在第 X+1 帧获取结果。因此需要根据玩法对时效性的要求选择。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/Engine/UWorld/AsyncLineTraceByChannel?application_version=5.8\&utm_source=chatgpt.com)
+
+---
+
+# 二十四、UE5 动画多线程原理
+
+骨骼动画是动作游戏 CPU 消耗的重要来源。
+
+尤其涉及：
+
+- 动画状态机。
+- Blend Space 混合空间。
+- Montage 动画蒙太奇。
+- 动画混合。
+- IK 逆向动力学。
+- 骨骼变换计算。
+- 动画曲线。
+- Control Rig。
+
+## 24.1 动画系统主要执行过程
+
+```mermaid
+flowchart TD
+    A["Game Thread<br/>收集角色与移动数据"] --> B["动画代理与输入数据"]
+    B --> C["Worker Thread<br/>动画 Update"]
+    C --> D["Worker Thread<br/>动画 Evaluate"]
+    D --> E["骨骼姿势与曲线结果"]
+    E --> F["Game Thread<br/>完成动画更新与事件处理"]
+    F --> G["提交渲染相关数据"]
+```
+
+这里描述的是满足并行动画条件时的常见执行方式。
+
+---
+
+## 24.2 Update 和 Evaluate 有什么区别？
+
+| 阶段 | 中文 | 主要职责 |
+|---|---|---|
+| Update | 动画更新 | 状态机转换、播放时间、混合权重 |
+| Evaluate | 动画求值 | 采样动画、计算最终骨骼姿势 |
+| Completion | 动画完成处理 | 应用结果、处理相关事件 |
+
+例如角色从 Idle 切换到 Run。
+
+### Update
+
+负责判断：
+
+```cpp
+Speed > 100.0f
+```
+
+决定是否进入跑步状态，并计算动作混合权重。
+
+### Evaluate
+
+负责根据跑步动画、待机动画以及混合权重，计算最终每根骨骼的位置、旋转与缩放。
+
+---
+
+## 24.3 为什么需要 FAnimInstanceProxy？
+
+`UAnimInstance` 属于 UObject，包含大量与角色和动画相关的状态。
+
+为了安全进行并行动画计算，UE 使用 `FAnimInstanceProxy` 等机制隔离和传递动画计算所需的数据。
+
+| 类型 | 作用 |
+|---|---|
+| `UAnimInstance` | 动画实例与游戏侧接口 |
+| `FAnimInstanceProxy` | 动画并行更新及数据代理 |
+| `FAnimNode_Base` | 动画节点基类 |
+| `FAnimNode_StateMachine` | 动画状态机节点 |
+| `FAnimNode_BlendSpacePlayer` | 混合空间节点 |
+
+常见源码关注点：
+
+```cpp
+UAnimInstance::UpdateAnimation()
+
+UAnimInstance::NativeUpdateAnimation()
+
+UAnimInstance::NativeThreadSafeUpdateAnimation()
+
+UAnimInstance::NeedsImmediateUpdate()
+
+FAnimInstanceProxy::PreUpdate()
+
+FAnimInstanceProxy::Update()
+
+FAnimInstanceProxy::PostUpdate()
+```
+
+这些属于源码阅读入口，不代表每次动画更新都严格按上述列表顺序调用。
+
+---
+
+## 24.4 Thread Safe Update Animation
+
+动画蓝图中可以使用：
+
+- `Blueprint Thread Safe Update Animation`
+- Thread Safe Function（线程安全函数）
+- Property Access（属性访问）
+
+Property Access 可以帮助动画系统在适当阶段采集所需属性快照，减少动画蓝图对游戏线程的直接依赖。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/property-access-in-unreal-engine?utm_source=chatgpt.com)
+
+例如收集：
+
+```cpp
+struct FCharacterAnimData
+{
+    FVector Velocity;
+
+    float Speed;
+
+    bool bIsFalling;
+
+    bool bIsAttacking;
+};
+```
+
+然后在动画并行计算中使用这些数据判断：
+
+- 当前速度。
+- 是否落地。
+- 是否播放移动动画。
+- 是否进入攻击姿势。
+
+---
+
+## 24.5 为什么开启了动画多线程，主线程还是很慢？
+
+可能存在以下原因：
+
+1. 动画蓝图 Event Graph 中包含大量逻辑。
+2. 大量动画仍然需要立即更新。
+3. 动画访问了不适合并行的游戏数据。
+4. Root Motion 需要及时参与角色移动。
+5. 大量动画通知需要在主线程进行处理。
+6. 骨骼结果完成与应用阶段耗时很高。
+7. 游戏线程过早请求骨骼数据，导致等待并行动画完成。
+
+Epic 官方动画优化文档明确提到，角色移动需要 Root Motion 时，动画 Update 阶段的并行执行会受到限制。动画工作线程完成后，`FParallelAnimationCompletionTask` 等收尾处理也可能仍然占用较多主线程时间。[Epic Developer Community](https://dev.epicgames.com/documentation/de-de/unreal-engine/animation-optimization-in-unreal-engine?utm_source=chatgpt.com)
+
+这对大量使用 Root Motion 的动作游戏非常重要。
+
+---
+
+# 二十五、Tick 系统与多线程
+
+## 25.1 Tick 一定在 Game Thread 中运行吗？
+
+默认的 Actor 和 Component Tick 通常在 Game Thread 执行。
+
+但是 UE 的 `FTickFunction` 支持允许 Tick 在其他线程上执行。
+
+```cpp
+PrimaryComponentTick.bCanEverTick = true;
+
+PrimaryComponentTick.bRunOnAnyThread = true;
+```
+
+设置后，满足调度条件的 Tick 可以与游戏线程及其他异步 Tick 并行执行。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/Engine/Engine/FTickFunction?application_version=5.5\&utm_source=chatgpt.com)
+
+但这不会自动让 Tick 内部的所有代码具备线程安全性。
+
+例如下面的组合存在风险。
+
+```cpp
+PrimaryComponentTick.bRunOnAnyThread = true;
+```
+
+然后在 Tick 中：
+
+```cpp
+GetOwner()->SetActorLocation(NewLocation);
+```
+
+普通游戏组件不建议未经检查就直接打开该选项。
+
+---
+
+## 25.2 Tick Group 与线程有什么关系？
+
+UE 中常见的 Tick Group：
+
+| Tick Group | 中文解释 |
+|---|---|
+| `TG_PrePhysics` | 物理模拟前 |
+| `TG_DuringPhysics` | 物理模拟期间 |
+| `TG_PostPhysics` | 物理模拟结束后 |
+| `TG_PostUpdateWork` | 后期更新工作 |
+
+执行阶段示意：
+
+```mermaid
+flowchart TD
+    A["TG_PrePhysics"] --> B["开始物理模拟"]
+    B --> C["TG_DuringPhysics"]
+    B --> D["Chaos 物理计算"]
+    C --> E["同步物理结果"]
+    D --> E
+    E --> F["TG_PostPhysics"]
+    F --> G["TG_PostUpdateWork"]
+```
+
+`TG_DuringPhysics` 阶段读取物理状态时，需要注意物理计算可能尚未完成。
+
+对于依赖本帧最终物理结果的某些射线检测，可以考虑安排在 `TG_PostPhysics`。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/actor-ticking-in-unreal-engine?utm_source=chatgpt.com)
+
+---
+
+## 25.3 Tick Prerequisite 前置依赖
+
+例如武器检测需要在角色骨骼组件更新之后执行。
+
+```cpp
+WeaponTraceComponent->AddTickPrerequisiteComponent(
+    CharacterMesh
+);
+```
+
+这表示武器检测组件的 Tick 依赖于角色骨骼组件的 Tick。
+
+还可以使用：
+
+```cpp
+AddTickPrerequisiteActor(OtherActor);
+```
+
+建立 Actor 级别的更新依赖。
+
+需要注意，Tick 前置依赖解决的是对应 Tick 之间的调度关系。若相关系统另外启动了跨阶段异步工作，还要确认所需数据的真正完成时机。
+
+### 高频面试题
+
+**Tick Group 与 Tick Prerequisite 有什么区别？**
+
+- Tick Group 控制整体更新阶段。
+- Tick Prerequisite 控制具体对象之间的局部执行依赖。
+
+只需要等待某个特定组件时，局部依赖通常能保留更多并行执行机会。
+
+---
+
+# 二十六、资源异步加载与多线程
+
+## 26.1 同步加载为什么会卡顿？
+
+```cpp
+UAnimMontage* Montage =
+    LoadObject<UAnimMontage>(
+        nullptr,
+        TEXT("/Game/Animation/AM_Attack.AM_Attack")
+    );
+```
+
+如果资源尚未加载，当前调用可能需要等待：
+
+- 文件读取。
+- 数据解压。
+- 包解析。
+- UObject 创建。
+- 数据反序列化。
+- 依赖资源加载。
+- 部分初始化流程。
+
+这就可能卡住当前帧。
+
+---
+
+## 26.2 UE 异步加载应该怎么做？
+
+使用：
+
+```cpp
+FStreamableManager
+```
+
+或者：
+
+```cpp
+UAssetManager
+```
+
+示例：
+
+```cpp
+#include "Engine/AssetManager.h"
+#include "Engine/StreamableManager.h"
+
+void AMyCharacter::LoadSkillAsync()
+{
+    FStreamableManager& Manager =
+        UAssetManager::GetStreamableManager();
+
+    // 技能动画软引用
+    FSoftObjectPath Path =
+        SkillMontage.ToSoftObjectPath();
+
+    // 保存加载句柄，便于管理资源生命周期
+    LoadHandle = Manager.RequestAsyncLoad(
+        Path,
+
+        FStreamableDelegate::CreateUObject(
+            this,
+            &AMyCharacter::OnSkillLoaded
+        )
+    );
+}
+```
+
+加载完成：
+
+```cpp
+void AMyCharacter::OnSkillLoaded()
+{
+    // 获取已经加载完成的资源
+    UAnimMontage* Montage = SkillMontage.Get();
+
+    if (IsValid(Montage))
+    {
+        // 更新技能资源状态
+        bSkillResourceReady = true;
+    }
+}
+```
+
+更完整的项目还应考虑加载失败、请求取消、角色切换、重复请求和资源释放。
+
+`RequestAsyncLoad` 的完成回调可能在之后的 Tick 执行，也可能在较长时间之后才执行，因此必须管理异步请求的生命周期。[Epic Developer Community](https://dev.epicgames.com/documentation/en-us/unreal-engine/API/Runtime/Engine/Engine/FStreamableManager/RequestAsyncLoad?application_version=5.5\&utm_source=chatgpt.com)
+
+---
+
+## 26.3 为什么不直接把 LoadObject 放到子线程？
+
+例如：
+
+```cpp
+AsyncTask(
+    ENamedThreads::AnyBackgroundThreadNormalTask,
+    []()
+    {
+        // 不应随意这样实现异步资源加载
+        LoadObject<UAnimMontage>(...);
+    }
+);
+```
+
+UE 资源加载涉及复杂的 UObject 管理、包依赖、加载线程协调和初始化过程。
+
+引擎提供的异步资源加载系统已经针对这些过程进行了专门的设计。
+
+即使使用 `RequestAsyncLoad()`，也不代表所有资源初始化工作都会完全脱离游戏线程。
+
+大型角色资源集中完成加载、PostLoad、组件注册或渲染资源初始化，仍有可能造成卡顿。
+
+因此商业项目中还会配合：
+
+- 资源预加载。
+- 分批加载。
+- 分帧初始化。
+- 软引用。
+- Asset Bundle。
+- 常用资源缓存。
+- 资源生命周期管理。
+
+---
+
+# 二十七、多线程性能优化进阶
+
+## 27.1 任务粒度 Task Granularity
+
+假设需要执行 10000 次距离计算。
+
+错误方案：
+
+```cpp
 for (int32 i = 0; i < 10000; ++i)
 {
-    AsyncTask(ENamedThreads::AnyThread, [i]()
-    {
-        // 任务计算量太小
-        int32 Result = i * 2;
-    });
+    UE::Tasks::Launch(
+        UE_SOURCE_LOCATION,
+        [i]()
+        {
+            // 仅仅计算一次简单距离
+        }
+    );
 }
 ```
 
-更好的设计是批量处理，使用适当的任务分块或者 `ParallelFor`。
+每个任务计算量太小，创建任务和调度任务的成本可能超过任务本身的计算成本。
 
-## **3. 多线程优化前后对比**
+更好的方式：
 
-以下是假设的战斗系统优化案例，不是实际项目测量数据。
+- 使用 `ParallelFor`。
+- 批量处理多个对象。
+- 根据目标平台测试批次大小。
+- 使用空间分区减少计算总量。
 
-<img width="738" height="324" alt="image" src="https://github.com/user-attachments/assets/6f461f58-b5fa-4581-ab2c-7a7b94dbcdd2" />
+**任务太小会增加调度开销，任务太大又容易造成负载不均衡。**
 
-即使主线程从 22ms 降到 13ms，也不代表游戏一定能够稳定运行在 60 FPS。
+---
 
-还要检查工作线程的关键依赖路径、Render Thread、RHI Thread 和 GPU 耗时。
+## 27.2 False Sharing 伪共享
 
-如果 Game Thread 最后仍要等待一个执行 20ms 的 Worker Task，帧时间就仍然可能超过 20ms。
+这是中高级 C++ 和 UE 性能优化面试中比较常见的知识点。
 
-# **十三、如何使用 Unreal Insights 分析多线程？**
+CPU 读取内存时，通常以 Cache Line（缓存行）为单位。
 
-## **1. 常用性能命令**
+很多现代 CPU 的缓存行大小为 64 字节，具体需要看硬件平台。
 
-|命令|作用|
+假设：
+
+```cpp
+struct FCounter
+{
+    std::atomic<int32> CountA{0};
+
+    std::atomic<int32> CountB{0};
+};
+```
+
+线程 A 不断修改 `CountA`。
+
+线程 B 不断修改 `CountB`。
+
+它们修改的是两个不同的变量，但这两个变量可能位于同一个缓存行。
+
+```mermaid
+flowchart TD
+    A["CPU 核心 1"] --> B["修改 CountA"]
+    C["CPU 核心 2"] --> D["修改 CountB"]
+    B --> E["同一个 Cache Line"]
+    D --> E
+    E --> F["缓存一致性通信与缓存行争用"]
+    F --> G["多线程性能下降"]
+```
+
+优化示例：
+
+```cpp
+// 假设目标平台缓存行是 64 字节
+
+struct alignas(64) FThreadCounter
+{
+    std::atomic<int32> Count{0};
+};
+
+FThreadCounter Counters[8];
+```
+
+将高频独立写入的数据分隔到不同缓存行。
+
+另一种更好的办法是每个任务使用独立的局部计数器，在任务结束后统一合并，减少共享写入。
+
+---
+
+## 27.3 Cache Locality 数据局部性
+
+假设怪物数据如下。
+
+```cpp
+struct FMonsterData
+{
+    FVector Position;
+
+    FVector Velocity;
+
+    float Health;
+
+    float Attack;
+
+    float Defense;
+
+    // 其他大量数据
+};
+
+TArray<FMonsterData> Monsters;
+```
+
+当只需要计算怪物距离时，CPU 可能顺便读取大量当前无用的数据。
+
+这种结构叫：
+
+**AoS（Array of Structures，结构数组）**
+
+可以根据访问特点拆分为：
+
+```cpp
+struct FMonsterBatch
+{
+    TArray<FVector> Positions;
+
+    TArray<FVector> Velocities;
+
+    TArray<float> Healths;
+
+    TArray<float> Attacks;
+};
+```
+
+这种组织方式称为：
+
+**SoA（Structure of Arrays，数组结构）**
+
+| 对比 | AoS | SoA |
+|---|---|---|
+| 单个对象完整访问 | 方便 | 相对分散 |
+| 大批量相同属性访问 | 可能读取较多无关数据 | 通常更高效 |
+| SIMD 优化 | 相对困难 | 通常更方便 |
+| 大规模并行计算 | 依赖具体布局 | 经常具有优势 |
+
+这也是为什么大量单位同屏优化会涉及：
+
+- Data-Oriented Design（面向数据设计）。
+- ECS（实体组件系统）。
+- UE Mass Entity。
+- CPU Cache。
+- SIMD。
+- 批量任务调度。
+
+---
+
+## 27.4 Amdahl's Law 阿姆达尔定律
+
+假设一个游戏模块：
+
+- 80% 的计算可以并行。
+- 20% 的计算必须串行。
+
+那么使用 \(N\) 个核心后，理论加速比为：
+
+\[
+S(N)=\frac{1}{(1-P)+\frac{P}{N}}
+\]
+
+其中：
+
+- \(P\) 为可以并行的工作比例。
+- \(N\) 为处理核心数量。
+
+取 \(P=0.8\)。
+
+| CPU 核心数 | 理论加速比 |
+|---|---:|
+| 1 | 1.00 倍 |
+| 2 | 1.67 倍 |
+| 4 | 2.50 倍 |
+| 8 | 3.33 倍 |
+| 16 | 4.00 倍 |
+| 32 | 4.44 倍 |
+| 无限 | 5.00 倍 |
+
+即使拥有无限数量的 CPU 核心，理论加速上限仍然是 5 倍。
+
+这还没有考虑额外的线程调度和同步开销。
+
+所以在 UE 项目中，主线程的串行逻辑、同步点、数据复制以及任务之间的依赖关系，都需要重点优化。
+
+---
+
+# 二十八、如何使用 Unreal Insights 分析多线程？
+
+## 28.1 首先使用 stat unit
+
+控制台输入：
+
+```text
+stat unit
+```
+
+主要观察：
+
+| 指标 | 含义 |
 |---|---|
-|`stat unit`|查看 Game、Draw、GPU 等耗时|
-|`stat unitgraph`|查看帧耗时曲线|
-|`stat game`|查看游戏逻辑耗时|
-|`stat taskgraph`|查看相关任务图统计，视构建配置而定|
-|`stat anim`|查看动画性能|
-|`stat streaming`|查看资源流送情况|
-|`stat gpu`|查看 GPU 各模块耗时|
+| Frame | 整体帧时间 |
+| Game | 游戏线程耗时 |
+| Draw | 渲染线程耗时 |
+| RHIT | RHI 线程耗时 |
+| GPU | GPU 执行耗时 |
 
-## **2. Unreal Insights**
+这是 Epic 官方推荐用于初步定位帧率瓶颈的命令之一。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/stat-commands-in-unreal-engine?lang=en-US\&utm_source=chatgpt.com)
 
-Unreal Insights 的线程时间轴，可以观察主线程、渲染线程和工作线程的执行及等待情况。
+例如：
 
-可以重点查看：
+| 指标 | 耗时 |
+|---|---:|
+| Frame | 23 ms |
+| Game | 22 ms |
+| Draw | 8 ms |
+| RHIT | 4 ms |
+| GPU | 10 ms |
 
-|指标|含义|
-|---|---|
-|Game Thread|主线程耗时|
-|Render Thread|CPU 侧渲染耗时|
-|Worker Thread|工作线程利用率|
-|Task Dependency|任务依赖关系|
-|Task Critical Path|任务关键路径|
-|Wait|线程等待时间|
-|Context Switch|上下文切换|
-|CPU Utilization|CPU 利用率|
+说明应该优先调查游戏线程。
 
-可以使用启动参数：
+但 Game 数值较高也可能包含等待时间，所以还需要继续查看具体执行轨迹。
 
+---
+
+## 28.2 开启任务追踪
+
+启动参数：
+
+```text
+-trace=default,task
 ```
--trace=default,cpu,task,ContextSwitch
+
+例如：
+
+```text
+MyGame.exe -trace=default,task
 ```
 
-具体 Trace Channel 支持情况取决于平台及构建设置。
+在 Unreal Insights 中打开 Timing Insights，查看：
 
-## **3. 自定义性能统计**
+- Game Thread。
+- Render Thread。
+- RHI Thread。
+- Worker Thread。
+- 任务前置依赖。
+- 任务执行时间。
+- 任务等待时间。
+- Task Critical Path（任务关键路径）。
 
-```
-#include "ProfilingDebugging/CpuProfilingTrace.h"
+Epic 官方的 Task Graph Insights 支持查看任务关系及关键依赖路径。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/task-graph-insights-in-unreal-engine-5?lang=en-US\&utm_source=chatgpt.com)
 
-void CalculateTargetScores()
+---
+
+## 28.3 给自己的代码添加性能标记
+
+```cpp
+#include "ProfilingDebugging/CpuProfilerTrace.h"
+
+void UCombatManager::UpdateCombat()
 {
     TRACE_CPUPROFILER_EVENT_SCOPE(
-        CalculateTargetScores
+        CombatManager_UpdateCombat
     );
 
-    // 需要分析的计算逻辑
+    CollectCombatData();
+
+    CalculateCombat();
+
+    ApplyCombatResult();
 }
 ```
 
-之后可以在 Unreal Insights 中查找对应的耗时事件。
+也可以对后台任务单独添加标记。
 
-## **4. 常见多线程性能瓶颈**
+```cpp
+UE::Tasks::Launch(
+    UE_SOURCE_LOCATION,
+    []()
+    {
+        TRACE_CPUPROFILER_EVENT_SCOPE(
+            Combat_TargetScoring
+        );
 
-|表现|可能原因|优化方法|
+        // 大批量目标评分
+    }
+);
+```
+
+建议将一个复杂系统拆成三个独立统计范围。
+
+```cpp
+TRACE_CPUPROFILER_EVENT_SCOPE(Combat_CollectData);
+
+TRACE_CPUPROFILER_EVENT_SCOPE(Combat_Calculate);
+
+TRACE_CPUPROFILER_EVENT_SCOPE(Combat_ApplyResult);
+```
+
+实际使用时放到三个不同的函数或独立作用域中。
+
+这样才能知道真正耗时的是：
+
+- 收集数据。
+- 工作线程计算。
+- 等待任务完成。
+- 汇总结果。
+- 应用游戏状态。
+
+---
+
+## 28.4 如何判断多线程优化是否有效？
+
+| Insights 中观察到的现象 | 可能原因 | 优化方案 |
 |---|---|---|
-|主线程大量 Wait|同步依赖过多|提前启动任务、调整依赖|
-|Worker 大量空闲|并行度不足|拆分独立任务|
-|Worker 全部繁忙|任务过多或计算过重|合理分块、减少工作量|
-|大量极短任务|任务粒度过小|合并任务|
-|锁等待严重|共享数据竞争|缩小锁范围、数据隔离|
-|CPU 使用率高但帧率低|缓存竞争、线程切换|减少共享写入及线程数量|
-|异步加载仍然卡顿|主线程初始化等开销|分帧处理、提前预加载|
-|主线程等待动画|动画任务完成过晚|动画 LOD、减少求值开销|
+| Game Thread 很忙，Worker 空闲 | 并行度不足 | 拆分独立计算任务 |
+| Game Thread 长时间等待 | 结果获取过早 | 推迟汇合或调整依赖 |
+| 所有 Worker 都很忙 | CPU 计算负载高 | 降低计算量、优化算法 |
+| 部分 Worker 忙，其他空闲 | 工作量分配不均 | 调整任务粒度 |
+| 大量极短任务 | 调度成本占比高 | 批量处理 |
+| 大量锁等待 | 共享数据竞争 | 拆分数据、减少共享写入 |
+| 某个任务特别长 | 关键路径过长 | 继续拆分或优化该任务 |
+| 任务完成但应用结果很慢 | 主线程收尾过重 | 预计算、批量提交、合理分帧 |
 
-# **十四、UE 多线程高频面试题及答案**
+注意：CPU 总利用率提升不一定代表优化成功。
 
-## **1. UE 有哪些主要线程？**
+最终应该观察：
 
-Game Thread、Render Thread、RHI Thread、Worker Thread、Async Loading Thread、音频相关线程、IO 线程等。
+- 整体帧时间是否下降。
+- Game Thread 的关键路径是否缩短。
+- 战斗峰值卡顿是否改善。
+- P95、P99 帧时间是否改善。
+- 输入响应是否变慢。
+- 移动端功耗和发热是否增加。
 
-其中 Game Thread 负责游戏逻辑，Render Thread 负责渲染准备，RHI Thread 负责底层图形指令相关处理，Worker Thread 负责并行任务。
+---
 
-## **2. AsyncTask、Async、FRunnable 有什么区别？**
+# 二十九、UE5 常用多线程 API 总结
 
-`AsyncTask` 适合轻量任务及线程切换；`Async` 支持 Future 返回值及不同的执行策略；`FRunnable` 配合 `FRunnableThread` 用于管理专用线程及其生命周期。
+这是最值得记忆的一张表。
 
-## **3. TaskGraph 和 UE::Tasks 有什么区别？**
+| API | 主要用途 | 调用方是否必须立即等待 | 推荐场景 |
+|---|---|---|---|
+| `AsyncTask` | 指定线程执行任务 | 否 | 后台任务、切回主线程 |
+| `Async` | 异步执行并返回 Future | 否 | 独立后台工作 |
+| `UE::Tasks::Launch` | 创建任务 | 否 | 短任务、计算任务 |
+| `Prerequisites` | 建立任务依赖 | 否 | 多阶段任务 |
+| `ParallelFor` | 并行循环 | 是，返回前汇合 | 大量独立数据计算 |
+| `TaskGraph` | 图任务调度 | 否 | 引擎任务与传统任务代码 |
+| `FRunnable` | 独立线程执行逻辑 | 否 | 长生命周期后台服务 |
+| `FQueuedThreadPool` | 队列线程池 | 否 | 批量后台工作 |
+| `FPipe` | 串行执行任务 | 否 | 有共享状态的串行处理 |
+| `FEvent::Wait` | 等待线程事件 | 是 | 线程休眠与通知 |
+| `TFuture::Get` | 获取结果 | 未完成时等待 | 异步返回值 |
+| `TTask::GetResult` | 获取任务结果 | 未完成时等待 | 新任务系统返回值 |
+| `RequestAsyncLoad` | 异步资源加载 | 否 | 技能、模型、动画加载 |
+| `ENQUEUE_RENDER_COMMAND` | 提交渲染命令 | 通常否 | 渲染资源更新 |
 
-TaskGraph 是传统任务图接口，UE::Tasks 是 UE5 更现代的任务接口，原生支持任务返回值、前置依赖、嵌套任务和 Pipe 等功能。
+---
 
-现代 UE5 中两者共享底层任务调度基础设施。
+# 三十、UE5 多线程高频面试题与标准答案
 
-## **4. ParallelFor 是异步的吗？**
+## 1. UE5 中有哪些主要线程？
 
-对于调用者而言不是。它内部并行执行，但调用者需要等全部循环工作完成才能继续。
+**★★★★★**
 
-## **5. UE 的 TArray 是线程安全的吗？**
+主要包括 Game Thread、Render Thread、RHI Thread、Worker Thread，以及资源加载、音频、I/O 和物理相关线程或任务。
 
-默认不是。
+游戏线程负责游戏逻辑与世界状态，渲染线程组织绘制命令，RHI 线程负责底层图形接口相关工作，Worker Thread 通过任务系统执行可并行的计算。
 
-多个线程同时调用 `Add`、`Remove` 等操作可能造成数据竞争和内存错误。
+---
 
-对于提前分配好空间的数组，如果每个线程独立访问不同元素，并且不修改数组结构，则可以安全地进行适当的并行处理。
+## 2. TaskGraph 和线程池有什么区别？
 
-## **6. UE 子线程能直接调用 SpawnActor 吗？**
+**★★★★★**
 
-普通 Gameplay 开发中不应该这样做。
+线程池提供可重复利用的线程执行资源。
 
-应在工作线程准备生成所需的数据，然后使用：
+TaskGraph 在任务调度层支持任务依赖、执行顺序、线程选择、任务完成通知等机制，可以将多个相互依赖的任务组织成有向无环图。
 
-```
-AsyncTask(ENamedThreads::GameThread, []()
-{
-    // 在主线程生成 Actor
-});
-```
+UE5 的现代 Tasks System 与 TaskGraph 共用底层调度器和工作线程。
 
-## **7. 子线程如何更新 UI？**
+---
 
-通过 `AsyncTask(ENamedThreads::GameThread, ...)` 将结果提交到主线程，再修改 UMG 或相关 UI 状态。
+## 3. UE::Tasks 和 TaskGraph 有什么区别？
 
-## **8. TWeakObjectPtr 能保证线程安全吗？**
+**★★★★★**
+
+UE::Tasks 提供更现代的 C++ 任务接口，支持类型化返回值、任务依赖、嵌套任务、任务事件和 Pipe 等机制。
+
+TaskGraph 在引擎历史代码、Tick 调度和大量现有系统中仍然非常常见。
+
+新编写的独立计算任务可以优先考虑 UE::Tasks。
+
+---
+
+## 4. AsyncTask、Async、ParallelFor、FRunnable 如何选择？
+
+**★★★★★**
+
+- 指定线程执行简单任务，使用 `AsyncTask`。
+- 异步执行后需要获取 Future，使用 `Async`。
+- 大量独立循环计算，使用 `ParallelFor`。
+- 复杂任务依赖，使用 `UE::Tasks`。
+- 长期持续运行的专用线程，使用 `FRunnable`。
+
+---
+
+## 5. ParallelFor 是异步执行的吗？
+
+**★★★★★**
+
+其内部可以并行执行，但普通 `ParallelFor` 会在所有循环任务完成后才返回。
+
+所以从调用者的角度看，它是具有同步汇合点的并行循环。
+
+---
+
+## 6. 子线程可以操作 Actor 吗？
+
+**★★★★★**
+
+普通 Gameplay 代码不应直接在后台线程操作 Actor。
+
+主要原因包括 UObject 生命周期、GC、共享数据竞争、组件和 World 状态一致性。
+
+推荐主线程收集数据快照，工作线程计算，在游戏线程复核并应用结果。
+
+---
+
+## 7. TWeakObjectPtr 是否能够保证 UObject 线程安全？
+
+**★★★★★**
 
 不能。
 
-它主要用于弱引用和对象有效性管理，不保证 UObject 成员访问的线程安全，也不会阻止对象被销毁。
+弱引用能够用于检查对象是否仍然有效，但不能保证对象内部数据访问安全，也不能让原本要求在游戏线程执行的 API 支持多线程调用。
 
-## **9. ESPMode::ThreadSafe 能保证对象线程安全吗？**
+---
 
-不能。
+## 8. TArray 是线程安全的吗？
 
-它主要保证共享指针引用计数的线程安全，不保证被管理对象内部数据的线程安全。
+**★★★★★**
 
-## **10. FCriticalSection 与 FRWLock 的区别？**
+普通 `TArray` 不提供通用的并发修改保护。
 
-FCriticalSection 通常同一时间只允许一个线程进入临界区。
+多个线程不能直接同时执行 `Add`、`Remove`、`SetNum` 等结构修改操作。
 
-FRWLock 允许多个线程并发读取，但修改数据必须独占，适合读多写少的场景。
+如果提前分配好数组，执行期间数组结构稳定，多个线程分别写入互不重叠的独立元素，通常可以安全并行计算。
 
-## **11. Atomic 与 Mutex 有什么区别？**
+---
 
-Atomic 适用于单变量的原子操作或者专门设计的并发算法。
+## 9. Mutex 和 Atomic 有什么区别？
 
-Mutex 可以保护多个变量和任意复杂的临界区逻辑。
+**★★★★★**
 
-Atomic 不一定比 Mutex 快，尤其是在多个 CPU 核心频繁修改同一原子变量时。
+Mutex 用于保护完整的临界区，可以保护多个变量和复杂的数据结构。
 
-## **12. 如何避免死锁？**
+Atomic 用于单个原子对象的读写、自增和比较交换等操作。
 
-统一加锁顺序、减少嵌套锁、缩短锁持有时间、避免持锁等待异步任务，并且避免线程之间互相等待对方完成回调。
+简单计数器和停止标记适合 Atomic，需要保证多个字段一致性的操作通常更适合互斥锁或明确的数据所有权设计。
 
-## **13. FRunnable 的 Stop 为什么不能直接销毁线程？**
+---
 
-因为 `Stop()` 通常只是发出停止请求，线程可能还在执行 `Run()`。
+## 10. 如何避免多线程死锁？
 
-正确流程是：
+**★★★★★**
 
+保证加锁顺序一致、减少嵌套锁、避免持有锁时等待其他任务，并且检查游戏线程与工作线程之间是否存在循环依赖。
+
+在 UE 中尽量使用任务前置依赖和数据队列，减少主动阻塞等待。
+
+---
+
+## 11. 为什么使用多线程后性能反而下降？
+
+**★★★★★**
+
+常见原因包括：
+
+- 任务创建成本高于实际计算成本。
+- 任务拆分过细。
+- 主线程频繁等待。
+- 大量共享数据加锁。
+- CPU 上下文切换。
+- 数据复制开销。
+- 内存带宽不足。
+- CPU 缓存伪共享。
+- 工作线程过多导致 CPU 争用。
+
+需要通过 Unreal Insights 确定实际瓶颈。
+
+---
+
+## 12. 为什么游戏线程和渲染线程不会产生数据竞争？
+
+**★★★★★**
+
+UE 使用 Scene Proxy、渲染命令队列、数据复制、资源生命周期管理和 Fence 等机制，让游戏线程和渲染线程分别管理各自的数据。
+
+跨线程更新通过明确的命令或同步机制完成。
+
+如果开发者错误地跨线程读取共享对象，依然可能产生数据竞争。
+
+---
+
+## 13. 什么是工作窃取？
+
+**★★★★**
+
+当某个工作线程没有可执行任务时，可以从其他工作线程的可共享任务队列中获取任务，减少线程闲置，提高工作负载的均衡性。
+
+---
+
+## 14. 什么是伪共享？
+
+**★★★★**
+
+多个线程分别修改不同变量，但变量处于同一个 CPU 缓存行中，导致缓存一致性机制频繁传递或失效缓存行，从而降低性能。
+
+常见解决方案包括缓存行对齐、分离高频写入数据和线程局部统计后统一合并。
+
+---
+
+## 15. 如何设计一个多线程战斗系统？
+
+**★★★★★**
+
+可以直接按照下面的思路回答。
+
+> 我会先根据游戏逻辑划分必须在 Game Thread 上执行的操作，以及允许独立计算的任务。
+>
+> 主线程负责维护 Actor、Component、GAS、角色状态机及战斗时序，并收集角色位置、属性、攻击序号等数据快照。
+>
+> 对于大量怪物索敌、距离计算、角度筛选和 AI 评分，使用 UE::Tasks 或 ParallelFor 进行批量并行计算。
+>
+> 工作线程尽量只访问普通数据，通过任务返回值、独立结果数组或者线程安全队列提交结果。
+>
+> 游戏线程在指定阶段获取结果，检查对象生命周期、请求版本、技能实例和目标状态，再进行伤害结算与状态修改。
+>
+> 对于攻击判定、弹反、完美闪避等时序敏感逻辑，需要明确模拟时间和同步点，防止跨帧计算改变战斗结果。
+>
+> 最后使用 Unreal Insights 分析任务调度、工作线程负载、主线程等待及关键路径，确认优化收益。
+
+---
+
+# 三十一、最终总结
+
+对于 UE5 动作游戏客户端开发，建议将整个多线程体系归纳成五层。
+
+```mermaid
+flowchart TD
+    A["第一层：游戏逻辑<br/>Game Thread"] --> B["第二层：任务组织<br/>UE::Tasks、TaskGraph"]
+    B --> C["第三层：任务执行<br/>Worker Thread、线程池"]
+    C --> D["第四层：数据同步<br/>锁、原子操作、队列、依赖"]
+    D --> E["第五层：结果应用<br/>状态复核、生命周期、性能分析"]
 ```
-Runnable->Stop();
 
-Thread->WaitForCompletion();
+实际开发中，最值得掌握的设计模式是：
 
-delete Thread;
-delete Runnable;
-```
+**主线程采集数据 → 工作线程并行计算 → 主线程校验并应用结果。**
 
-如果线程阻塞在事件等待中，还需要在停止时唤醒它。
+对于中高级 UE5 游戏客户端岗位，除了会使用各种多线程 API，还应重点掌握以下五个核心能力。
 
-## **14. 为什么多线程任务不能直接捕获 this？**
+1. **能够判断哪些工作可以安全并行。**
+2. **能够正确处理 UObject 生命周期和数据竞争。**
+3. **能够使用任务依赖减少不必要的等待。**
+4. **能够保证多线程环境下战斗逻辑的时序正确性。**
+5. **能够使用 Unreal Insights 找到真正的性能瓶颈。**
 
-可以捕获，但必须有可靠的生命周期保证。
-
-如果任务尚未执行，对象就被销毁，捕获的 `this` 会成为悬空指针。
-
-UObject 的异步任务通常采用弱引用、数据快照，并在回到主线程后重新检查有效性。
-
-## **15. 如何优化大型游戏中的多线程任务？**
-
-通过 Unreal Insights 找到真正的瓶颈，将计算与状态修改分离，合理拆分任务，减少同步等待和共享数据竞争，使用线程池及任务调度系统，而不是盲目增加线程数量。
-
-## **16. 多线程如何保证战斗逻辑一致性？**
-
-主线程或权威游戏逻辑维护最终战斗状态，工作线程只对快照进行计算。
-
-返回结果时检查目标状态、请求版本、技能生命周期等，再按照确定的顺序提交结果。
-
-多人游戏中还需要遵守服务器权威和网络预测规则。
-
-## **17. 为什么异步加载仍然会导致掉帧？**
-
-因为异步读取文件只是资源加载的一部分。
-
-对象初始化、资源反序列化、某些 PostLoad 操作、渲染资源创建和 GPU 数据上传都可能产生额外开销。
-
-## **18. Game Thread 和 Render Thread 如何保证数据安全？**
-
-通过渲染代理、数据复制、渲染命令队列、Fence（栅栏）和资源生命周期管理实现跨线程的数据隔离及同步。
-
-## **19. 无锁队列一定比有锁队列快吗？**
-
-不一定。
-
-无锁队列仍然需要原子操作、内存顺序控制及缓存一致性通信。在低竞争场景下，普通锁可能更简单且性能足够好。
-
-Lock-Free（无锁）也不等于 Wait-Free（无等待），两者的进度保证不同。
-
-## **20. UE 多线程优化最核心的思想是什么？**
-
-不是尽可能多地创建线程，而是减少关键路径中的串行工作和等待，把能够独立执行的任务分配给合适的线程，并尽量避免多个线程同时修改同一份数据。
-
-# **十五、UE 多线程学习重点总结**
-
-针对中高级 UE 动作游戏客户端岗位，建议按照以下优先级掌握：
-
-|知识点|重要程度|
-|---|---|
-|Game Thread、Render Thread、RHI Thread|★★★★★|
-|AsyncTask、Async|★★★★★|
-|UE::Tasks、TaskGraph|★★★★★|
-|FCriticalSection、FScopeLock|★★★★★|
-|UObject 线程安全及生命周期|★★★★★|
-|数据竞争、死锁|★★★★★|
-|ParallelFor|★★★★★|
-|TAtomic、CAS|★★★★★|
-|Unreal Insights|★★★★★|
-|FRunnable、FRunnableThread|★★★★☆|
-|FEvent、线程唤醒|★★★★☆|
-|TQueue、生产者消费者模型|★★★★☆|
-|线程池底层实现|★★★★☆|
-|动画并行更新与求值|★★★★☆|
-|Work Stealing 工作窃取|★★★★☆|
-|双缓冲与数据快照|★★★★☆|
-|内存屏障、内存顺序|★★★★☆|
-|False Sharing 伪共享|★★★★☆|
-
-本文源码调用关系进行了教学性简化，C++ 示例未在特定 UE 小版本的工程中实际编译验证，接入项目时需要结合对应版本头文件及模块依赖调整。
-
-**最终需要形成的工程思想：能不共享的数据就不共享，能通过任务依赖解决的问题就尽量不阻塞等待，能使用现有任务系统就不额外创建线程，所有涉及游戏对象的结果提交都必须遵守对应系统的线程安全规则。**
+其中，建议将 **UE::Tasks 底层调度、TaskGraph、ParallelFor、UObject 线程安全、动画并行更新、Unreal Insights** 作为下一阶段深入阅读引擎源码的重点。
