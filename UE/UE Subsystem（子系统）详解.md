@@ -1,30 +1,94 @@
-# **UE Subsystem（子系统）详解**
+# UE5 Subsystem（子系统）详解
 
-Subsystem（子系统）是 UE4.22 开始引入的一种**由引擎自动实例化、自动管理生命周期，并提供统一访问接口的模块化架构机制**。
+`Subsystem` 是 UE5 游戏客户端开发中非常重要的一套系统管理机制，尤其适用于大型商业游戏的架构设计、模块解耦、资源管理、战斗管理、UI 管理等场景。
 
-在 UE5 大型商业游戏开发中，Subsystem 非常适合用于管理战斗系统、任务系统、资源加载系统、音频系统、UI 系统、存档系统等相对独立的功能模块。
+对于类似《鸣潮》的开放世界动作游戏，可以利用 Subsystem 构建各种独立的管理系统。
 
-对于类似《鸣潮》的动作类游戏客户端开发，Subsystem 也是游戏框架设计和面试中值得重点掌握的知识。
+本文从**底层原理、生命周期、源码结构、C++ 实现、商业项目应用以及高频面试题**几个方面进行讲解。
 
-下面从生命周期、使用方式、底层源码、模块间依赖、实际项目架构以及高频面试问题几个方面详细介绍。
+另外制作了一个可以交互的生命周期演示，能够模拟切换地图、角色重生、多人分屏、多个 PIE 实例等情况。
 
-# **一、为什么需要 Subsystem？**
+**:chatgpt-content-reference{index="18"}[UE5-Subsystem-Lab.html](sandbox:/mnt/data/UE5-Subsystem-Lab.html)**
 
-## **1. 传统管理器的实现方式**
+---
 
-假设我们需要实现一个全局战斗管理器 `BattleManager`。
+# 一、什么是 Subsystem
 
-传统做法一般有以下几种：
+## 1.1 基本概念
 
-- 使用 C++ Singleton（单例模式）。
-- 在 GameInstance 中创建和管理对象。
-- 在 GameMode 中创建和管理对象。
-- 在场景中放置一个 Manager Actor。
-- 使用静态变量保存管理器实例。
+Subsystem（子系统）是 UE 提供的一种由引擎自动创建、初始化、管理生命周期和释放的 UObject 管理机制。
 
-例如，在 GameInstance 中集中管理各种系统：
+可以将其理解为：
 
+**具有特定生命周期和作用域的单例管理系统。**
+
+例如，我们在游戏开发中经常需要实现各种 Manager（管理器）。
+
+| 管理器 | 作用 |
+|---|---|
+| ResourceManager | 资源管理器 |
+| UIManager | UI 管理器 |
+| AudioManager | 音频管理器 |
+| CombatManager | 战斗管理器 |
+| MonsterManager | 怪物管理器 |
+| SaveManager | 存档管理器 |
+| NetworkManager | 网络业务管理器 |
+| QuestManager | 任务管理器 |
+| ObjectPoolManager | 对象池管理器 |
+| ConfigManager | 配置管理器 |
+
+传统开发方式需要自己处理这些管理器的创建、初始化、访问和销毁。
+
+UE 提供 Subsystem 后，只需要继承对应的子系统基类，引擎便会在对应作用域中管理符合条件的实例。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/programming-subsystems-in-unreal-engine?utm_source=chatgpt.com)
+
+例如：
+
+```cpp
+UCLASS()
+class UCombatSubsystem : public UWorldSubsystem
+{
+    GENERATED_BODY()
+
+public:
+
+    // 初始化
+    virtual void Initialize(
+        FSubsystemCollectionBase& Collection) override;
+
+    // 反初始化
+    virtual void Deinitialize() override;
+
+    // 注册战斗单位
+    void RegisterCombatActor(AActor* Actor);
+};
 ```
+
+其他地方直接获取即可。
+
+```cpp
+UCombatSubsystem* CombatSystem =
+    GetWorld()->GetSubsystem<UCombatSubsystem>();
+```
+
+正常情况下无需手动调用：
+
+```cpp
+new UCombatSubsystem();
+
+NewObject<UCombatSubsystem>();
+
+delete CombatSystem;
+```
+
+这些生命周期管理工作由引擎负责。
+
+---
+
+## 1.2 为什么需要 Subsystem
+
+假设没有 Subsystem，我们可能会将大量管理器放在 GameInstance 中。
+
+```cpp
 UCLASS()
 class UMyGameInstance : public UGameInstance
 {
@@ -33,563 +97,245 @@ class UMyGameInstance : public UGameInstance
 public:
 
     UPROPERTY()
-    TObjectPtr<UBattleManager> BattleManager;
+    TObjectPtr<UResourceManager> ResourceManager;
 
     UPROPERTY()
-    TObjectPtr<UQuestManager> QuestManager;
+    TObjectPtr<UUIManager> UIManager;
 
     UPROPERTY()
     TObjectPtr<UAudioManager> AudioManager;
 
     UPROPERTY()
-    TObjectPtr<UResourceManager> ResourceManager;
+    TObjectPtr<UCombatManager> CombatManager;
 
     UPROPERTY()
     TObjectPtr<USaveManager> SaveManager;
+
+    UPROPERTY()
+    TObjectPtr<UQuestManager> QuestManager;
 };
 ```
 
-随着项目规模扩大，这种方式容易产生以下问题：
+然后在 `Init()` 中逐个创建。
 
-- GameInstance 不断膨胀，承担过多职责。
-- 每个管理器都需要手动创建和销毁。
-- 模块之间耦合严重。
-- 不同管理器的生命周期难以统一管理。
-- 插件中的功能模块不方便独立接入。
-- 多 World、多玩家、PIE 编辑器测试时，传统单例容易出现实例混用。
-
-## **2. 使用 Subsystem 后**
-
-<img width="740" height="417" alt="image" src="https://github.com/user-attachments/assets/5a20c344-d94e-45b0-9503-7355e2512465" />
-
-每个系统只需要继承对应的 Subsystem 基类：
-
-```
-UCLASS()
-class UBattleSubsystem : public UWorldSubsystem
+```cpp
+void UMyGameInstance::Init()
 {
-    GENERATED_BODY()
-};
-```
+    Super::Init();
 
-需要使用时：
+    ResourceManager = NewObject<UResourceManager>(this);
+    UIManager = NewObject<UUIManager>(this);
+    AudioManager = NewObject<UAudioManager>(this);
+    CombatManager = NewObject<UCombatManager>(this);
 
-```
-UBattleSubsystem* BattleSystem =
-    GetWorld()->GetSubsystem<UBattleSubsystem>();
-```
-
-不需要手动 `NewObject`，也不需要自己维护全局单例指针。
-
-**Subsystem 本质上是由 UE 框架管理的、具有特定生命周期和作用域的服务对象。**
-
-# **二、Subsystem 的类型**
-
-UE5 中有五种主要的 Subsystem 生命周期类型，另外还有一个常用的支持 Tick 的 WorldSubsystem 派生类。
-
-<img width="742" height="553" alt="image" src="https://github.com/user-attachments/assets/12dc6127-e789-4509-8099-62f170b69f9e" />
-
-|子系统类型|生命周期|常见用途|
-|---|---|---|
-|`UEngineSubsystem`|Engine|引擎级服务、全局工具|
-|`UEditorSubsystem`|Editor|编辑器工具、资产检查|
-|`UGameInstanceSubsystem`|GameInstance|配置、存档、登录、账号数据|
-|`UWorldSubsystem`|World|战斗管理、怪物管理、场景交互|
-|`ULocalPlayerSubsystem`|LocalPlayer|输入、UI、本地玩家设置|
-|`UTickableWorldSubsystem`|World|需要每帧更新的世界级系统|
-
-对于游戏客户端开发，最常用、最需要掌握的是：
-
-**UGameInstanceSubsystem、UWorldSubsystem、ULocalPlayerSubsystem、UTickableWorldSubsystem。**
-
-## **1. UEngineSubsystem（引擎子系统）**
-
-生命周期与 `UEngine` 一致，通常在同一个游戏进程内共享，不会因为切换地图、切换 GameInstance 而重新创建。
-
-适合的功能：
-
-- 引擎级公共服务。
-- 全局性能统计。
-- 引擎级设备管理。
-- 不依赖具体 World 的功能。
-- 通用插件服务。
-
-### **定义方式**
-
-```
-#include "Subsystems/EngineSubsystem.h"
-#include "MyEngineSubsystem.generated.h"
-
-UCLASS()
-class UMyEngineSubsystem : public UEngineSubsystem
-{
-    GENERATED_BODY()
-
-public:
-    virtual void Initialize(
-        FSubsystemCollectionBase& Collection
-    ) override;
-
-    virtual void Deinitialize() override;
-};
-```
-
-### **获取方式**
-
-```
-if (GEngine)
-{
-    UMyEngineSubsystem* System =
-        GEngine->GetEngineSubsystem<UMyEngineSubsystem>();
+    ResourceManager->Init();
+    UIManager->Init();
+    AudioManager->Init();
+    CombatManager->Init();
 }
 ```
 
-注意：在 PIE（Play In Editor，编辑器内运行）中，多个游戏实例可能共享同一个 EngineSubsystem。
+随着项目规模不断扩大，会产生以下问题。
 
-因此，不建议在 EngineSubsystem 中存放某个玩家的背包、战斗状态、关卡 Actor 等数据。
+- GameInstance 代码越来越庞大。
+- 各个管理器之间耦合严重。
+- 新增一个系统需要修改 GameInstance。
+- 需要手动维护初始化和销毁顺序。
+- 所有管理器被绑定到相同的生命周期。
+- 不同开发人员经常修改同一个文件。
+- 插件难以独立接入和移除。
 
-否则多个 PIE 客户端可能互相影响。
+使用 Subsystem 后，可以按照各个系统实际需要的生命周期进行拆分。
 
-## **2. UGameInstanceSubsystem（游戏实例子系统）**
+```mermaid
+flowchart TD
+    A["UE5 引擎"]
 
-这是实际项目中非常常用的一种子系统。
+    A --> B["GameInstance"]
+    A --> C["World"]
+    A --> D["LocalPlayer"]
 
-生命周期与 `UGameInstance` 一致。
+    B --> B1["资源管理子系统"]
+    B --> B2["存档子系统"]
+    B --> B3["配置子系统"]
 
-普通地图切换时，GameInstance 不会销毁，因此 GameInstanceSubsystem 通常也不会销毁。
+    C --> C1["战斗子系统"]
+    C --> C2["怪物管理子系统"]
+    C --> C3["对象池子系统"]
 
-<img width="737" height="475" alt="image" src="https://github.com/user-attachments/assets/98634138-9beb-4840-80af-02d59b873c31" />
+    D --> D1["UI 子系统"]
+    D --> D2["输入子系统"]
+    D --> D3["目标锁定子系统"]
+```
 
-### **常见用途**
+每个子系统独立维护自己的逻辑。
 
-|系统|原因|
+**Subsystem 最核心的价值是模块解耦、生命周期管理和统一的访问方式。**
+
+---
+
+# 二、UE5 五种常用 Subsystem ★★★★★
+
+这是面试中最需要掌握的部分。
+
+UE5 Gameplay 开发中最常见的五种子系统如下。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/Engine/USubsystem?application_version=5.8\&utm_source=chatgpt.com)
+
+| 子系统 | 中文名称 | 生命周期 | 常用程度 |
+|---|---|---|---|
+| `UEngineSubsystem` | 引擎子系统 | 跟随 Engine | ★★★ |
+| `UEditorSubsystem` | 编辑器子系统 | 跟随 Editor | ★★ |
+| `UGameInstanceSubsystem` | 游戏实例子系统 | 跟随 GameInstance | ★★★★★ |
+| `UWorldSubsystem` | 世界子系统 | 跟随 World | ★★★★★ |
+| `ULocalPlayerSubsystem` | 本地玩家子系统 | 跟随 LocalPlayer | ★★★★★ |
+
+另外还有一个非常常用的派生类：
+
+| 子系统 | 作用 |
 |---|---|
-|ConfigSubsystem|游戏配置需要跨地图使用|
-|SaveSubsystem|存档读写不依赖具体地图|
-|AccountSubsystem|登录状态需要持续保存|
-|InventorySubsystem|客户端背包数据需要跨地图保留|
-|ResourceSubsystem|资源加载与缓存管理|
-|NetworkSubsystem|跨地图的后台服务通信|
-|AudioSubsystem|跨地图背景音乐管理|
+| `UTickableWorldSubsystem` | 支持每帧 Tick 的世界子系统 |
 
-### **获取方式**
+## 2.1 继承关系
 
-```
-UGameInstance* GI = GetGameInstance();
+```mermaid
+flowchart TD
+    A["UObject"] --> B["USubsystem"]
 
-if (GI)
-{
-    UConfigSubsystem* ConfigSystem =
-        GI->GetSubsystem<UConfigSubsystem>();
-}
-```
+    B --> C["UDynamicSubsystem"]
+    B --> D["UGameInstanceSubsystem"]
+    B --> E["UWorldSubsystem"]
+    B --> F["ULocalPlayerSubsystem"]
 
-### **特别注意**
+    C --> G["UEngineSubsystem"]
+    C --> H["UEditorSubsystem"]
 
-GameInstanceSubsystem 的生命周期很长。
-
-如果它通过强引用保存当前地图的 Actor：
-
-```
-UPROPERTY()
-TObjectPtr<AActor> CachedEnemy;
+    E --> I["UTickableWorldSubsystem"]
+    J["FTickableGameObject"] --> I
 ```
 
-切换地图后，如果没有正确清理引用，就可能产生失效对象访问、旧 World 引用残留等问题。
+这里有几个重点。
 
-对于仅需要观察的场景对象，更适合使用：
+- 所有这些 Subsystem 最终都继承自 UObject。
+- Subsystem 不具有 Actor 默认提供的空间和网络能力。
+- 普通 Subsystem 默认没有每帧 Tick。
+- `UTickableWorldSubsystem` 通过多继承实现 Tick。
+- `UDynamicSubsystem` 支持模块加载和卸载时，动态增减对应的子系统实例。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/Engine/UDynamicSubsystem?lang=en-US\&utm_source=chatgpt.com)
 
-```
-// 弱引用，不阻止对象被 GC 回收
-TWeakObjectPtr<AActor> CachedEnemy;
-```
+---
 
-并在地图切换或对象销毁时清理相关状态。
+# 三、不同 Subsystem 的生命周期 ★★★★★
 
-## **3. UWorldSubsystem（世界子系统）**
+理解 Subsystem 最重要的是理解它的生命周期。
 
-生命周期与 `UWorld` 一致。
+假设玩家完整经历以下游戏流程。
 
-每个符合创建条件的 World 都会拥有自己的一份 WorldSubsystem 实例。
-
-非常适合战斗、场景、关卡相关的功能。
-
-<img width="740" height="278" alt="image" src="https://github.com/user-attachments/assets/4eb5900b-bd65-492d-95f8-a926172d032d" />
-
-### **常见用途**
-
-- BattleSubsystem：战斗管理。
-- EnemySubsystem：怪物注册与查询。
-- SpawnSubsystem：怪物生成管理。
-- InteractionSubsystem：场景交互管理。
-- TargetSubsystem：攻击目标查询。
-- ProjectileSubsystem：投射物管理。
-- ObjectPoolSubsystem：世界级对象池。
-- AIManagerSubsystem：AI 集中调度。
-
-### **获取方式**
-
-```
-if (UWorld* World = GetWorld())
-{
-    UBattleSubsystem* BattleSystem =
-        World->GetSubsystem<UBattleSubsystem>();
-}
+```mermaid
+flowchart TD
+    A["启动游戏"] --> B["登录场景"]
+    B --> C["进入主城"]
+    C --> D["进入战斗副本"]
+    D --> E["角色死亡并重生"]
+    E --> F["返回主城"]
+    F --> G["退出游戏"]
 ```
 
-### **WorldSubsystem 是否每切换一个子关卡就创建一次？**
+假设每次进入新场景都整体更换 UWorld，同时保留 GameInstance 和 LocalPlayer。
 
-不是。
+| 游戏阶段 | Engine 子系统 | GameInstance 子系统 | World 子系统 | LocalPlayer 子系统 |
+|---|---|---|---|---|
+| 启动游戏 | 创建 | 创建 | 随世界创建 | 随本地玩家创建 |
+| 登录场景 | 保留 | 保留 | 世界 A | 保留 |
+| 进入主城 | 保留 | 保留 | 世界 B，新建 | 保留 |
+| 进入副本 | 保留 | 保留 | 世界 C，新建 | 保留 |
+| 角色死亡重生 | 保留 | 保留 | 保留 | 保留 |
+| 返回主城 | 保留 | 保留 | 世界 D，新建 | 保留 |
+| 退出游戏 | 清理 | 清理 | 清理 | 清理 |
 
-需要区分：
+注意，这里的“清理”指进入反初始化和解除管理的阶段，UObject 的实际内存回收通常还要经过 GC。
 
-|概念|含义|
+---
+
+## 3.1 最重要的生命周期区别
+
+| 操作 | GameInstanceSubsystem | WorldSubsystem | LocalPlayerSubsystem |
+|---|---|---|---|
+| 角色死亡 | 保留 | 保留 | 保留 |
+| 更换 Pawn | 保留 | 保留 | 保留 |
+| 整体切换 World | 保留 | 重新创建 | 通常保留 |
+| 加载流送子关卡 | 保留 | 保留 | 保留 |
+| World Partition 加载区域 | 保留 | 保留 | 保留 |
+| 新增分屏玩家 | 共用 | 共用 | 新增一份 |
+| 移除分屏玩家 | 保留 | 保留 | 对应实例清理 |
+| 结束游戏实例 | 清理 | 相应世界清理 | 相应玩家清理 |
+
+**判断 Subsystem 是否重建，最直接的方法就是看它所归属的对象是否发生了变化。**
+
+---
+
+# 四、UGameInstanceSubsystem 游戏实例子系统
+
+重要程度：★★★★★
+
+这是游戏客户端开发中最常用的子系统之一。
+
+## 4.1 什么是 GameInstanceSubsystem
+
+它的生命周期跟随 `UGameInstance`。
+
+通常在一个游戏实例启动后创建，在对应游戏实例关闭时进行反初始化。
+
+同一个 GameInstance 在常规地图切换过程中会持续存在，因此非常适合管理跨地图的数据和业务。[Epic Developer Community](https://dev.epicgames.com/documentation/en-us/unreal-engine/gameplay-framework-in-unreal-engine?utm_source=chatgpt.com)
+
+```mermaid
+flowchart TD
+    A["UGameInstance"]
+
+    A --> B["资源管理"]
+    A --> C["存档管理"]
+    A --> D["配置管理"]
+    A --> E["登录管理"]
+    A --> F["任务数据管理"]
+
+    A --> G["当前 World"]
+
+    G --> H["主城"]
+    G --> I["副本"]
+    G --> J["开放世界"]
+```
+
+图中后三个场景代表可能先后进入的不同世界。
+
+## 4.2 适合管理什么
+
+以开放世界动作游戏为例。
+
+| 系统名称 | 主要职责 |
 |---|---|
-|UWorld|整个游戏世界|
-|ULevel|World 中的关卡|
-|Level Streaming|子关卡流式加载|
-|World Partition|大世界分区流式加载|
-
-如果只是加载、卸载子关卡或者 World Partition 的 Cell，而没有更换 World，那么原来的 WorldSubsystem 仍然存在。
-
-如果执行普通 `OpenLevel`，创建了新的 World，那么新 World 会初始化自己的 WorldSubsystem，旧 World 的子系统则随旧 World 的清理而反初始化。
-
-## **4. ULocalPlayerSubsystem（本地玩家子系统）**
-
-生命周期与 `ULocalPlayer` 一致，而不是与 PlayerController 或 Character 一致。
-
-它主要解决**每个本地玩家独立拥有一套服务**的问题。
-
-例如分屏游戏：
-
-<img width="738" height="247" alt="image" src="https://github.com/user-attachments/assets/dba3aadf-6289-4db8-ad17-e5945a474ce3" />
-
-### **常见用途**
-
-|系统|功能|
-|---|---|
-|InputSubsystem|输入映射管理|
-|UISubsystem|本地玩家 UI 管理|
-|CameraSubsystem|本地玩家镜头控制|
-|InputSettingsSubsystem|按键设置|
-|HUDSubsystem|HUD 显示管理|
-
-### **UE 自带的典型例子：Enhanced Input**
-
-增强输入系统中的：
-
-```
-UEnhancedInputLocalPlayerSubsystem
-```
-
-就是 LocalPlayerSubsystem 的派生类。
-
-```
-#include "EnhancedInputSubsystems.h"
-
-// 获取玩家控制器
-APlayerController* PC =
-    Cast<APlayerController>(GetController());
-
-if (PC)
-{
-    // 获取本地玩家
-    ULocalPlayer* LocalPlayer = PC->GetLocalPlayer();
-
-    if (LocalPlayer)
-    {
-        // 获取增强输入子系统
-        UEnhancedInputLocalPlayerSubsystem* InputSystem =
-            LocalPlayer->GetSubsystem<
-                UEnhancedInputLocalPlayerSubsystem>();
-
-        if (InputSystem)
-        {
-            // 添加输入映射上下文
-            InputSystem->AddMappingContext(
-                DefaultMappingContext,
-                0   // 输入映射优先级
-            );
-        }
-    }
-}
-```
-
-为什么输入系统不直接使用 WorldSubsystem？
-
-因为同一个 World 中可能存在多个本地玩家，他们的按键映射、输入设备和输入状态可能不同。
-
-### **LocalPlayerSubsystem 与 PlayerController 的区别**
-
-PlayerController 在某些地图切换或玩家控制关系变化时可能被替换，但 LocalPlayer 可以继续存在。
-
-因此，LocalPlayerSubsystem 可以用来保存不希望随着 PlayerController 重建而丢失的本地玩家数据。
-
-它还提供了 `PlayerControllerChanged()` 回调，用于处理所属本地玩家的控制器变化。
-
-## **5. UEditorSubsystem（编辑器子系统）**
-
-主要用于 UE 编辑器功能开发，不用于普通打包后的游戏运行逻辑。
-
-典型用途：
-
-- 批量资产命名。
-- 自动检查模型、贴图规格。
-- 技能配置表合法性检测。
-- 动画资源批量处理。
-- 编辑器自动化工具。
-- 关卡资源扫描。
-
-获取方式：
-
-```
-#if WITH_EDITOR
-
-if (GEditor)
-{
-    UMyEditorSubsystem* System =
-        GEditor->GetEditorSubsystem<UMyEditorSubsystem>();
-}
-
-#endif
-```
-
-通常将其放在 Editor Module（编辑器模块）中，并配置相应的 `UnrealEd` 模块依赖，避免将编辑器依赖引入 Shipping 游戏模块。
-
-# **三、Subsystem 的生命周期**
-
-Subsystem 最核心的三个方法是：
-
-```
-virtual bool ShouldCreateSubsystem(
-    UObject* Outer
-) const;
-
-virtual void Initialize(
-    FSubsystemCollectionBase& Collection
-);
-
-virtual void Deinitialize();
-```
-
-<img width="738" height="623" alt="image" src="https://github.com/user-attachments/assets/00f5dbcb-173c-497f-bf46-34f8a862c79f" />
-
-## **1. ShouldCreateSubsystem：控制是否创建**
-
-默认情况下，符合条件的具体 Subsystem 类会被自动实例化。
-
-但是某些系统并不需要在所有环境中创建。
-
-例如：
-
-- UI 系统不需要在 Dedicated Server（专用服务器）中运行。
-- 编辑器预览 World 不需要创建战斗系统。
-- 某些系统只应该在服务器端存在。
-- 某些功能可以通过项目配置控制是否开启。
-
-```
-bool UBattleSubsystem::ShouldCreateSubsystem(
-    UObject* Outer
-) const
-{
-    // 先检查父类是否允许创建
-    if (!Super::ShouldCreateSubsystem(Outer))
-    {
-        return false;
-    }
-
-    // WorldSubsystem 的 Outer 是所属 World
-    const UWorld* World = Cast<UWorld>(Outer);
-
-    if (!World)
-    {
-        return false;
-    }
-
-    // 只在游戏 World 中创建
-    return World->IsGameWorld();
-}
-```
-
-对于 WorldSubsystem，也可以直接重写 `DoesSupportWorldType()`，限制支持的 World 类型。
-
-```
-bool UBattleSubsystem::DoesSupportWorldType(
-    const EWorldType::Type WorldType
-) const
-{
-    return WorldType == EWorldType::Game ||
-           WorldType == EWorldType::PIE;
-}
-```
-
-### **高频面试知识：这个方法在哪个对象上执行？**
-
-`ShouldCreateSubsystem()` 是在 **CDO（Class Default Object，类默认对象）** 上调用的，而不是在最终的 Subsystem 实例上调用。
-
-Epic Developer Community+1
-
-因为此时引擎还没有决定是否创建实际对象。
-
-所以：
-
-```
-bool UBattleSubsystem::ShouldCreateSubsystem(
-    UObject* Outer
-) const
-{
-    // 正确：使用传入的 Outer 获取宿主对象
-    const UWorld* World = Cast<UWorld>(Outer);
-
-    return Super::ShouldCreateSubsystem(Outer)
-        && World
-        && World->IsGameWorld();
-}
-```
-
-不要依赖尚未创建的实例状态，也不要认为此时 `GetWorld()` 一定能取得实际游戏 World。
-
-## **2. Initialize：初始化**
-
-这个方法类似于子系统自己的初始化入口。
-
-一般用于：
-
-- 初始化成员变量。
-- 创建必要的 UObject。
-- 初始化其他依赖的 Subsystem。
-- 注册委托。
-- 读取轻量配置。
-- 启动异步资源加载。
-- 初始化缓存。
-
-```
-void UBattleSubsystem::Initialize(
-    FSubsystemCollectionBase& Collection
-)
-{
-    Super::Initialize(Collection);
-
-    // 初始化战斗状态
-    bBattleStarted = false;
-
-    // 清空敌人注册列表
-    RegisteredEnemies.Reset();
-
-    UE_LOG(LogTemp, Log,
-        TEXT("BattleSubsystem Initialize"));
-}
-```
-
-需要注意的是，`Initialize()` 执行时，不代表所有 Actor、PlayerController、Character 都已经创建完成。
-
-所以不要直接假设：
-
-```
-GetWorld()->GetFirstPlayerController()
-```
-
-一定能返回有效对象。
-
-## **3. Deinitialize：反初始化**
-
-用于释放运行期间占用的资源、注销注册关系。
-
-```
-void UBattleSubsystem::Deinitialize()
-{
-    // 停止战斗
-    bBattleStarted = false;
-
-    // 清理敌人列表
-    RegisteredEnemies.Reset();
-
-    // 移除所有绑定到当前对象的定时器
-    if (UWorld* World = GetWorld())
-    {
-        World->GetTimerManager()
-            .ClearAllTimersForObject(this);
-    }
-
-    UE_LOG(LogTemp, Log,
-        TEXT("BattleSubsystem Deinitialize"));
-
-    Super::Deinitialize();
-}
-```
-
-如果定时器使用的是没有绑定 UObject 的 Lambda，应保存 `FTimerHandle` 并显式清理。
-
-**Deinitialize 不等于析构函数。**
-
-它代表子系统的业务生命周期结束，不代表这块 UObject 内存会立即释放。
-
-对象最终什么时候回收，仍然由 UE 的 GC 机制决定。
-
-## **4. WorldSubsystem 的额外生命周期**
-
-WorldSubsystem 还拥有几个常用的 World 相关回调。
-
-Epic Developer Community
-
-|方法|调用时机|
-|---|---|
-|`Initialize()`|当前子系统初始化|
-|`PostInitialize()`|WorldSubsystem 整体完成初始化后|
-|`OnWorldBeginPlay()`|World 准备开始 Gameplay 时|
-|`OnWorldComponentsUpdated()`|World 组件更新后|
-|`PreDeinitialize()`|WorldSubsystem 整体即将反初始化|
-|`Deinitialize()`|当前子系统清理|
-
-对于普通游戏 World，可以简化理解为：
-
-```
-World 创建
-    ↓
-各个 WorldSubsystem.Initialize()
-    ↓
-各个 WorldSubsystem.PostInitialize()
-    ↓
-WorldSubsystem.OnWorldBeginPlay()
-    ↓
-Actor.BeginPlay()
-    ↓
-游戏运行
-    ↓
-World 清理
-    ↓
-PreDeinitialize()
-    ↓
-Deinitialize()
-    ↓
-等待 GC 回收
-```
-
-注意，`OnWorldBeginPlay()` 并不意味着所有 Actor 已执行完自己的 `BeginPlay()`。
-
-如果系统必须等待玩家角色生成完成，可以通过角色注册、Possess 回调或相应的 Gameplay 事件来通知，而不是依赖不可靠的初始化时序。
-
-# **四、完整 C++ 实现案例**
-
-以动作游戏中的敌人管理系统 `UEnemySubsystem` 为例，实现以下功能：
-
-- 敌人生成时注册。
-- 敌人销毁时注销。
-- 获取当前敌人数量。
-- 查找距离玩家最近的敌人。
-- 切换地图时自动清理数据。
-
-## **1. EnemySubsystem.h**
-
-```
+| ResourceSubsystem | 资源加载请求、预加载、资源句柄管理 |
+| SaveSubsystem | 存档读取和保存 |
+| ConfigSubsystem | 游戏配置表、技能配置索引 |
+| LoginSubsystem | 登录状态管理 |
+| AccountSubsystem | 账号信息 |
+| QuestSubsystem | 跨地图任务数据 |
+| NetworkSubsystem | 后端业务请求、连接状态管理 |
+| AudioSubsystem | 跨场景音量设置、音乐切换策略 |
+| LoadingSubsystem | 加载流程、进度管理 |
+
+---
+
+## 4.3 C++ 实现资源管理子系统
+
+### 头文件 ResourceSubsystem.h
+
+```cpp
 #pragma once
 
 #include "CoreMinimal.h"
-#include "Subsystems/WorldSubsystem.h"
-#include "EnemySubsystem.generated.h"
+#include "Subsystems/GameInstanceSubsystem.h"
+#include "ResourceSubsystem.generated.h"
 
 UCLASS()
-class UEnemySubsystem : public UWorldSubsystem
+class MYGAME_API UResourceSubsystem
+    : public UGameInstanceSubsystem
 {
     GENERATED_BODY()
 
@@ -597,174 +343,478 @@ public:
 
     // 子系统初始化
     virtual void Initialize(
-        FSubsystemCollectionBase& Collection
-    ) override;
+        FSubsystemCollectionBase& Collection) override;
 
     // 子系统反初始化
     virtual void Deinitialize() override;
 
-    // 控制支持的 World 类型
-    virtual bool DoesSupportWorldType(
-        const EWorldType::Type WorldType
-    ) const override;
+    // 缓存资源
+    UFUNCTION(BlueprintCallable, Category = "Resource")
+    void CacheResource(FName ResourceID, UObject* Resource);
 
-    // 注册敌人
-    UFUNCTION(BlueprintCallable, Category = "Enemy")
-    void RegisterEnemy(AActor* Enemy);
+    // 获取已经缓存的资源
+    UFUNCTION(BlueprintCallable, Category = "Resource")
+    UObject* GetResource(FName ResourceID) const;
 
-    // 注销敌人
-    UFUNCTION(BlueprintCallable, Category = "Enemy")
-    void UnregisterEnemy(AActor* Enemy);
-
-    // 获取有效敌人数量
-    UFUNCTION(BlueprintPure, Category = "Enemy")
-    int32 GetEnemyCount() const;
-
-    // 获取最近的敌人
-    UFUNCTION(BlueprintCallable, Category = "Enemy")
-    AActor* FindNearestEnemy(
-        const FVector& Position
-    ) const;
+    // 从缓存中移除资源
+    UFUNCTION(BlueprintCallable, Category = "Resource")
+    void RemoveResource(FName ResourceID);
 
 private:
 
-    // 使用弱引用，避免延长敌人的生命周期
-    // TSet 可以避免重复注册
-    TSet<TWeakObjectPtr<AActor>> Enemies;
+    // 强引用缓存
+    // 防止资源在缓存期间因为没有引用而被GC回收
+    UPROPERTY(Transient)
+    TMap<FName, TObjectPtr<UObject>> ResourceCache;
 };
 ```
 
-## **2. EnemySubsystem.cpp**
+### 源文件 ResourceSubsystem.cpp
 
-```
-#include "EnemySubsystem.h"
-#include "GameFramework/Actor.h"
+```cpp
+#include "ResourceSubsystem.h"
 
-void UEnemySubsystem::Initialize(
-    FSubsystemCollectionBase& Collection
-)
+void UResourceSubsystem::Initialize(
+    FSubsystemCollectionBase& Collection)
 {
     Super::Initialize(Collection);
 
-    Enemies.Reset();
+    UE_LOG(
+        LogTemp,
+        Log,
+        TEXT("资源管理子系统初始化")
+    );
 
-    UE_LOG(LogTemp, Log,
-        TEXT("EnemySubsystem 初始化"));
+    // 可以在这里初始化资源索引
+    // 加载基础配置
+    // 绑定相关资源管理事件
 }
 
-void UEnemySubsystem::Deinitialize()
+void UResourceSubsystem::Deinitialize()
 {
-    // 清理所有敌人引用
-    Enemies.Reset();
+    UE_LOG(
+        LogTemp,
+        Log,
+        TEXT("资源管理子系统反初始化")
+    );
+
+    // 解除缓存持有的强引用
+    ResourceCache.Empty();
 
     Super::Deinitialize();
 }
 
-bool UEnemySubsystem::DoesSupportWorldType(
-    const EWorldType::Type WorldType
-) const
+void UResourceSubsystem::CacheResource(
+    FName ResourceID,
+    UObject* Resource)
 {
-    // 只在正式游戏和 PIE 中创建
+    if (!IsValid(Resource))
+    {
+        return;
+    }
+
+    ResourceCache.Add(ResourceID, Resource);
+}
+
+UObject* UResourceSubsystem::GetResource(
+    FName ResourceID) const
+{
+    const TObjectPtr<UObject>* Found =
+        ResourceCache.Find(ResourceID);
+
+    return Found ? Found->Get() : nullptr;
+}
+
+void UResourceSubsystem::RemoveResource(
+    FName ResourceID)
+{
+    ResourceCache.Remove(ResourceID);
+}
+```
+
+其中 `MYGAME_API` 需要替换为自己项目对应的模块导出宏。
+
+### 其他地方如何获取
+
+```cpp
+// 在Actor中获取GameInstance
+UGameInstance* GI = GetGameInstance();
+
+if (GI)
+{
+    // 获取资源子系统
+    UResourceSubsystem* ResourceSystem =
+        GI->GetSubsystem<UResourceSubsystem>();
+
+    if (ResourceSystem)
+    {
+        UObject* Resource =
+            ResourceSystem->GetResource(TEXT("Skill_1001"));
+    }
+}
+```
+
+---
+
+## 4.4 商业项目中如何设计资源管理
+
+真实项目中，通常还需要配合以下 UE 系统。
+
+| UE 类型 | 作用 |
+|---|---|
+| `UAssetManager` | 主资源管理 |
+| `FStreamableManager` | 资源异步加载管理 |
+| `FStreamableHandle` | 加载请求和资源持有句柄 |
+| `TSoftObjectPtr` | 资源软引用 |
+| `FSoftObjectPath` | 资源路径 |
+| `FPrimaryAssetId` | 主资源标识 |
+| `TObjectPtr` | UObject 引用 |
+
+例如，一个角色拥有 30 个技能，每个技能包含多个动画、音效和特效。
+
+可以设计为以下流程。
+
+```mermaid
+flowchart TD
+    A["玩家选择角色"] --> B["ResourceSubsystem"]
+    B --> C["读取角色资源配置"]
+    C --> D["收集软引用路径"]
+    D --> E["AssetManager 与 StreamableManager"]
+    E --> F["异步加载技能资源"]
+    F --> G["保留资源句柄"]
+    G --> H["通知战斗系统资源就绪"]
+    H --> I["角色离队或资源不再需要"]
+    I --> J["释放对应资源引用"]
+```
+
+注意：
+
+GameInstanceSubsystem 会跨地图存在。
+
+如果一直通过强引用缓存资源，却从来不释放，就可能导致玩家进入的地图越多，内存占用越大。
+
+因此商业项目需要设计：
+
+- 资源分组。
+- 资源引用计数或使用权管理。
+- 预加载策略。
+- 缓存淘汰策略。
+- 异步任务取消。
+- 场景退出时的资源释放。
+
+---
+
+# 五、UWorldSubsystem 世界子系统
+
+重要程度：★★★★★
+
+对于战斗系统开发，`UWorldSubsystem` 非常重要。
+
+## 5.1 基本概念
+
+WorldSubsystem 的生命周期跟随 `UWorld`。
+
+每个符合创建条件的 UWorld 都可以拥有自己独立的一套 WorldSubsystem。
+
+例如：
+
+```mermaid
+flowchart TD
+    A["GameInstance"]
+
+    A --> B["主城 World"]
+    A --> C["副本 World"]
+
+    B --> D["主城 CombatSubsystem"]
+    B --> E["主城 MonsterSubsystem"]
+    B --> F["主城 ObjectPoolSubsystem"]
+
+    C --> G["副本 CombatSubsystem"]
+    C --> H["副本 MonsterSubsystem"]
+    C --> I["副本 ObjectPoolSubsystem"]
+```
+
+不同 World 中的子系统属于不同实例。
+
+当旧 World 被清理时，其对应的 WorldSubsystem 也会进入反初始化流程。
+
+---
+
+## 5.2 适合管理什么
+
+| 系统 | 作用 |
+|---|---|
+| CombatSubsystem | 战斗单位注册、战斗事件分发 |
+| MonsterSubsystem | 怪物注册、刷新、管理 |
+| TargetSubsystem | 目标查询、空间筛选 |
+| ObjectPoolSubsystem | 当前世界对象池 |
+| ProjectileSubsystem | 投射物统一管理 |
+| HitDetectionSubsystem | 攻击检测任务管理 |
+| ThreatSubsystem | 仇恨关系管理 |
+| AISubsystem | AI 调度 |
+| InteractionSubsystem | 场景交互管理 |
+| SpawnSubsystem | 场景对象生成管理 |
+
+## 5.3 为什么战斗系统适合放在 WorldSubsystem
+
+假设一个游戏存在以下对象。
+
+- 玩家。
+- 怪物。
+- Boss。
+- 投射物。
+- 陷阱。
+- 可破坏物体。
+- 战斗特效。
+- 场景碰撞体。
+
+这些对象大部分都归属于当前 World。
+
+如果我们将它们全部存储在 GameInstanceSubsystem 中，切换地图后就需要处理大量旧世界的引用。
+
+例如：
+
+```cpp
+// 放在GameInstanceSubsystem中的持久强引用
+UPROPERTY()
+TArray<TObjectPtr<AActor>> AllMonsters;
+```
+
+进入副本后，旧世界已经结束，但管理器仍然存在。
+
+可能产生：
+
+- 保存已销毁或已退出游戏的 Actor 引用。
+- 新旧地图数据混合。
+- 旧世界对象或资源残留。
+- 异步回调错误操作旧世界。
+- PIE 多世界环境数据混乱。
+
+将这类系统放在 WorldSubsystem 中，使其生命周期自然匹配场景对象的生命周期。
+
+---
+
+# 六、实战：实现战斗单位管理子系统
+
+以动作游戏中的目标搜索、怪物注册、战斗对象管理为例。
+
+## 6.1 架构设计
+
+```mermaid
+flowchart TD
+    A["CombatWorldSubsystem"]
+
+    B["玩家 Character"] -->|注册| A
+    C["普通怪物"] -->|注册| A
+    D["Boss"] -->|注册| A
+    E["召唤物"] -->|注册| A
+
+    F["目标锁定系统"] -->|查询目标| A
+    G["技能系统 GAS"] -->|查询候选单位| A
+    H["AI 系统"] -->|查询战斗单位| A
+
+    A --> I["战斗单位注册表"]
+```
+
+## 6.2 头文件
+
+```cpp
+#pragma once
+
+#include "CoreMinimal.h"
+#include "Subsystems/WorldSubsystem.h"
+#include "CombatWorldSubsystem.generated.h"
+
+class AActor;
+
+UCLASS()
+class MYGAME_API UCombatWorldSubsystem
+    : public UWorldSubsystem
+{
+    GENERATED_BODY()
+
+public:
+
+    virtual void Initialize(
+        FSubsystemCollectionBase& Collection) override;
+
+    virtual void Deinitialize() override;
+
+    // 注册战斗单位
+    UFUNCTION(BlueprintCallable, Category = "Combat")
+    void RegisterActor(AActor* Actor);
+
+    // 注销战斗单位
+    UFUNCTION(BlueprintCallable, Category = "Combat")
+    void UnregisterActor(AActor* Actor);
+
+    // 查询范围内的战斗单位
+    UFUNCTION(BlueprintCallable, Category = "Combat")
+    void QueryActorsInRange(
+        FVector Center,
+        float Radius,
+        TArray<AActor*>& OutActors) const;
+
+protected:
+
+    // 限制允许创建子系统的World类型
+    virtual bool DoesSupportWorldType(
+        const EWorldType::Type WorldType) const override;
+
+private:
+
+    // 使用弱引用，避免管理器持有战斗单位的生命周期
+    TArray<TWeakObjectPtr<AActor>> CombatActors;
+};
+```
+
+## 6.3 源文件
+
+```cpp
+#include "CombatWorldSubsystem.h"
+#include "GameFramework/Actor.h"
+
+void UCombatWorldSubsystem::Initialize(
+    FSubsystemCollectionBase& Collection)
+{
+    Super::Initialize(Collection);
+
+    CombatActors.Reserve(256);
+
+    UE_LOG(
+        LogTemp,
+        Log,
+        TEXT("战斗子系统初始化")
+    );
+}
+
+void UCombatWorldSubsystem::Deinitialize()
+{
+    CombatActors.Empty();
+
+    Super::Deinitialize();
+}
+
+bool UCombatWorldSubsystem::DoesSupportWorldType(
+    const EWorldType::Type WorldType) const
+{
+    // 只在正式游戏和编辑器运行游戏时创建
     return WorldType == EWorldType::Game ||
            WorldType == EWorldType::PIE;
 }
 
-void UEnemySubsystem::RegisterEnemy(AActor* Enemy)
+void UCombatWorldSubsystem::RegisterActor(
+    AActor* Actor)
 {
-    // 保证敌人有效，而且属于当前 World
-    if (IsValid(Enemy) &&
-        Enemy->GetWorld() == GetWorld())
+    // 检查对象是否合法
+    if (!IsValid(Actor))
     {
-        Enemies.Add(TWeakObjectPtr<AActor>(Enemy));
+        return;
     }
-}
 
-void UEnemySubsystem::UnregisterEnemy(AActor* Enemy)
-{
-    Enemies.Remove(TWeakObjectPtr<AActor>(Enemy));
-}
-
-int32 UEnemySubsystem::GetEnemyCount() const
-{
-    int32 Count = 0;
-
-    for (const auto& Enemy : Enemies)
+    // 防止注册其他World中的Actor
+    if (Actor->GetWorld() != GetWorld())
     {
-        // 弱引用可能已经失效
-        if (Enemy.IsValid())
+        return;
+    }
+
+    // 防止重复注册
+    CombatActors.AddUnique(
+        TWeakObjectPtr<AActor>(Actor)
+    );
+}
+
+void UCombatWorldSubsystem::UnregisterActor(
+    AActor* Actor)
+{
+    // 同时清理无效对象和指定对象
+    CombatActors.RemoveAllSwap(
+        [Actor](const TWeakObjectPtr<AActor>& Item)
         {
-            ++Count;
+            return !Item.IsValid() ||
+                   Item.Get() == Actor;
         }
-    }
-
-    return Count;
+    );
 }
 
-AActor* UEnemySubsystem::FindNearestEnemy(
-    const FVector& Position
-) const
+void UCombatWorldSubsystem::QueryActorsInRange(
+    FVector Center,
+    float Radius,
+    TArray<AActor*>& OutActors) const
 {
-    AActor* NearestEnemy = nullptr;
+    // 清空上次查询结果，保留数组容量
+    OutActors.Reset();
 
-    float MinDistanceSq = MAX_flt;
-
-    for (const auto& Enemy : Enemies)
+    if (Radius < 0.0f)
     {
-        // 获取弱引用对应的实际对象
-        AActor* EnemyActor = Enemy.Get();
+        return;
+    }
 
-        if (!IsValid(EnemyActor))
+    // 使用距离平方，避免开平方运算
+    const double RadiusSquared =
+        FMath::Square(static_cast<double>(Radius));
+
+    for (const TWeakObjectPtr<AActor>& WeakActor
+        : CombatActors)
+    {
+        AActor* Actor = WeakActor.Get();
+
+        // 跳过已销毁对象
+        if (!Actor)
         {
             continue;
         }
 
-        // 使用距离平方，避免开平方运算
-        const float DistanceSq = FVector::DistSquared(
-            Position,
-            EnemyActor->GetActorLocation()
-        );
+        // 计算距离平方
+        const double DistSquared =
+            FVector::DistSquared(
+                Center,
+                Actor->GetActorLocation()
+            );
 
-        if (DistanceSq < MinDistanceSq)
+        if (DistSquared <= RadiusSquared)
         {
-            MinDistanceSq = DistanceSq;
-
-            NearestEnemy = EnemyActor;
+            OutActors.Add(Actor);
         }
     }
-
-    return NearestEnemy;
 }
 ```
 
-## **3. 敌人注册与注销**
+---
 
-在敌人的 Character 类中：
+## 6.4 怪物如何注册和注销
 
-```
-void AEnemyCharacter::BeginPlay()
+在怪物的 `BeginPlay()` 中进行注册。
+
+```cpp
+void AMonsterCharacter::BeginPlay()
 {
     Super::BeginPlay();
 
-    // 获取当前 World 的敌人管理系统
-    if (UEnemySubsystem* System =
-        GetWorld()->GetSubsystem<UEnemySubsystem>())
+    UCombatWorldSubsystem* CombatSystem =
+        GetWorld()->GetSubsystem<UCombatWorldSubsystem>();
+
+    if (CombatSystem)
     {
-        // 将自己注册到系统中
-        System->RegisterEnemy(this);
+        CombatSystem->RegisterActor(this);
     }
 }
+```
 
-void AEnemyCharacter::EndPlay(
-    const EEndPlayReason::Type EndPlayReason
-)
+在 `EndPlay()` 中注销。
+
+```cpp
+void AMonsterCharacter::EndPlay(
+    const EEndPlayReason::Type EndPlayReason)
 {
     if (UWorld* World = GetWorld())
     {
-        if (UEnemySubsystem* System =
-            World->GetSubsystem<UEnemySubsystem>())
+        UCombatWorldSubsystem* CombatSystem =
+            World->GetSubsystem<UCombatWorldSubsystem>();
+
+        if (CombatSystem)
         {
-            // 注销自己
-            System->UnregisterEnemy(this);
+            CombatSystem->UnregisterActor(this);
         }
     }
 
@@ -772,445 +822,475 @@ void AEnemyCharacter::EndPlay(
 }
 ```
 
-## **4. 玩家查找最近的敌人**
+这样就形成了完整的注册机制。
 
-```
-AActor* AMyCharacter::FindLockTarget()
-{
-    UEnemySubsystem* EnemySystem =
-        GetWorld()->GetSubsystem<UEnemySubsystem>();
-
-    if (!EnemySystem)
-    {
-        return nullptr;
-    }
-
-    // 以当前角色的位置为查询起点
-    return EnemySystem->FindNearestEnemy(
-        GetActorLocation()
-    );
-}
+```mermaid
+flowchart TD
+    A["怪物生成"] --> B["BeginPlay"]
+    B --> C["注册到 CombatSubsystem"]
+    C --> D["参与战斗查询"]
+    D --> E{"是否退出游戏世界"}
+    E -->|否| D
+    E -->|是| F["EndPlay"]
+    F --> G["从注册表注销"]
+    G --> H["等待后续对象清理"]
 ```
 
-<img width="739" height="534" alt="image" src="https://github.com/user-attachments/assets/3536b7cf-eb70-4dda-b0db-17bc9a31f8fa" />
+---
 
-相比每次使用 `GetAllActorsOfClass()` 遍历查找敌人，这种主动注册的方式可以减少无关对象查询，也更方便集中管理。
+## 6.5 为什么使用 TWeakObjectPtr
 
-不过上述最近敌人查询依然是 O(N) 时间复杂度。当敌人数量非常多、查询非常频繁时，可以进一步引入 Spatial Hash（空间哈希）、网格划分或 Dynamic AABB Tree（动态包围盒树）等空间查询结构。
+这是非常重要的面试知识点。
 
-# **五、Subsystem 如何实现 Tick？**
+战斗管理器通常只需要知道当前有哪些战斗对象，无需通过管理器来维持这些对象的存活。
 
-默认情况下，普通 Subsystem 不会自动执行 Tick。
+因此我们使用弱引用。
+
+```cpp
+TArray<TWeakObjectPtr<AActor>> CombatActors;
+```
+
+对比不同引用方式：
+
+| 引用方式 | 是否阻止普通 GC 回收 | 是否支持有效性检测 |
+|---|---|---|
+| 未被反射跟踪的裸指针 | 否 | 可能悬空 |
+| `UPROPERTY` 修饰的 `TObjectPtr` | 是 | 支持 |
+| `TWeakObjectPtr` | 否 | 支持 |
+| `TSoftObjectPtr` | 否 | 支持加载状态和路径查询 |
+
+`TWeakObjectPtr` 不会阻止 UObject 的垃圾回收，可以通过 `IsValid()` 或 `Get()` 检查对象是否仍然有效。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/object-pointers-in-unreal-engine?lang=en-US\&utm_source=chatgpt.com)
+
+但需要注意：
+
+**使用弱引用以后，仍然需要主动注销。**
+
+原因包括：
+
+- 对象可能已经 EndPlay，但仍未被 GC。
+- 怪物可能进入对象池，仍然属于有效 UObject。
+- 怪物死亡后可能保留尸体。
+- World Partition 可能卸载并重新加载区域。
+- 数组中可能积累大量失效条目。
+
+尤其是流送关卡卸载时，Actor 可能经过 EndPlay 后又被重新使用。[Epic Developer Community](https://dev.epicgames.com/documentation/en-us/unreal-engine/unreal-engine-actor-lifecycle?utm_source=chatgpt.com)
+
+所以需要区分三个概念。
+
+| 概念 | 含义 |
+|---|---|
+| UObject 有效 | 对象仍然可以安全访问 |
+| Actor 处于游戏中 | 对象仍参与当前世界的游戏逻辑 |
+| 战斗单位有效 | 对象仍然存活、可选中、可攻击 |
+
+这三个条件并不完全等价。
+
+---
+
+## 6.6 上万只怪物如何优化查询
+
+前面的代码采用线性遍历。
+
+时间复杂度为：
+
+\[
+O(N)
+\]
+
+如果场景中有 10000 个怪物，每秒查询 60 次。
+
+单个查询者每秒就需要执行：
+
+\[
+10000\times60=600000
+\]
+
+次候选对象检查。
+
+如果 100 个 AI 都这样搜索目标：
+
+\[
+10000\times60\times100=60000000
+\]
+
+每秒就有 6000 万次候选对象检查。
+
+商业项目通常需要引入空间加速结构。
+
+| 数据结构 | 主要应用 |
+|---|---|
+| Spatial Hash（空间哈希） | 大量动态怪物 |
+| Uniform Grid（均匀网格） | 高频范围搜索 |
+| Quadtree（四叉树） | 地面单位管理 |
+| Octree（八叉树） | 三维空间查询 |
+| BVH（包围体层次结构） | 空间查询与碰撞加速 |
+| Dynamic AABB Tree | 动态物体碰撞粗检测 |
+| UE Overlap 查询 | 利用物理场景进行候选筛选 |
 
 例如：
 
-```
-UGameInstanceSubsystem
-UWorldSubsystem
-ULocalPlayerSubsystem
-```
-
-它们都没有 Actor 那样的默认 Tick 机制。
-
-如果需要每帧更新，World 级别的系统可以继承：
-
-```
-UTickableWorldSubsystem
+```mermaid
+flowchart TD
+    A["技能释放"] --> B["CombatSubsystem"]
+    B --> C["查询附近空间网格"]
+    C --> D["得到候选目标"]
+    D --> E["距离筛选"]
+    E --> F["角度筛选"]
+    F --> G["阵营与存活状态过滤"]
+    G --> H["精确碰撞或遮挡检测"]
+    H --> I["确定命中目标"]
 ```
 
-其继承关系为：
+这就可以和你之前学习的 BVH、Dynamic AABB Tree、Broad Phase（碰撞粗检测）结合起来。
 
+Subsystem 负责组织查询服务，具体的查询效率由数据结构和调度策略决定。
+
+---
+
+# 七、ULocalPlayerSubsystem 本地玩家子系统
+
+重要程度：★★★★★
+
+## 7.1 基本概念
+
+LocalPlayerSubsystem 的生命周期跟随 `ULocalPlayer`。
+
+理解它之前，需要先区分四个类。
+
+| 类型 | 中文名称 | 作用 |
+|---|---|---|
+| `ULocalPlayer` | 本地玩家 | 表示当前机器上的本地玩家 |
+| `APlayerController` | 玩家控制器 | 控制角色、处理输入和网络交互 |
+| `APlayerState` | 玩家状态 | 保存需要网络同步的玩家状态 |
+| `APawn` | 可控制实体 | 玩家实际控制的角色或载具 |
+
+例如：
+
+```mermaid
+flowchart TD
+    A["GameInstance"]
+    A --> B["LocalPlayer 0"]
+    A --> C["LocalPlayer 1"]
+
+    B --> D["输入子系统 0"]
+    B --> E["UI 子系统 0"]
+    B --> F["PlayerController 0"]
+
+    C --> G["输入子系统 1"]
+    C --> H["UI 子系统 1"]
+    C --> I["PlayerController 1"]
+
+    F --> J["Character 0"]
+    I --> K["Character 1"]
 ```
-USubsystem
-    ↓
-UWorldSubsystem
-    ↓
-UTickableWorldSubsystem
+
+即使两个玩家处于同一个 World，也可以拥有独立的输入、UI 和锁定目标。
+
+---
+
+## 7.2 适合管理什么
+
+| 系统 | 主要职责 |
+|---|---|
+| UI 子系统 | 界面打开、关闭、层级管理 |
+| 输入子系统 | 输入映射、按键配置 |
+| 目标锁定子系统 | 当前本地玩家锁定目标 |
+| 相机管理子系统 | 本地相机策略 |
+| 玩家设置子系统 | 本地操作习惯 |
+| 引导子系统 | 当前玩家的新手引导 |
+
+---
+
+## 7.3 UE5 Enhanced Input 增强输入系统
+
+UE5 中最典型的 LocalPlayerSubsystem 实例就是：
+
+```cpp
+UEnhancedInputLocalPlayerSubsystem
 ```
 
-同时，`UTickableWorldSubsystem` 还继承了 `FTickableGameObject`。
+例如：
 
-Epic Developer Community
+```cpp
+#include "EnhancedInputSubsystems.h"
+#include "Engine/LocalPlayer.h"
 
-## **1. 定义支持 Tick 的子系统**
+void AMyPlayerController::BeginPlay()
+{
+    Super::BeginPlay();
 
+    // 获取本地玩家
+    ULocalPlayer* LocalPlayer = GetLocalPlayer();
+
+    if (!LocalPlayer)
+    {
+        return;
+    }
+
+    // 获取增强输入子系统
+    UEnhancedInputLocalPlayerSubsystem* InputSystem =
+        LocalPlayer->GetSubsystem<
+            UEnhancedInputLocalPlayerSubsystem>();
+
+    if (InputSystem && DefaultMappingContext)
+    {
+        // 添加默认输入映射
+        // 第二个参数表示优先级
+        InputSystem->AddMappingContext(
+            DefaultMappingContext,
+            0
+        );
+    }
+}
 ```
-#pragma once
 
-#include "CoreMinimal.h"
-#include "Subsystems/WorldSubsystem.h"
-#include "BattleTickSubsystem.generated.h"
+这段示例假设已经定义了 `DefaultMappingContext` 并配置 EnhancedInput 模块。
+
+为什么 Enhanced Input 需要放在 LocalPlayerSubsystem？
+
+因为不同本地玩家可能拥有不同的：
+
+- 键盘和手柄输入。
+- 按键映射。
+- 当前操作模式。
+- 输入优先级。
+- 操作设置。
+
+例如一个玩家正在打开背包，另一个玩家仍然可以正常操作战斗角色。
+
+---
+
+## 7.4 动作游戏的目标锁定系统设计
+
+目标锁定实际上非常适合拆分为两个子系统。
+
+| 子系统 | 职责 |
+|---|---|
+| `UCombatWorldSubsystem` | 管理当前世界所有战斗候选对象 |
+| `ULockOnSubsystem` | 管理当前本地玩家的锁定目标 |
+
+```mermaid
+flowchart TD
+    A["玩家按下锁定键"]
+    A --> B["LockOnSubsystem"]
+    B --> C["CombatWorldSubsystem"]
+    C --> D["附近可攻击目标"]
+    D --> E["距离与屏幕位置评分"]
+    E --> F["遮挡和有效性检查"]
+    F --> G["选择最佳目标"]
+    G --> H["保存当前锁定目标"]
+    H --> I["通知相机与 UI"]
+```
+
+锁定目标可以使用弱引用保存。
+
+```cpp
+UCLASS()
+class MYGAME_API ULockOnSubsystem
+    : public ULocalPlayerSubsystem
+{
+    GENERATED_BODY()
+
+public:
+
+    void SetLockTarget(AActor* Target)
+    {
+        CurrentTarget = Target;
+    }
+
+    AActor* GetLockTarget() const
+    {
+        return CurrentTarget.Get();
+    }
+
+    void ClearLockTarget()
+    {
+        CurrentTarget.Reset();
+    }
+
+private:
+
+    TWeakObjectPtr<AActor> CurrentTarget;
+};
+```
+
+这里需要特别注意：
+
+LocalPlayerSubsystem 可能跨地图存在，而锁定目标属于旧 World。
+
+换地图、目标死亡或者玩家切换控制角色时，需要清理或者重新验证锁定目标。
+
+`ULocalPlayerSubsystem` 还提供了 `PlayerControllerChanged()` 回调，可以用于处理本地玩家更换控制器的情况。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/Engine/Subsystems/ULocalPlayerSubsystem/PlayerControllerChanged?application_version=5.5\&utm_source=chatgpt.com)
+
+---
+
+# 八、UEngineSubsystem 引擎子系统
+
+重要程度：★★★
+
+它的作用域属于 `UEngine`。
+
+一般用于跨多个游戏实例的引擎级功能。
+
+例如：
+
+- 性能数据采集。
+- 全局调试系统。
+- 引擎级插件服务。
+- 通用分析系统。
+- 引擎级资源统计。
+
+## 8.1 实现方式
+
+```cpp
+#include "Subsystems/EngineSubsystem.h"
 
 UCLASS()
-class UBattleTickSubsystem
-    : public UTickableWorldSubsystem
+class MYGAME_API UPerformanceSubsystem
+    : public UEngineSubsystem
 {
     GENERATED_BODY()
 
 public:
 
     virtual void Initialize(
-        FSubsystemCollectionBase& Collection
-    ) override
-    {
-        Super::Initialize(Collection);
+        FSubsystemCollectionBase& Collection) override;
 
-        bEnableUpdate = true;
-    }
-
-    virtual void Deinitialize() override
-    {
-        bEnableUpdate = false;
-
-        Super::Deinitialize();
-    }
-
-    // 每帧执行
-    virtual void Tick(float DeltaTime) override
-    {
-        // 更新战斗系统
-        UpdateBattle(DeltaTime);
-    }
-
-    // 控制当前对象是否需要 Tick
-    virtual bool IsTickable() const override
-    {
-        return Super::IsTickable() && bEnableUpdate;
-    }
-
-    // 性能统计需要的标识
-    virtual TStatId GetStatId() const override
-    {
-        RETURN_QUICK_DECLARE_CYCLE_STAT(
-            UBattleTickSubsystem,
-            STATGROUP_Tickables
-        );
-    }
-
-private:
-
-    bool bEnableUpdate = false;
-
-    void UpdateBattle(float DeltaTime)
-    {
-        // 战斗逻辑
-    }
+    virtual void Deinitialize() override;
 };
 ```
 
-必须正确调用父类的 `Initialize()` 和 `Deinitialize()`，因为基类会参与管理 Tick 的启用和停止。
+获取方式：
 
-## **2. Tick 底层执行流程**
-
-```
-游戏主循环
-    ↓
-World Tick
-    ↓
-FTickableGameObject 更新流程
-    ↓
-判断 IsTickable()
-    ↓
-调用 Subsystem.Tick(DeltaTime)
-    ↓
-更新业务逻辑
-```
-
-这里的 Tick 机制与 Actor 使用的 `FTickFunction` 并不完全相同。
-
-如果系统需要精确控制 TickGroup（Tick 分组）、物理前后执行顺序以及 Tick 依赖关系，就需要额外设计，而不能认为 TickableWorldSubsystem 拥有与 Actor 完全相同的 Tick 调度接口。
-
-## **3. 集中 Tick 优化**
-
-例如场景中有 100 个敌人需要进行目标距离检测。
-
-传统方式：
-
-<img width="739" height="301" alt="image" src="https://github.com/user-attachments/assets/91b13382-e99c-4bd1-98ed-b1a94587988d" />
-
-集中 Tick 的潜在优势：
-
-- 减少大量独立 Tick 的调度开销。
-- 方便进行分帧更新。
-- 方便按照距离控制更新频率。
-- 方便统一管理更新顺序。
-- 如果搭配连续内存的数据布局，可以改善 CPU Cache 命中率。
-
-但仅仅把 100 个 Tick 合并成一个 Tick，并不会让原本 100 次计算自动变成一次计算。
-
-真正的性能收益通常来自批处理、更新降频、数据布局优化以及避免无效计算。
-
-例如将敌人的普通目标搜索分散到不同帧：
-
-```
-void UEnemyTickSubsystem::Tick(float DeltaTime)
+```cpp
+if (GEngine)
 {
-    // 每帧最多更新 20 个敌人
-    constexpr int32 MaxUpdateCount = 20;
-
-    const int32 Count = Enemies.Num();
-
-    if (Count == 0)
-    {
-        return;
-    }
-
-    const int32 UpdateCount =
-        FMath::Min(MaxUpdateCount, Count);
-
-    for (int32 i = 0; i < UpdateCount; ++i)
-    {
-        CurrentIndex %= Count;
-
-        if (AEnemyCharacter* Enemy =
-            Enemies[CurrentIndex].Get())
-        {
-            // 更新非实时敏感的 AI 逻辑
-            Enemy->UpdateTargetSearch();
-        }
-
-        ++CurrentIndex;
-    }
+    UPerformanceSubsystem* PerformanceSystem =
+        GEngine->GetEngineSubsystem<UPerformanceSubsystem>();
 }
 ```
 
-这里假设更新过程中不会修改敌人数组，否则应延迟处理注册和注销操作。
+## 8.2 为什么不建议将普通战斗逻辑放在这里
 
-以 100 个敌人、每帧更新 20 个为例，每 5 帧可以完成一轮目标搜索。
+在编辑器中运行多个 PIE 游戏实例时，可能出现以下结构。
 
-<img width="739" height="264" alt="image" src="https://github.com/user-attachments/assets/12938675-3162-4e31-989c-d3ab4342b4a4" />
+```mermaid
+flowchart TD
+    A["同一个 UEngine"]
+    A --> B["EngineSubsystem"]
+    A --> C["PIE 客户端 A"]
+    A --> D["PIE 客户端 B"]
 
-攻击判定、关键战斗状态、需要精确时序的技能逻辑则不能随意降低更新频率。
+    C --> E["GameInstance A"]
+    D --> F["GameInstance B"]
 
-# **六、Subsystem 的初始化依赖关系**
-
-这是 Subsystem 非常重要的一个知识点，也是面试高频问题。
-
-假设项目中存在三个系统：
-
-```
-ConfigSubsystem
-    ↑
-InventorySubsystem
-    ↑
-ShopSubsystem
+    E --> G["World A"]
+    F --> H["World B"]
 ```
 
-其中：
+同一进程中的多个 PIE 游戏实例可能共享同一份 EngineSubsystem。
 
-- InventorySubsystem 依赖 ConfigSubsystem。
-- ShopSubsystem 依赖 InventorySubsystem。
+如果在这里保存：
 
-那么必须保证初始化顺序为：
-
-```
-ConfigSubsystem.Initialize()
-    ↓
-InventorySubsystem.Initialize()
-    ↓
-ShopSubsystem.Initialize()
+```cpp
+TArray<AActor*> AllMonsters;
 ```
 
-但是，UE 默认不保证各个独立 Subsystem 的初始化顺序符合你的业务需求。
+就容易发生多个 World 数据混在一起的问题。
 
-因此，需要使用：
+因此普通游戏业务优先考虑更具体的生命周期。
 
-```
-Collection.InitializeDependency<T>();
-```
+---
 
-## **1. 正确的依赖声明方式**
+# 九、UEditorSubsystem 编辑器子系统
 
-假设三个系统均继承 `UGameInstanceSubsystem`。
+重要程度：★★
 
-```
-void UInventorySubsystem::Initialize(
-    FSubsystemCollectionBase& Collection
-)
-{
-    Super::Initialize(Collection);
+主要用于编辑器工具开发，在打包后的普通游戏运行环境中不应依赖它。
 
-    // 声明当前系统依赖 ConfigSubsystem
-    // 如果 ConfigSubsystem 尚未初始化，
-    // 则先创建并初始化它
-    UConfigSubsystem* ConfigSystem =
-        Collection.InitializeDependency<UConfigSubsystem>();
+适合实现：
 
-    if (ConfigSystem)
-    {
-        // 初始化背包数据
-        LoadInventoryConfig(ConfigSystem);
-    }
-}
-```
-
-ShopSubsystem：
-
-```
-void UShopSubsystem::Initialize(
-    FSubsystemCollectionBase& Collection
-)
-{
-    Super::Initialize(Collection);
-
-    // 保证 InventorySubsystem 已完成初始化
-    UInventorySubsystem* InventorySystem =
-        Collection.InitializeDependency<
-            UInventorySubsystem>();
-
-    if (InventorySystem)
-    {
-        // 初始化商城相关数据
-    }
-}
-```
-
-<img width="739" height="319" alt="image" src="https://github.com/user-attachments/assets/9e2057e0-4c58-41ea-86d2-af425034c69c" />
-
-## **2. InitializeDependency 和 GetSubsystem 的区别**
-
-|对比|InitializeDependency|GetSubsystem|
-|---|---|---|
-|主要用途|建立初始化依赖|获取已有实例|
-|是否主动初始化依赖|是，满足创建条件时|否|
-|使用时机|Initialize 中|正常业务运行期间|
-|是否解决初始化顺序|是|否|
-|是否可能返回 nullptr|是|是|
-
-不要在 `Initialize()` 中仅仅通过 `GetSubsystem()` 就认为目标系统一定完成初始化。
-
-## **3. 能否跨类型初始化依赖？**
+- 批量资源检查。
+- 动画资源检查。
+- 配置表校验。
+- 资源命名规范检查。
+- 材质批量处理。
+- 关卡检查工具。
+- 技能编辑器辅助功能。
 
 例如：
 
-```
-// 当前是 WorldSubsystem
-void UBattleSubsystem::Initialize(
-    FSubsystemCollectionBase& Collection
-)
+```cpp
+UCLASS()
+class UAssetCheckSubsystem
+    : public UEditorSubsystem
 {
-    Super::Initialize(Collection);
+    GENERATED_BODY()
 
-    // 错误：ConfigSubsystem 是 GameInstanceSubsystem
-    Collection.InitializeDependency<UConfigSubsystem>();
-}
+public:
+
+    UFUNCTION(BlueprintCallable)
+    void CheckAllSkillAssets();
+};
 ```
 
-这种方式不能正确建立跨 Collection 的依赖。
+获取方式：
 
-**InitializeDependency 仅支持同一个 SubsystemCollection 内的初始化依赖。**
+```cpp
+#if WITH_EDITOR
 
-Epic Developer Community
-
-如果 WorldSubsystem 需要 GameInstanceSubsystem，应通过所属对象获取：
-
-```
-UGameInstance* GI =
-    GetWorld()->GetGameInstance();
-
-if (GI)
+if (GEditor)
 {
-    UConfigSubsystem* ConfigSystem =
-        GI->GetSubsystem<UConfigSubsystem>();
+    UAssetCheckSubsystem* CheckSystem =
+        GEditor->GetEditorSubsystem<UAssetCheckSubsystem>();
 }
+
+#endif
 ```
 
-同时选择合适的初始化时机，例如 `PostInitialize()`、`OnWorldBeginPlay()` 或显式的业务就绪事件。
+商业项目中，通常将这类代码放在独立的 Editor 模块里，避免运行时模块依赖编辑器模块。
 
-## **4. 初始化完成不等于资源加载完成**
+---
 
-例如：
+# 十、Subsystem 底层源码原理 ★★★★★
 
-```
-void UConfigSubsystem::Initialize(
-    FSubsystemCollectionBase& Collection
-)
-{
-    Super::Initialize(Collection);
+接下来进入最值得中高级面试准备的部分。
 
-    // 发起异步资源加载
-    StartAsyncLoadConfig();
-}
-```
+## 10.1 核心源码位置
 
-即使使用 `InitializeDependency<UConfigSubsystem>()`，也只能保证其 `Initialize()` 执行完成，不能保证异步资源已经加载完成。
+UE5 中主要查看以下源码文件。
 
-需要额外设计：
-
-```
-bool bConfigReady = false;
-
-// 配置加载完成委托
-FOnConfigReady OnConfigReady;
-```
-
-通过 Ready 状态和完成事件协调业务执行。
-
-## **5. 循环依赖问题**
-
-错误的依赖关系：
-
-<img width="738" height="261" alt="image" src="https://github.com/user-attachments/assets/18e08d61-4e19-4e54-9ea7-e3992e17adf3" />
-
-A 初始化时依赖 B，B 初始化时又依赖 A。
-
-这可能导致获取到尚未完成初始化的对象，引发错误状态或初始化失败。
-
-常见解决方案是提取公共模块、使用事件通知、接口解耦，或者设计明确的多阶段初始化流程。
-
-另外，不要将 `InitializeDependency()` 理解为一套完整的业务依赖销毁管理机制。反初始化阶段同样需要主动避免对已经关闭的其他系统进行调用。
-
-# **七、Subsystem 底层源码原理**
-
-Subsystem 底层主要涉及以下内容：
-
-|核心机制|作用|
+| 源码文件 | 作用 |
 |---|---|
-|UObject|对象基础类型|
-|UClass|类型信息|
-|CDO|判断是否允许创建实例|
-|Reflection|反射系统，发现派生类|
-|FSubsystemCollectionBase|子系统集合管理|
-|NewObject|创建子系统实例|
-|GC|管理对象最终回收|
+| `Subsystem.h` | 子系统基类 |
+| `Subsystem.cpp` | 子系统基础实现 |
+| `SubsystemCollection.h` | 子系统集合定义 |
+| `SubsystemCollection.cpp` | 子系统创建、查询、初始化和清理 |
+| `GameInstanceSubsystem.h` | 游戏实例子系统 |
+| `WorldSubsystem.h` | 世界子系统 |
+| `WorldSubsystem.cpp` | 世界子系统生命周期 |
+| `LocalPlayerSubsystem.h` | 本地玩家子系统 |
+| `GameInstance.cpp` | GameInstance 初始化逻辑 |
+| `World.cpp` | World 初始化与清理逻辑 |
+| `LocalPlayer.cpp` | 本地玩家生命周期 |
 
-## **1. 核心源码位置**
+主要目录：
 
-在 UE 引擎源码中，可以重点查看：
+```cpp
+Engine/Source/Runtime/Engine/Public/Subsystems/
 
-```
-Engine/Source/Runtime/Engine/
-
-├── Public/Subsystems/
-│   ├── Subsystem.h
-│   ├── SubsystemCollection.h
-│   ├── EngineSubsystem.h
-│   ├── GameInstanceSubsystem.h
-│   ├── WorldSubsystem.h
-│   └── LocalPlayerSubsystem.h
-│
-└── Private/Subsystems/
-    ├── Subsystem.cpp
-    ├── SubsystemCollection.cpp
-    └── WorldSubsystem.cpp
+Engine/Source/Runtime/Engine/Private/Subsystems/
 ```
 
-其中最重要的是：
+下面的源码采用简化形式讲解核心逻辑，具体实现会随 UE5 小版本变化。
 
-```
-USubsystem
-FSubsystemCollectionBase
-FSubsystemCollection
-FObjectSubsystemCollection
-```
+---
 
-不同 UE5 小版本的集合类型、内部字段与调用流程存在差异。以下代码为便于理解而编写的等价机制伪代码，不是逐行复制的某个具体版本源码。
+## 10.2 USubsystem 基类
 
-## **2. USubsystem 基类**
+核心结构可以简化理解为：
 
-简化后的结构：
-
-```
+```cpp
 UCLASS(Abstract)
 class USubsystem : public UObject
 {
@@ -1218,805 +1298,1724 @@ class USubsystem : public UObject
 
 public:
 
-    // 是否需要创建子系统
+    // 判断是否应该创建此子系统
     virtual bool ShouldCreateSubsystem(
-        UObject* Outer
-    ) const
-    {
-        return true;
-    }
+        UObject* Outer) const;
 
     // 初始化
     virtual void Initialize(
-        FSubsystemCollectionBase& Collection
-    )
-    {
-    }
+        FSubsystemCollectionBase& Collection);
 
     // 反初始化
-    virtual void Deinitialize()
-    {
-    }
+    virtual void Deinitialize();
 
 private:
 
-    // 所属子系统集合
+    // 指向所属子系统集合
     FSubsystemCollectionBase* InternalOwningSubsystem;
 };
 ```
 
-可以看到，Subsystem 本质上仍然是 UObject。
+最核心的三个方法是：
 
-它不是 Actor，也不是 ActorComponent，不具备 Transform、碰撞组件、Actor 网络复制等能力。
+| 方法 | 作用 |
+|---|---|
+| `ShouldCreateSubsystem()` | 决定是否创建实例 |
+| `Initialize()` | 初始化业务 |
+| `Deinitialize()` | 清理业务 |
 
-## **3. FSubsystemCollectionBase（子系统集合）**
+那么问题来了。
 
-引擎需要一个容器统一管理某个宿主对象下的所有 Subsystem。
+**谁负责寻找所有 Subsystem，并自动创建这些对象？**
 
-可以将其简化理解为：
+答案是：
 
+```cpp
+FSubsystemCollectionBase
 ```
+
+---
+
+## 10.3 FSubsystemCollectionBase 子系统集合
+
+可以将它理解为专门管理 Subsystem 的容器。
+
+不同的宿主对象拥有对应的子系统集合。
+
+```mermaid
+flowchart TD
+    A["UGameInstance"]
+
+    A --> B["SubsystemCollection"]
+
+    B --> C["SubsystemMap"]
+    B --> D["SubsystemArrayMap"]
+
+    C --> E["UResourceSubsystem 实例"]
+    C --> F["USaveSubsystem 实例"]
+    C --> G["UConfigSubsystem 实例"]
+```
+
+其核心数据结构大致如下。
+
+```cpp
 class FSubsystemCollectionBase
 {
-private:
+protected:
 
-    // 当前集合所管理的子系统基类
+    // 当前子系统集合支持的基类
     UClass* BaseType;
 
-    // 所属对象，例如 GameInstance、World
+    // 集合所属对象
     UObject* Outer;
 
-    // 子系统类型 -> 子系统实例
-    TMap<UClass*, USubsystem*> SubsystemMap;
+    // 子系统类型和实例的映射
+    TMap<
+        TObjectPtr<UClass>,
+        TObjectPtr<USubsystem>
+    > SubsystemMap;
 
-public:
-
-    void Initialize(UObject* NewOuter);
-
-    void Deinitialize();
-
-    USubsystem* GetSubsystemInternal(
-        UClass* SubsystemClass
-    );
+    // 按基类或接口查询多个子系统时使用的缓存
+    // 具体容器类型随引擎版本可能存在差异
+    // SubsystemArrayMap
 };
 ```
 
-这里最核心的是：
+其中最重要的是：
 
+```cpp
+SubsystemMap
 ```
-TMap<UClass*, USubsystem*> SubsystemMap;
+
+它保存了具体类型和子系统实例之间的映射关系。
+
+| Key | Value |
+|---|---|
+| `UResourceSubsystem::StaticClass()` | 资源子系统实例 |
+| `USaveSubsystem::StaticClass()` | 存档子系统实例 |
+| `UConfigSubsystem::StaticClass()` | 配置子系统实例 |
+| `UQuestSubsystem::StaticClass()` | 任务子系统实例 |
+
+引擎的子系统集合还提供 `AddReferencedObjects()`，负责向 GC 系统报告集合持有的对象引用。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/Engine/FSubsystemCollectionBase?utm_source=chatgpt.com)
+
+---
+
+# 十一、Subsystem 如何自动创建
+
+## 11.1 GameInstanceSubsystem 创建调用流程
+
+以 `UGameInstanceSubsystem` 为例。
+
+可以将核心调用链理解为：
+
+```mermaid
+flowchart TD
+    A["创建 UGameInstance"]
+    A --> B["UGameInstance::Init"]
+    B --> C["SubsystemCollection.Initialize"]
+    C --> D["查找已加载的子系统派生类"]
+    D --> E["遍历具体子系统类型"]
+    E --> F{"是否允许创建"}
+    F -->|否| G["跳过该类型"]
+    F -->|是| H["NewObject 创建实例"]
+    H --> I["加入 SubsystemMap"]
+    I --> J["调用 Initialize"]
 ```
 
-它通过类的反射类型作为 Key，通过子系统实例作为 Value。
+基本过程如下。
 
-<img width="737" height="445" alt="image" src="https://github.com/user-attachments/assets/3a97373b-57ba-47e4-ab31-b44421f60904" />
+### 第一步：宿主初始化自己的子系统集合
 
-## **4. 子系统自动发现原理**
-
-为什么只写了一个：
-
-```
-UCLASS()
-class UBattleSubsystem : public UWorldSubsystem
+```cpp
+void UGameInstance::Init()
 {
-    GENERATED_BODY()
-};
-```
+    // 其他初始化工作
 
-没有手动注册，引擎却知道需要创建它？
-
-这是因为 UE 的反射系统能够获取已经加载、注册的 `UClass` 以及它们的继承关系。
-
-简化后的初始化逻辑：
-
-```
-void FSubsystemCollectionBase::Initialize(
-    UObject* NewOuter
-)
-{
-    Outer = NewOuter;
-
-    // 获取当前基类的所有已加载派生类
-    TArray<UClass*> SubsystemClasses;
-
-    GetDerivedClasses(
-        BaseType,
-        SubsystemClasses,
-        true
-    );
-
-    // 遍历所有符合条件的派生类
-    for (UClass* Class : SubsystemClasses)
-    {
-        AddAndInitializeSubsystem(Class);
-    }
+    SubsystemCollection.Initialize(this);
 }
 ```
 
-假设当前管理的是 WorldSubsystem：
+这里的 `this` 就是当前 `UGameInstance`。
 
+---
+
+### 第二步：查找子系统派生类
+
+引擎可以通过反射系统找到当前已注册的派生类型。
+
+简化逻辑：
+
+```cpp
+TArray<UClass*> SubsystemClasses;
+
+GetDerivedClasses(
+    UGameInstanceSubsystem::StaticClass(),
+    SubsystemClasses,
+    true
+);
 ```
-BaseType = UWorldSubsystem::StaticClass();
+
+假设项目中存在：
+
+```cpp
+UResourceSubsystem
+
+USaveSubsystem
+
+UConfigSubsystem
 ```
 
-那么就可以发现类似这样的类型：
+它们都继承自：
 
-```
-UWorldSubsystem
-    ├── UBattleSubsystem
-    ├── UEnemySubsystem
-    ├── USpawnSubsystem
-    ├── UInteractionSubsystem
-    └── UProjectileSubsystem
+```cpp
+UGameInstanceSubsystem
 ```
 
-抽象类、非权威类或者不符合创建条件的类会被过滤。
+那么引擎就能够发现这些已经加载并注册到反射系统中的类型。
 
-对于 `UDynamicSubsystem` 相关类型，还涉及模块加载、卸载时的动态管理机制，并非所有 Subsystem 都会在任意模块加载后自动补建实例。
+这里需要注意，尚未加载的蓝图资源或模块中的类未必会被发现。
 
-## **5. 子系统实例创建原理**
+---
 
-`AddAndInitializeSubsystem()` 的核心逻辑可以简化成：
+### 第三步：判断是否应该创建
 
-```
-USubsystem* AddAndInitializeSubsystem(
-    UClass* SubsystemClass
-)
+```cpp
+// 简化逻辑
+
+if (SubsystemClass->HasAnyClassFlags(CLASS_Abstract))
 {
-    // 1. 如果已经存在，则直接返回
-    if (USubsystem** Found =
-        SubsystemMap.Find(SubsystemClass))
-    {
-        return *Found;
-    }
+    // 抽象类无需创建实例
+    return;
+}
 
-    // 2. 抽象类不允许实例化
-    if (SubsystemClass->HasAnyClassFlags(CLASS_Abstract))
-    {
-        return nullptr;
-    }
+const USubsystem* CDO =
+    SubsystemClass->GetDefaultObject<USubsystem>();
 
-    // 3. 获取类默认对象 CDO
-    const USubsystem* CDO =
-        SubsystemClass->GetDefaultObject<USubsystem>();
-
-    // 4. 判断是否允许创建
-    if (!CDO->ShouldCreateSubsystem(Outer))
-    {
-        return nullptr;
-    }
-
-    // 5. 创建实际的 UObject 实例
-    USubsystem* Subsystem =
-        NewObject<USubsystem>(
-            Outer,
-            SubsystemClass
-        );
-
-    // 6. 保存到集合中
-    SubsystemMap.Add(
-        SubsystemClass,
-        Subsystem
-    );
-
-    // 7. 建立内部集合关联（简化）
-    // Subsystem->InternalOwningSubsystem = this;
-
-    // 8. 执行初始化
-    Subsystem->Initialize(*this);
-
-    return Subsystem;
+if (!CDO->ShouldCreateSubsystem(Outer))
+{
+    return;
 }
 ```
 
-整个自动创建过程如下：
+这里涉及你之前学习过的 **CDO（Class Default Object，类默认对象）**。
 
-<img width="736" height="693" alt="image" src="https://github.com/user-attachments/assets/651f3d80-31cc-469a-b763-5272631fa53d" />
+由于此时子系统实例还没有创建，引擎通过 CDO 调用 `ShouldCreateSubsystem()` 来判断是否允许创建。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/Engine/Subsystems/USubsystem/ShouldCreateSubsystem?application_version=5.5\&utm_source=chatgpt.com)
 
-## **6. GetSubsystem 底层原理**
+这一点非常重要。
 
-例如：
+---
 
+### 第四步：创建子系统对象
+
+```cpp
+USubsystem* Subsystem =
+    NewObject<USubsystem>(
+        Outer,
+        SubsystemClass
+    );
 ```
-UBattleSubsystem* BattleSystem =
-    GetWorld()->GetSubsystem<UBattleSubsystem>();
+
+对应关系如下。
+
+| 子系统 | Outer |
+|---|---|
+| GameInstanceSubsystem | UGameInstance |
+| WorldSubsystem | UWorld |
+| LocalPlayerSubsystem | ULocalPlayer |
+| EngineSubsystem | UEngine |
+| EditorSubsystem | 对应编辑器宿主 |
+
+---
+
+### 第五步：注册并初始化
+
+```cpp
+// 简化示意
+
+SubsystemMap.Add(
+    SubsystemClass,
+    Subsystem
+);
+
+Subsystem->Initialize(*this);
 ```
 
-其核心逻辑可以简化为：
+从此以后，其他对象就能够通过对应集合查询它。
 
+注意，集合中已经能查到某个实例时，该实例的初始化工作也可能还在执行，初始化依赖需要通过专门的机制管理。
+
+---
+
+# 十二、GetSubsystem 底层是怎么实现的
+
+重要程度：★★★★★
+
+我们经常写：
+
+```cpp
+UCombatWorldSubsystem* CombatSystem =
+    GetWorld()->GetSubsystem<UCombatWorldSubsystem>();
 ```
+
+很多人会误以为它每次调用都需要遍历所有 UObject。
+
+实际上，普通的具体类型查询主要通过子系统集合进行查找。
+
+## 12.1 简化调用链
+
+```mermaid
+flowchart TD
+    A["GetWorld"]
+    A --> B["GetSubsystem"]
+    B --> C["取得子系统 StaticClass"]
+    C --> D["GetSubsystemInternal"]
+    D --> E["查询 SubsystemMap"]
+    E --> F{"是否找到"}
+    F -->|是| G["返回已有实例"]
+    F -->|否| H["按类型规则查询或返回空"]
+```
+
+简化代码：
+
+```cpp
 template<typename T>
 T* GetSubsystem() const
 {
-    return Cast<T>(
-        SubsystemCollection.GetSubsystemInternal(
-            T::StaticClass()
-        )
+    UClass* Class = T::StaticClass();
+
+    USubsystem* Instance =
+        SubsystemCollection.GetSubsystemInternal(Class);
+
+    return Cast<T>(Instance);
+}
+```
+
+内部具体类型查询可以简化为：
+
+```cpp
+USubsystem* GetSubsystemInternal(
+    UClass* SubsystemClass) const
+{
+    return SubsystemMap.FindRef(SubsystemClass);
+}
+```
+
+实际源码还会处理派生类型查询和相关缓存。
+
+---
+
+## 12.2 时间复杂度
+
+由于核心查询使用 `TMap`，普通具体类型查询的平均时间复杂度是：
+
+\[
+O(1)
+\]
+
+它无需每次都执行：
+
+```cpp
+GetAllActorsOfClass()
+```
+
+也无需重新执行：
+
+```cpp
+NewObject()
+```
+
+因此日常调用 `GetSubsystem()` 通常开销较小。
+
+如果处于大量对象的高频 Tick 中，可以提前缓存。
+
+```cpp
+// 宿主是UObject时
+UPROPERTY(Transient)
+TObjectPtr<UCombatWorldSubsystem> CombatSystem;
+```
+
+初始化：
+
+```cpp
+void AMyCharacter::BeginPlay()
+{
+    Super::BeginPlay();
+
+    CombatSystem =
+        GetWorld()->GetSubsystem<UCombatWorldSubsystem>();
+}
+```
+
+如果缓存对象的生命周期可能长于子系统，则建议使用弱引用并在世界变化时重新获取。
+
+```cpp
+TWeakObjectPtr<UCombatWorldSubsystem> CombatSystem;
+```
+
+---
+
+# 十三、ShouldCreateSubsystem 创建条件控制
+
+重要程度：★★★★☆
+
+并非所有子系统都需要在所有环境中创建。
+
+例如：
+
+- 专用服务器无需创建本地 UI 系统。
+- 编辑器预览世界无需创建完整战斗系统。
+- 某些服务只需要在服务器创建。
+- 某些调试子系统只需要在开发环境创建。
+
+可以重写：
+
+```cpp
+virtual bool ShouldCreateSubsystem(
+    UObject* Outer) const override;
+```
+
+## 13.1 限制 World 类型
+
+```cpp
+bool UCombatWorldSubsystem::ShouldCreateSubsystem(
+    UObject* Outer) const
+{
+    // 保留父类的创建条件
+    if (!Super::ShouldCreateSubsystem(Outer))
+    {
+        return false;
+    }
+
+    // 从参数获取当前World
+    const UWorld* World = Cast<UWorld>(Outer);
+
+    if (!World)
+    {
+        return false;
+    }
+
+    return World->IsGameWorld();
+}
+```
+
+对于 WorldSubsystem，如果仅仅需要限制世界类型，更推荐直接重写：
+
+```cpp
+bool UCombatWorldSubsystem::DoesSupportWorldType(
+    const EWorldType::Type WorldType) const
+{
+    return WorldType == EWorldType::Game ||
+           WorldType == EWorldType::PIE;
+}
+```
+
+常见的 World 类型如下。
+
+| WorldType | 含义 |
+|---|---|
+| Game | 游戏运行世界 |
+| PIE | 编辑器中运行游戏 |
+| Editor | 编辑器世界 |
+| EditorPreview | 编辑器预览世界 |
+| GamePreview | 游戏预览世界 |
+| Inactive | 未激活世界 |
+
+默认情况下，WorldSubsystem 支持 Game、PIE 和 Editor 等世界，因此战斗类子系统需要特别留意编辑器环境。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/Engine/UWorldSubsystem/DoesSupportWorldType?lang=en-US\&utm_source=chatgpt.com)
+
+---
+
+## 13.2 为什么不能直接使用 GetWorld
+
+以下写法存在问题。
+
+```cpp
+bool UMySubsystem::ShouldCreateSubsystem(
+    UObject* Outer) const
+{
+    // 错误思路
+    return GetWorld()->IsGameWorld();
+}
+```
+
+因为此时调用方法的对象是 CDO。
+
+真正的子系统实例还没有创建。
+
+因此应该使用传入的 `Outer` 获取上下文。
+
+```cpp
+const UWorld* World = Cast<UWorld>(Outer);
+```
+
+另外，部分 World 在初始化早期网络驱动尚未完全建立。如果业务依赖最终的服务器或客户端身份，应在网络环境就绪后再检查 `NetMode`，避免仅凭过早的判断决定子系统是否存在。
+
+---
+
+# 十四、Subsystem 初始化顺序与依赖关系
+
+重要程度：★★★★★
+
+假设项目中存在三个子系统。
+
+- ConfigSubsystem，配置管理。
+- ResourceSubsystem，资源管理。
+- SkillSubsystem，技能管理。
+
+依赖关系是：
+
+```mermaid
+flowchart TD
+    A["ConfigSubsystem 配置系统"]
+    A --> B["ResourceSubsystem 资源系统"]
+    B --> C["SkillSubsystem 技能系统"]
+```
+
+配置系统需要先初始化，资源系统才能读取配置，技能系统才能进一步使用资源系统。
+
+如果没有明确声明初始化依赖，就可能出现资源系统初始化时，配置系统尚未初始化完成的情况。
+
+## 14.1 InitializeDependency
+
+UE 提供了：
+
+```cpp
+Collection.InitializeDependency<T>();
+```
+
+例如：
+
+```cpp
+void UResourceSubsystem::Initialize(
+    FSubsystemCollectionBase& Collection)
+{
+    Super::Initialize(Collection);
+
+    // 确保配置子系统已经初始化
+    UConfigSubsystem* ConfigSystem =
+        Collection.InitializeDependency<
+            UConfigSubsystem>();
+
+    if (!ConfigSystem)
+    {
+        return;
+    }
+
+    // 此时可以读取已经同步初始化好的配置
+    LoadResourceConfig();
+}
+```
+
+技能系统：
+
+```cpp
+void USkillSubsystem::Initialize(
+    FSubsystemCollectionBase& Collection)
+{
+    Super::Initialize(Collection);
+
+    // 确保资源系统已经初始化
+    UResourceSubsystem* ResourceSystem =
+        Collection.InitializeDependency<
+            UResourceSubsystem>();
+
+    if (!ResourceSystem)
+    {
+        return;
+    }
+
+    InitSkillData();
+}
+```
+
+## 14.2 使用限制
+
+`InitializeDependency()` 有两个重要限制。
+
+- 只能在子系统的 `Initialize()` 初始化期间调用。
+- 只能管理同一个子系统集合内的初始化依赖。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/Engine/FSubsystemCollectionBase/InitializeDependency?utm_source=chatgpt.com)
+
+例如：
+
+| 依赖关系 | 是否可以使用 |
+|---|---|
+| GameInstanceSubsystem → GameInstanceSubsystem | 可以 |
+| WorldSubsystem → 同一 WorldSubsystem 集合 | 可以 |
+| LocalPlayerSubsystem → 同一 LocalPlayerSubsystem 集合 | 可以 |
+| WorldSubsystem → GameInstanceSubsystem | 不可以 |
+| LocalPlayerSubsystem → WorldSubsystem | 不可以 |
+
+跨集合的依赖通常通过获取对应宿主、状态检查、事件通知等方式实现。
+
+---
+
+## 14.3 初始化完成是否意味着资源加载完成
+
+这是一个非常容易忽略的问题。
+
+假设资源子系统初始化时启动了异步加载。
+
+```cpp
+void UResourceSubsystem::Initialize(
+    FSubsystemCollectionBase& Collection)
+{
+    Super::Initialize(Collection);
+
+    // 启动异步加载请求
+    RequestAsyncLoad();
+}
+```
+
+此时另一个子系统调用：
+
+```cpp
+Collection.InitializeDependency<UResourceSubsystem>();
+```
+
+只能保证对应的同步初始化过程已经执行，无法保证异步任务完成。
+
+因此项目中可以增加明确的状态。
+
+```cpp
+enum class ESystemState : uint8
+{
+    Uninitialized,  // 尚未初始化
+    Loading,        // 加载中
+    Ready,          // 已就绪
+    Failed          // 初始化失败
+};
+```
+
+配合事件通知：
+
+```cpp
+DECLARE_MULTICAST_DELEGATE(FOnResourceReady);
+```
+
+```mermaid
+flowchart TD
+    A["ResourceSubsystem.Initialize"]
+    A --> B["启动异步加载"]
+    B --> C["Initialize 返回"]
+    C --> D["其他子系统继续初始化"]
+    B --> E["资源加载完成"]
+    E --> F["状态设置为 Ready"]
+    F --> G["广播 OnResourceReady"]
+    G --> H["技能系统开始使用资源"]
+```
+
+实际项目中，系统初始化完成和业务数据就绪是两个需要分别管理的阶段。
+
+---
+
+# 十五、WorldSubsystem 完整生命周期 ★★★★★
+
+WorldSubsystem 比普通 Subsystem 提供了更多生命周期回调。
+
+以 UE5 较新版本提供的接口为例。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/Engine/UWorldSubsystem?application_version=5.8\&utm_source=chatgpt.com)
+
+| 方法 | 调用时机 |
+|---|---|
+| `ShouldCreateSubsystem()` | 创建实例之前 |
+| `Initialize()` | 子系统初始化 |
+| `PostInitialize()` | 当前世界的 WorldSubsystem 初始化完成后 |
+| `OnWorldBeginPlay()` | 世界即将开始游戏 |
+| `OnWorldComponentsUpdated()` | 世界组件更新时 |
+| `OnWorldEndPlay()` | 世界即将结束游戏 |
+| `PreDeinitialize()` | WorldSubsystem 集合即将反初始化 |
+| `Deinitialize()` | 子系统反初始化 |
+
+不同 UE5 小版本提供的回调可能有所不同。
+
+典型游戏世界的主要生命周期如下。
+
+```mermaid
+flowchart TD
+    A["ShouldCreateSubsystem"]
+    A --> B["创建子系统实例"]
+    B --> C["Initialize"]
+    C --> D["PostInitialize"]
+    D --> E["OnWorldBeginPlay"]
+    E --> F["场景 Actor 开始 BeginPlay"]
+    F --> G["游戏运行"]
+    G --> H["OnWorldEndPlay"]
+    H --> I["世界结束与 Actor 清理"]
+    I --> J["PreDeinitialize"]
+    J --> K["Deinitialize"]
+    K --> L["后续 GC 回收"]
+```
+
+该图用于说明主要阶段，动态加入的子系统、流送 Actor 以及特殊世界销毁路径可能有所不同。
+
+---
+
+## 15.1 Initialize 和 OnWorldBeginPlay 的区别
+
+### Initialize
+
+适合执行：
+
+- 初始化数据结构。
+- 创建内部管理对象。
+- 声明初始化依赖。
+- 读取基础配置。
+- 初始化内部状态。
+
+```cpp
+void UCombatWorldSubsystem::Initialize(
+    FSubsystemCollectionBase& Collection)
+{
+    Super::Initialize(Collection);
+
+    CombatActors.Reserve(1000);
+}
+```
+
+### OnWorldBeginPlay
+
+适合执行：
+
+- 开始当前世界的业务逻辑。
+- 启动定时任务。
+- 建立与当前游戏世界有关的事件监听。
+- 初始化需要世界进入游戏阶段的系统。
+
+```cpp
+void UCombatWorldSubsystem::OnWorldBeginPlay(
+    UWorld& InWorld)
+{
+    Super::OnWorldBeginPlay(InWorld);
+
+    UE_LOG(
+        LogTemp,
+        Log,
+        TEXT("当前世界开始游戏")
     );
 }
 ```
 
-集合内部进行查询：
+### 一个非常重要的细节
 
+`OnWorldBeginPlay()` 通常发生在世界开始游戏并向场景 Actor 分发 BeginPlay 之前。
+
+因此不能认为：
+
+```cpp
+OnWorldBeginPlay()
 ```
-USubsystem* GetSubsystemInternal(
-    UClass* SubsystemClass
-)
+
+执行时所有怪物已经完成了：
+
+```cpp
+AMonsterCharacter::BeginPlay()
+```
+
+如果怪物通过 BeginPlay 注册到战斗子系统，那么在 `OnWorldBeginPlay()` 中查询注册表时，结果可能仍然为空。
+
+推荐使用 Actor 主动注册和事件通知机制。
+
+---
+
+# 十六、UTickableWorldSubsystem 支持 Tick 的子系统
+
+重要程度：★★★★★
+
+## 16.1 普通 Subsystem 默认没有 Tick
+
+以下写法无法让普通 WorldSubsystem 自动逐帧执行。
+
+```cpp
+class UMySubsystem : public UWorldSubsystem
 {
-    // 按照类信息查找已经创建的实例
-    if (USubsystem** Found =
-        SubsystemMap.Find(SubsystemClass))
+    void Tick(float DeltaTime);
+};
+```
+
+如果需要 Tick，可以继承：
+
+```cpp
+UTickableWorldSubsystem
+```
+
+它继承了：
+
+```cpp
+UWorldSubsystem
+
+FTickableGameObject
+```
+
+默认实现会在初始化后开始参与 Tick 调度，并在反初始化时停止。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/Engine/Subsystems/UTickableWorldSubsystem?application_version=5.5\&utm_source=chatgpt.com)
+
+## 16.2 C++ 实现
+
+```cpp
+#pragma once
+
+#include "CoreMinimal.h"
+#include "Subsystems/WorldSubsystem.h"
+#include "CombatTickSubsystem.generated.h"
+
+UCLASS()
+class MYGAME_API UCombatTickSubsystem
+    : public UTickableWorldSubsystem
+{
+    GENERATED_BODY()
+
+public:
+
+    virtual void Initialize(
+        FSubsystemCollectionBase& Collection) override;
+
+    virtual void Deinitialize() override;
+
+    // 每帧更新
+    virtual void Tick(float DeltaTime) override;
+
+    // 是否需要执行Tick
+    virtual bool IsTickable() const override;
+
+    // 性能统计标识
+    virtual TStatId GetStatId() const override;
+
+    void SetCombatActive(bool bActive)
     {
-        return *Found;
+        bCombatActive = bActive;
     }
 
-    return nullptr;
+private:
+
+    bool bCombatActive = false;
+
+    float AccumulatedTime = 0.0f;
+};
+```
+
+源文件：
+
+```cpp
+#include "CombatTickSubsystem.h"
+
+void UCombatTickSubsystem::Initialize(
+    FSubsystemCollectionBase& Collection)
+{
+    // 必须保留父类初始化逻辑
+    Super::Initialize(Collection);
+
+    bCombatActive = false;
+}
+
+void UCombatTickSubsystem::Deinitialize()
+{
+    bCombatActive = false;
+
+    Super::Deinitialize();
+}
+
+bool UCombatTickSubsystem::IsTickable() const
+{
+    // 保留父类判断
+    // 仅在战斗状态下执行更新
+    return Super::IsTickable() && bCombatActive;
+}
+
+void UCombatTickSubsystem::Tick(float DeltaTime)
+{
+    AccumulatedTime += DeltaTime;
+
+    // 每0.1秒执行一次低频更新
+    if (AccumulatedTime >= 0.1f)
+    {
+        AccumulatedTime =
+            FMath::Fmod(AccumulatedTime, 0.1f);
+
+        // 更新怪物仇恨
+        // 更新附近目标列表
+        // 执行低频战斗逻辑
+    }
+}
+
+TStatId UCombatTickSubsystem::GetStatId() const
+{
+    RETURN_QUICK_DECLARE_CYCLE_STAT(
+        UCombatTickSubsystem,
+        STATGROUP_Tickables
+    );
 }
 ```
 
-所以 GetSubsystem 不是每次都创建对象，而是从现有集合中查询对象。
+该示例采用低频更新策略，掉帧时会合并部分更新，适用于允许降频的业务。
 
-通常具体类型查询是基于 `TMap` 的哈希查询，平均时间复杂度为 O(1)。基类或派生类型集合查询可能涉及额外的查找与缓存逻辑。
+---
 
-因此，与遍历场景 Actor 的查找方式相比，GetSubsystem 通常是相对轻量的操作。
+## 16.3 Tick 的底层机制
 
-## **7. Subsystem 和 GC 的关系**
+`UTickableWorldSubsystem` 通过 `FTickableGameObject` 参与游戏线程的 Tick 调度。
 
-Subsystem 不会在正常使用期间被 GC 随意回收，主要原因是所属的 SubsystemCollection 会参与 UE 的引用收集机制，使子系统实例保持可达。
+可以简化理解为：
 
-具体实现中，UE 存在通过 `FGCObject` 或由宿主 UObject 转发引用收集的集合类型。
-
-<img width="736" height="285" alt="image" src="https://github.com/user-attachments/assets/e6646560-4343-48a0-a5ed-cbd706af5131" />
-
-需要特别注意：
-
-```
-NewObject<UBattleSubsystem>(Outer);
-```
-
-仅仅给 UObject 设置 Outer，并不能保证该对象永远不会被 GC。
-
-真正重要的是 GC 能否通过引用收集机制找到该对象。
-
-当 SubsystemCollection 清理时：
-
-```
-Subsystem->Deinitialize();
-
-// 清除集合引用
-SubsystemMap.Empty();
+```mermaid
+flowchart TD
+    A["游戏线程更新"]
+    A --> B["World Tick"]
+    B --> C["TickableGameObject 调度"]
+    C --> D["筛选对应世界的对象"]
+    D --> E["IsTickable 判断"]
+    E --> F{"是否需要更新"}
+    F -->|是| G["Tick DeltaTime"]
+    F -->|否| H["跳过"]
 ```
 
-如果没有其他有效强引用，Subsystem 就可以在后续 GC 中被回收。
+需要注意，它与 Actor 的 `PrimaryActorTick` 属于不同的调度机制。
 
-# **八、Subsystem 与单例模式的区别**
+对于需要严格控制执行顺序的系统，例如：
 
-Subsystem 经常被称为 UE 中的单例管理器，但这种说法并不完全准确。
+- 骨骼动画更新后的武器检测。
+- 物理模拟前后的逻辑。
+- 指定 Actor 更新之后的逻辑。
 
-**Subsystem 是作用域单例（Scoped Singleton），而不是传统意义上的进程全局单例。**
+需要考虑使用 `FTickFunction`、TickGroup、TickPrerequisite 或对应的引擎回调。
 
-传统 C++ 单例：
+普通 TickableWorldSubsystem 并不能直接保证这些精确的执行依赖。
 
+---
+
+## 16.4 商业项目如何优化 Tick
+
+一个常见问题是大量怪物都开启 Tick。
+
+```cpp
+void AMonster::Tick(float DeltaTime)
+{
+    UpdateTarget();
+    UpdateAI();
+    UpdateThreat();
+    UpdateLOD();
+}
 ```
-class BattleManager
+
+如果有 10000 只怪物，就可能有大量独立 Tick 调度和重复查询。
+
+可以考虑将部分逻辑集中到 Subsystem 中进行分级、分帧处理。
+
+```mermaid
+flowchart TD
+    A["MonsterSubsystem"]
+    A --> B["高优先级怪物"]
+    A --> C["中优先级怪物"]
+    A --> D["低优先级怪物"]
+    A --> E["休眠怪物"]
+
+    B --> F["每帧更新"]
+    C --> G["每 0.1 秒更新"]
+    D --> H["每 0.5 秒更新"]
+    E --> I["事件唤醒"]
+```
+
+示例更新频率：
+
+| 对象 | 更新频率 | 典型逻辑 |
+|---|---|---|
+| 当前战斗 Boss | 每帧 | 核心战斗逻辑 |
+| 近距离战斗怪物 | 30～60Hz | 战斗表现 |
+| 普通附近怪物 | 10～20Hz | AI 决策 |
+| 远距离怪物 | 2～5Hz | 简化行为 |
+| 休眠怪物 | 事件触发 | 激活检测 |
+
+上述数值属于示例，需要根据实际性能测试和游戏设计调整。
+
+集中管理也不会自动消除计算成本，真正的优化来自减少更新数量、空间筛选、数据局部性以及分帧调度。
+
+---
+
+# 十七、Subsystem 和 GC 垃圾回收机制
+
+重要程度：★★★★★
+
+## 17.1 Subsystem 为什么不会被 GC 回收
+
+因为 Subsystem 实例会被所属的子系统集合持有，而集合会向 GC 系统报告这些引用。
+
+简化引用关系：
+
+```mermaid
+flowchart TD
+    A["GC 可达的宿主对象"]
+    A --> B["SubsystemCollection"]
+    B --> C["SubsystemMap"]
+    C --> D["ResourceSubsystem"]
+    C --> E["SaveSubsystem"]
+    C --> F["CombatSubsystem"]
+
+    D --> G["资源强引用"]
+    G --> H["动画资源"]
+    G --> I["特效资源"]
+```
+
+只要相应的引用链仍然有效，GC 就能够追踪到这些对象。
+
+这里需要特别注意：
+
+**Outer 关系本身不能完全替代 GC 强引用管理。**
+
+真正保证 Subsystem 被 GC 正确追踪的是集合维护的引用及其 GC 引用收集机制。
+
+通常无需给 Subsystem 手动调用：
+
+```cpp
+AddToRoot();
+```
+
+否则可能使对象在应该退出时仍然被保留。
+
+---
+
+## 17.2 Deinitialize 和析构函数有什么区别
+
+```cpp
+void UMySubsystem::Deinitialize()
+{
+    // 清理业务
+}
+```
+
+和：
+
+```cpp
+~UMySubsystem()
+{
+}
+```
+
+二者区别如下。
+
+| 对比 | Deinitialize | 析构函数 |
+|---|---|---|
+| 调用机制 | 子系统生命周期管理 | UObject 销毁过程 |
+| 调用时机 | 子系统退出服务时 | 对象实际销毁阶段 |
+| 解除委托 | 推荐 | 通常太晚 |
+| 停止定时器 | 推荐 | 通常太晚 |
+| 清理业务引用 | 推荐 | 不建议依赖 |
+| 释放底层 C++ 资源 | 可以 | 可以配合 RAII |
+
+正确的生命周期设计：
+
+```cpp
+void UMySubsystem::Deinitialize()
+{
+    // 1. 停止调度
+    // 2. 解除委托
+    // 3. 取消异步请求
+    // 4. 清理对象池
+    // 5. 释放资源引用
+    // 6. 清理缓存
+
+    Super::Deinitialize();
+}
+```
+
+---
+
+## 17.3 异步回调中的生命周期问题
+
+以下写法非常危险。
+
+```cpp
+// 异步操作捕获裸this
+StartAsyncTask(
+    [this]()
+    {
+        UpdateData();
+    }
+);
+```
+
+如果异步操作执行期间发生切换地图，WorldSubsystem 可能已经退出服务，甚至被 GC 回收。
+
+可以使用弱引用。
+
+```cpp
+TWeakObjectPtr<UMySubsystem> WeakThis(this);
+
+StartAsyncTask(
+    [WeakThis]()
+    {
+        // 假设此回调已经切换到游戏线程
+        if (UMySubsystem* Self = WeakThis.Get())
+        {
+            Self->UpdateData();
+        }
+    }
+);
+```
+
+更完整的方案还应具备：
+
+- 在 Deinitialize 中取消异步操作。
+- 检查子系统是否仍处于服务状态。
+- 必要时检查请求版本或 World 身份。
+- 在 Game Thread（游戏线程）访问与修改普通 UObject 状态。
+
+因为对象仍然有效，并不能保证对象尚未执行过 Deinitialize。
+
+---
+
+# 十八、Subsystem 和网络同步 ★★★★★
+
+这是多人游戏开发中非常容易出错的地方。
+
+## 18.1 Subsystem 是否支持自动网络复制
+
+**默认不支持。**
+
+Subsystem 继承自 UObject，没有直接获得 Actor 的网络复制通道和所有权机制。
+
+假设存在一个专用服务器和两个客户端。
+
+```mermaid
+flowchart TD
+    A["专用服务器"]
+    B["客户端 A"]
+    C["客户端 B"]
+
+    A --> D["服务器 CombatSubsystem"]
+    B --> E["客户端 A CombatSubsystem"]
+    C --> F["客户端 B CombatSubsystem"]
+
+    D --> G["服务器战斗数据"]
+    E --> H["客户端 A 本地数据"]
+    F --> I["客户端 B 本地数据"]
+```
+
+上面三个 CombatSubsystem 是相互独立的。
+
+服务器执行：
+
+```cpp
+CombatSubsystem->BossHP = 5000;
+```
+
+客户端不会自动得到这个值。
+
+即使写成：
+
+```cpp
+UPROPERTY(Replicated)
+float BossHP;
+```
+
+也无法让普通 Subsystem 自动参与网络复制。
+
+UE 支持通过复制 Actor 托管 UObject 子对象等方式实现 UObject 网络同步，但这需要额外的网络集成。[Epic Developer Community](https://dev.epicgames.com/documentation/en-us/unreal-engine/replicating-uobjects-in-unreal-engine?utm_source=chatgpt.com)
+
+---
+
+## 18.2 正确的多人战斗架构
+
+通常让 Subsystem 负责管理和计算，让具备网络复制能力的对象负责同步数据。
+
+| 类 | 职责 |
+|---|---|
+| GameMode | 服务器权威游戏规则 |
+| GameState | 全局战斗状态同步 |
+| PlayerState | 玩家状态同步 |
+| Character | 角色位置、运动与表现状态 |
+| ActorComponent | 可复制的角色功能模块 |
+| ASC | GAS 技能、属性和效果管理 |
+| CombatSubsystem | 战斗调度、查询和计算 |
+
+例如：
+
+```mermaid
+sequenceDiagram
+    participant C as 客户端
+    participant P as PlayerController或ASC
+    participant S as 服务端战斗子系统
+    participant A as 服务端角色或ASC
+    participant R as 客户端表现
+
+    C->>P: 发起攻击请求
+    P->>S: 服务器执行战斗逻辑
+    S->>S: 命中检测与规则校验
+    S->>A: 应用伤害
+    A-->>R: 复制属性或战斗状态
+    R->>R: 更新血条与受击表现
+```
+
+服务器可以在 CombatSubsystem 中处理：
+
+```cpp
+void UCombatWorldSubsystem::ApplyDamage(
+    AActor* Attacker,
+    AActor* Target,
+    float Damage)
+{
+    if (!IsValid(Attacker) || !IsValid(Target))
+    {
+        return;
+    }
+
+    // 禁止普通客户端直接执行权威伤害
+    if (GetWorld()->GetNetMode() == NM_Client)
+    {
+        return;
+    }
+
+    // 校验攻击距离、阵营、技能状态等
+
+    // 调用目标ASC应用GameplayEffect
+    // 通过GAS自身的复制机制同步属性
+}
+```
+
+真实多人项目还必须基于服务器可信状态判断技能消耗、攻击窗口、伤害数值等条件。
+
+---
+
+## 18.3 不同网络模式下的实例数量
+
+假设一个专用服务器和两个独立客户端，每个客户端各有一名本地玩家，并且各端只考虑一个正在运行的游戏世界。
+
+| 子系统 | 专用服务器 | 客户端 A | 客户端 B |
+|---|---:|---:|---:|
+| GameInstanceSubsystem | 1 | 1 | 1 |
+| WorldSubsystem | 1 | 1 | 1 |
+| LocalPlayerSubsystem | 0 | 1 | 1 |
+
+专用服务器没有 LocalPlayer。
+
+因此专用服务器通常不会创建 LocalPlayerSubsystem。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/Engine/Engine/ULocalPlayer?application_version=5.5\&utm_source=chatgpt.com)
+
+而服务器虽然存在多个 PlayerController，也不会因此为每个远程玩家创建一个 LocalPlayerSubsystem。
+
+这是面试中很容易混淆的一点。
+
+---
+
+# 十九、Subsystem 与其他 UE 架构的区别
+
+重要程度：★★★★★
+
+## 19.1 Subsystem 和 GameInstance 的区别
+
+| 对比 | GameInstance | GameInstanceSubsystem |
+|---|---|---|
+| 生命周期 | 游戏实例级 | 游戏实例级 |
+| 创建方式 | 引擎创建 | 引擎自动管理 |
+| 同一游戏实例数量 | 一个 GameInstance | 多种不同子系统 |
+| 功能职责 | 游戏实例整体管理 | 独立业务模块 |
+| 模块解耦 | 取决于设计 | 较方便 |
+| 插件扩展 | 需要额外设计 | 较方便 |
+| 默认网络复制 | 不支持 | 不支持 |
+
+GameInstance 可以负责整体游戏流程，Subsystem 可以将独立功能模块拆分出去。
+
+---
+
+## 19.2 Subsystem 和 Actor 的区别
+
+| 对比 | Subsystem | Actor |
+|---|---|---|
+| 继承 | UObject | AActor |
+| 空间位置 | 默认没有 | 支持 |
+| 碰撞 | 默认没有 | 通过组件支持 |
+| 网络复制 | 默认没有 | 支持 |
+| 生命周期 | 跟随对应宿主 | 由世界和业务管理 |
+| 创建方式 | 自动管理 | SpawnActor 或场景放置 |
+| Tick | 需要专门支持 | 支持 |
+| 典型用途 | 系统管理 | 游戏实体 |
+
+例如：
+
+- 怪物本身适合 Actor。
+- 怪物管理系统适合 WorldSubsystem。
+- 投射物实体适合 Actor。
+- 投射物调度系统适合 WorldSubsystem。
+
+---
+
+## 19.3 Subsystem 和 ActorComponent 的区别
+
+| 对比 | Subsystem | ActorComponent |
+|---|---|---|
+| 管理范围 | 游戏实例、世界或本地玩家 | 所属 Actor |
+| 实例数量 | 每个对应作用域按具体类型创建 | 可以每个 Actor 一份 |
+| 网络复制 | 默认没有 | 可以跟随所属 Actor 复制 |
+| 生命周期 | 跟随子系统宿主 | 通常跟随所属 Actor |
+| 适用场景 | 系统级管理 | 单个对象的功能模块 |
+
+以动作战斗游戏为例。
+
+```mermaid
+flowchart TD
+    A["CombatWorldSubsystem"]
+    A --> B["玩家 Character"]
+    A --> C["怪物 Character"]
+
+    B --> D["AbilitySystemComponent"]
+    B --> E["HitDetectionComponent"]
+    B --> F["EquipmentComponent"]
+
+    C --> G["AbilitySystemComponent"]
+    C --> H["ThreatComponent"]
+    C --> I["HitReactionComponent"]
+```
+
+这里的箭头表示管理或关联关系。
+
+- CharacterComponent 负责角色自己的功能。
+- Subsystem 负责多个角色之间的公共管理和调度。
+
+---
+
+## 19.4 Subsystem 和普通 C++ 单例的区别
+
+普通 C++ 单例：
+
+```cpp
+class FCombatManager
 {
 public:
 
-    static BattleManager& Get()
+    static FCombatManager& Get()
     {
-        static BattleManager Instance;
-
+        static FCombatManager Instance;
         return Instance;
     }
 };
 ```
 
-这种实现通常在进程中只存在一份实例。
+两者对比如下。
 
-而 WorldSubsystem：
-
-```
-WorldA->GetSubsystem<UBattleSubsystem>();
-
-WorldB->GetSubsystem<UBattleSubsystem>();
-```
-
-两个 World 可以返回两个不同的对象。
-
-<img width="737" height="443" alt="image" src="https://github.com/user-attachments/assets/eae7bce0-dc6b-4eed-a418-f1efdada5826" />
-
-|对比|C++ 单例|Subsystem|
+| 对比 | 普通 C++ 单例 | UE Subsystem |
 |---|---|---|
-|实例数量|通常进程唯一|对应作用域内唯一|
-|生命周期|手动设计|引擎管理|
-|GC 支持|默认没有|支持|
-|蓝图支持|默认没有|支持|
-|多 World 支持|需要额外设计|天然支持隔离|
-|初始化依赖|自己管理|InitializeDependency|
-|插件扩展|需要额外接入|方便自动接入|
-|地图切换|手动处理|根据子系统类型处理|
-|线程安全|取决于实现|默认不保证|
+| 生命周期 | 通常与静态对象或模块有关 | 引擎管理 |
+| 作用域 | 通常进程或模块级 | 可按 World 等隔离 |
+| 多 World 支持 | 需要自己处理 | 自然支持对应作用域 |
+| PIE 多实例 | 容易混用数据 | 可以隔离 |
+| GC 集成 | 需要自己处理 | 引擎提供管理机制 |
+| 蓝图访问 | 需要额外封装 | 支持专门的访问节点 |
+| 初始化依赖 | 手动管理 | InitializeDependency |
+| 反初始化 | 手动设计 | Deinitialize |
 
-注意，Subsystem 并没有限制一个进程中某个类型绝对只能创建一个 UObject。所谓作用域单例，指的是引擎自动管理的集合中，一个具体子系统类型通常对应一个实例。
+**Subsystem 可以理解为 UE 针对不同生命周期提供的作用域单例机制。**
 
-# **九、Subsystem 与 GameMode、GameState、GameInstance 的区别**
+这里的“单例”是指同一集合内，同一个具体子系统类型通常由引擎管理一个实例。
 
-这几个类在大型游戏架构设计中很容易混淆。
+整个进程中仍然可能存在多个同类型实例。
 
-|类型|生命周期|是否自带网络复制|主要职责|
-|---|---|---|---|
-|GameInstance|游戏会话|否|游戏实例与跨地图状态|
-|GameMode|游戏 World|仅服务器存在|游戏规则|
-|GameState|游戏 World|是|全局玩法同步状态|
-|PlayerState|玩家相关|是|玩家公共同步数据|
-|PlayerController|玩家控制关系|部分|输入、控制、RPC|
-|WorldSubsystem|World|否|世界级功能服务|
-|GameInstanceSubsystem|游戏会话|否|跨地图功能服务|
-|LocalPlayerSubsystem|本地玩家|否|本地玩家功能服务|
+---
 
-## **1. Subsystem 能否完全替代 GameInstance？**
+## 19.5 Subsystem 和 BlueprintFunctionLibrary 的区别
 
-不能。
-
-GameInstance 是引擎游戏实例框架的一部分，也是 GameInstanceSubsystem 的宿主对象。
-
-Subsystem 的作用是将 GameInstance 中的具体业务模块拆分出去，而不是取代 GameInstance 本身。
-
-## **2. Subsystem 能否替代 GameMode？**
-
-不应该完全替代。
-
-例如游戏副本：
-
-```
-GameMode
-    ├── 副本进入规则
-    ├── 胜负判断规则
-    └── 玩家重生规则
-
-BattleSubsystem
-    ├── 战斗事件分发
-    ├── 战斗对象管理
-    └── 战斗服务与查询
-
-GameState
-    ├── 副本剩余时间
-    ├── 当前战斗阶段
-    └── Boss 阶段等同步状态
-```
-
-GameMode 主要负责服务器权威的游戏规则，而 Subsystem 可以负责通用的业务服务。
-
-## **3. Subsystem 与 ActorComponent 的区别**
-
-|对比|Subsystem|ActorComponent|
+| 对比 | Subsystem | BlueprintFunctionLibrary |
 |---|---|---|
-|作用范围|World、GameInstance 等|单个 Actor|
-|创建方式|引擎自动管理|手动或默认组件创建|
-|数量|每种作用域下通常一份|每个 Actor 可拥有多个|
-|网络复制|默认不支持|可以支持|
-|典型用途|全局或集中服务|单个对象的能力与状态|
+| 实例对象 | 有 | 通常通过静态方法使用 |
+| 保存运行时状态 | 适合 | 不适合 |
+| 生命周期回调 | 有 | 没有对应实例生命周期 |
+| 典型用途 | 数据管理、系统服务 | 工具函数、数学计算 |
 
 例如：
 
-```
-EnemySubsystem
-    管理所有敌人
-
-EnemyCharacter
-    ├── HealthComponent       血量
-    ├── CombatComponent       战斗行为
-    ├── MovementComponent     移动
-    └── AbilitySystemComponent 技能与属性
+```cpp
+// 两个位置之间的距离计算
+// 适合FunctionLibrary
+static float CalculateDistance(
+    FVector A,
+    FVector B);
 ```
 
-一个很重要的架构原则是：
+而：
 
-**单个角色自身的状态和能力放在 Actor 或 Component 中；跨多个角色的管理、调度、查询等服务放在 Subsystem 中。**
-
-# **十、Subsystem 与多人网络同步**
-
-这是 UE 动作游戏客户端开发中非常重要的知识点。
-
-## **1. Subsystem 是否会自动网络同步？**
-
-**不会。**
-
-Subsystem 是 UObject，不是具有 Actor 网络复制机制的对象。
-
-即使在 Subsystem 中写了：
-
-```
-UPROPERTY(Replicated)
-int32 EnemyCount;
+```cpp
+// 维护所有战斗对象
+// 适合Subsystem
+TArray<TWeakObjectPtr<AActor>> CombatActors;
 ```
 
-也不能仅凭这个声明就让数据自动从服务器同步到客户端。
+---
 
-默认 Subsystem 没有 Actor 的复制通道，也没有直接的网络 RPC 执行通道。
+# 二十、蓝图如何使用 Subsystem
 
-## **2. 服务器和客户端是否拥有各自的 Subsystem？**
+Subsystem 支持通过专门的蓝图节点访问。
 
-有，只要满足各自的创建条件。
+例如在 C++ 中定义：
 
-<img width="738" height="521" alt="image" src="https://github.com/user-attachments/assets/5b32559a-eae3-4417-b20e-7c3917060a47" />
-
-例如多人组队副本：
-
-服务器的 WorldSubsystem 可以负责：
-
-- 怪物生成调度。
-- 战斗对象查询。
-- 权威战斗事件处理。
-- 全局战斗服务。
-
-客户端的 WorldSubsystem 可以负责：
-
-- 本地目标查询。
-- 客户端战斗表现。
-- 特效调度。
-- 本地预测辅助逻辑。
-
-两个系统的数据不会因为类名相同而自动同步。
-
-## **3. 正确的网络同步方式**
-
-例如服务器计算当前副本的敌人数量：
-
-```
-// 服务器端 BattleSubsystem
-void UBattleSubsystem::UpdateEnemyCount()
-{
-    AMyGameState* GS =
-        GetWorld()->GetGameState<AMyGameState>();
-
-    if (GS && GS->HasAuthority())
-    {
-        // 更新可复制的 GameState 属性
-        GS->RemainingEnemyCount = GetEnemyCount();
-    }
-}
-```
-
-GameState 中：
-
-```
-UPROPERTY(ReplicatedUsing = OnRep_EnemyCount)
-int32 RemainingEnemyCount = 0;
-
-UFUNCTION()
-void OnRep_EnemyCount();
-```
-
-注册网络复制：
-
-```
-void AMyGameState::GetLifetimeReplicatedProps(
-    TArray<FLifetimeProperty>& OutLifetimeProps
-) const
-{
-    Super::GetLifetimeReplicatedProps(
-        OutLifetimeProps
-    );
-
-    DOREPLIFETIME(
-        AMyGameState,
-        RemainingEnemyCount
-    );
-}
-```
-
-客户端接收到同步状态：
-
-```
-void AMyGameState::OnRep_EnemyCount()
-{
-    // 通知客户端战斗系统
-    if (UBattleSubsystem* System =
-        GetWorld()->GetSubsystem<UBattleSubsystem>())
-    {
-        System->OnEnemyCountChanged(
-            RemainingEnemyCount
-        );
-    }
-}
-```
-
-也就是说：
-
-```
-Subsystem：业务服务
-
-Actor / GameState：网络同步载体
-```
-
-当然，也可以专门实现 UObject Subobject 的网络复制，但那需要显式依附到合适的复制 Actor 和网络框架上，并不是 Subsystem 自带的功能。
-
-# **十一、Subsystem 如何在蓝图中使用？**
-
-假设我们定义：
-
-```
-UCLASS(BlueprintType)
-class UBattleSubsystem : public UWorldSubsystem
+```cpp
+UCLASS()
+class MYGAME_API UInventorySubsystem
+    : public UGameInstanceSubsystem
 {
     GENERATED_BODY()
 
 public:
 
-    UFUNCTION(BlueprintCallable, Category = "Battle")
-    void StartBattle();
+    UFUNCTION(BlueprintCallable, Category = "Inventory")
+    void AddItem(int32 ItemID, int32 Count);
 
-    UFUNCTION(BlueprintPure, Category = "Battle")
-    bool IsInBattle() const;
-
-private:
-
-    bool bInBattle = false;
+    UFUNCTION(BlueprintPure, Category = "Inventory")
+    int32 GetItemCount(int32 ItemID) const;
 };
 ```
 
-在蓝图中，可以搜索对应的 Subsystem 获取节点，然后调用暴露给蓝图的函数。
+编译后，在蓝图中搜索对应的子系统获取节点。
 
-<img width="740" height="440" alt="image" src="https://github.com/user-attachments/assets/0b22635c-7218-4e86-ad2c-5e91caa2a669" />
-
-不需要在场景中放置 BattleSubsystem，也不需要手动构造它。
-
-蓝图获取的对象与 C++ 调用 `GetSubsystem()` 得到的，是对应作用域下的同一个子系统实例。
-
-不过，**获取 Subsystem 和通过蓝图继承自定义 Subsystem 是两回事**。如果使用蓝图派生类实现子系统，还需要确保类可以被发现并在集合初始化前加载。一般建议核心 Subsystem 使用 C++ 实现，再将接口暴露给蓝图。
-
-# **十二、大型动作游戏中的 Subsystem 架构设计**
-
-以类似《鸣潮》的开放世界动作游戏为例，可以按照生命周期划分系统。
-
-以下是推荐的通用 UE 项目架构设计，并不是对《鸣潮》实际内部源码架构的断言。
-
-<img width="738" height="994" alt="image" src="https://github.com/user-attachments/assets/fd884ba2-9181-4d24-a37f-e3f57123ebf5" />
-
-## **1. 战斗系统应该如何划分？**
-
-很多初学者会将所有战斗逻辑都塞进：
-
-```
-UBattleSubsystem
+```mermaid
+flowchart LR
+    A["按下背包键"] --> B["Get Inventory Subsystem"]
+    B --> C["Get Item Count"]
+    C --> D["刷新背包 UI"]
 ```
 
-例如角色血量、技能冷却、连招状态、受击状态、闪避无敌帧等。
+UE 可以为子系统提供带类型的获取节点，减少手动类型转换。具体可调用接口由 `UFUNCTION` 等反射标记控制。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/programming-subsystems-in-unreal-engine?utm_source=chatgpt.com)
 
-这样并不合理。
+需要注意，允许蓝图调用 Subsystem 和使用纯蓝图定义并自动实例化 Subsystem 属于两个问题。
 
-对于 UE GAS（Gameplay Ability System，游戏技能系统）架构，更合适的划分是：
+商业项目中常见做法是：
 
-|功能|建议归属|
+- C++ 定义具体的 Subsystem。
+- C++ 实现生命周期和核心业务。
+- 蓝图调用业务接口。
+- 使用委托向蓝图通知状态变化。
+- 通过 DataAsset 或 DataTable 提供数据配置。
+
+如果依赖蓝图派生子系统，需要额外保证相应类在集合发现类型时已经加载。
+
+---
+
+# 二十一、类似鸣潮的商业动作游戏如何设计 Subsystem
+
+下面是一套可用于 UE5 大型动作游戏的参考架构，并非《鸣潮》的实际内部源码。
+
+## 21.1 整体架构
+
+```mermaid
+flowchart TD
+    A["UE5 游戏客户端"]
+
+    A --> B["GameInstance 层"]
+    A --> C["World 层"]
+    A --> D["LocalPlayer 层"]
+    A --> E["Character 层"]
+
+    B --> B1["配置与资源管理"]
+    B --> B2["账号与存档管理"]
+    B --> B3["任务与业务网络"]
+
+    C --> C1["战斗与目标查询"]
+    C --> C2["怪物与 AI 调度"]
+    C --> C3["投射物与对象池"]
+
+    D --> D1["输入与 UI 管理"]
+    D --> D2["相机与目标锁定"]
+
+    E --> E1["GAS 能力系统"]
+    E --> E2["角色移动组件"]
+    E --> E3["武器与受击组件"]
+```
+
+## 21.2 具体职责划分
+
+### GameInstanceSubsystem 层
+
+| 子系统 | 职责 |
 |---|---|
-|HP、攻击力、防御力|AttributeSet|
-|技能释放|GameplayAbility|
-|Buff、Debuff|GameplayEffect|
-|技能冷却|ASC / GameplayEffect|
-|连招状态|CombatComponent / Ability|
-|角色受击状态|Character / ASC|
-|攻击碰撞检测|AbilityTask / CombatComponent|
-|全场战斗对象管理|WorldSubsystem|
-|战斗事件汇总|WorldSubsystem|
-|本地锁定目标与输入|LocalPlayerSubsystem / Component|
-|副本胜负规则|GameMode|
-|副本同步状态|GameState|
+| UConfigSubsystem | 配置加载、配置版本校验 |
+| UResourceSubsystem | 角色、技能、特效资源管理 |
+| ULoginSubsystem | 登录流程 |
+| USaveSubsystem | 本地存档 |
+| UQuestSubsystem | 跨场景任务数据 |
+| UBackendSubsystem | 后端业务请求 |
+| ULoadingSubsystem | 场景切换流程 |
 
-Subsystem 应该承担跨对象的服务，而不是把每个角色本身的行为全部接管。
+### WorldSubsystem 层
 
-## **2. 资源管理应该放在哪里？**
+| 子系统 | 职责 |
+|---|---|
+| UCombatWorldSubsystem | 战斗调度与战斗事件 |
+| UTargetQuerySubsystem | 空间查询、候选目标筛选 |
+| UMonsterSubsystem | 怪物注册与刷新 |
+| UObjectPoolSubsystem | 场景对象池 |
+| UProjectileSubsystem | 投射物更新 |
+| UHitDetectionSubsystem | 攻击检测任务 |
+| UAIUpdateSubsystem | AI 分级与分帧调度 |
+| UInteractionSubsystem | 世界交互 |
 
-通常可以在现有 `UAssetManager` 和 `FStreamableManager` 的基础上建立项目自己的 ResourceSubsystem。
+### LocalPlayerSubsystem 层
 
-```
-GameInstanceSubsystem
-        ↓
-ResourceSubsystem
-        ↓
-AssetManager / StreamableManager
-        ↓
-异步资源加载
-```
+| 子系统 | 职责 |
+|---|---|
+| UUISubsystem | UI 层级和界面管理 |
+| ULockOnSubsystem | 当前锁定目标 |
+| UCameraSubsystem | 相机模式 |
+| UEnhancedInputLocalPlayerSubsystem | 输入映射 |
+| UGuideSubsystem | 本地引导 |
 
-ResourceSubsystem 负责：
+### ActorComponent 层
 
-- 按角色、玩法、地图组织加载请求。
-- 管理资源加载句柄。
-- 处理加载优先级。
-- 缓存资源。
-- 管理资源释放策略。
+| 组件 | 职责 |
+|---|---|
+| AbilitySystemComponent | 属性、技能、效果 |
+| CharacterMovementComponent | 角色移动和网络预测 |
+| EquipmentComponent | 装备、武器 |
+| HitReactionComponent | 受击、击飞 |
+| WeaponTraceComponent | 武器轨迹采样 |
+| ComboComponent | 连招和输入缓存 |
 
-底层实际的 UE 资产识别与加载，则继续使用引擎已有的资源管理能力。
+---
 
-不需要为了使用 Subsystem 而重新实现一套 AssetManager。
+## 21.3 完整的一次攻击流程
 
-# **十三、Subsystem 常见性能问题与设计误区**
+假设玩家释放一个范围斩击技能。
 
-|错误做法|潜在问题|正确做法|
-|---|---|---|
-|所有系统都继承 GameInstanceSubsystem|生命周期过长|按实际作用域划分|
-|所有系统都执行 Tick|CPU 开销增加|优先使用事件、定时器|
-|Initialize 同步加载大量资源|游戏启动卡顿|按需异步加载|
-|长期强引用场景 Actor|旧对象引用残留|弱引用、及时清理|
-|每帧遍历全部 Actor|无效查询开销|主动注册、空间索引|
-|系统之间相互依赖|初始化与维护困难|单向依赖、事件解耦|
-|不注销委托和定时器|失效回调、业务异常|Deinitialize 中清理|
-|默认认为线程安全|数据竞争|主线程操作或显式同步|
-|默认认为支持网络同步|客户端状态不一致|使用 Actor 复制机制|
-|将所有业务塞入一个 Subsystem|巨型管理器|按职责拆分模块|
+```mermaid
+sequenceDiagram
+    participant I as 输入系统
+    participant G as GAS
+    participant R as 资源子系统
+    participant W as 战斗世界子系统
+    participant T as 目标角色
 
-其中还有一个非常容易忽略的问题：异步任务可能在子系统反初始化之后才返回。
-
-例如异步加载回调直接捕获：
-
-```
-[this]()
-{
-    // 使用 Subsystem
-}
-```
-
-如果任务生命周期超过 Subsystem，就可能访问失效对象或已经关闭的业务系统。
-
-可以使用：
-
-```
-TWeakObjectPtr<UMySubsystem> WeakThis(this);
-
-auto Callback = [WeakThis]()
-{
-    if (UMySubsystem* System = WeakThis.Get())
-    {
-        // 对象仍然有效
-        // 还应检查业务系统是否已经关闭
-    }
-};
+    I->>G: 玩家输入技能
+    G->>G: 检查冷却和消耗
+    G->>R: 获取技能动画与特效资源
+    R-->>G: 返回已就绪资源
+    G->>G: 播放 Montage
+    G->>W: 攻击窗口开始
+    W->>W: 查询附近候选目标
+    W->>W: 执行武器扫掠检测
+    W-->>G: 返回有效命中结果
+    G->>T: 服务器应用伤害效果
+    T->>T: 更新属性与受击状态
 ```
 
-同时，在 `Deinitialize()` 中尽可能取消任务、释放句柄，并阻止后续业务回调。
+图中省略了客户端预测和服务器请求的具体网络过程。
 
-弱引用只能判断对象有效性，并不能自动保证线程安全，也不能判断业务系统是否已经完成反初始化。
+这套架构中，各系统各司其职。
 
-# **十四、Subsystem 高频面试问题及答案**
+- Subsystem 负责公共服务和跨对象调度。
+- GAS 负责技能生命周期与战斗属性。
+- Component 负责单个角色的功能。
+- Actor 负责游戏实体。
+- GameState 和 PlayerState 负责对应的网络状态。
 
-## **1. UE Subsystem 是什么？**
+---
 
-Subsystem 是 UE 基于 UObject、反射系统和集合管理机制实现的模块化功能扩展框架。
+# 二十二、Subsystem 高频面试题及答案
 
-它可以根据 Engine、GameInstance、World、LocalPlayer 等不同宿主对象自动创建实例，并统一管理生命周期与访问接口。
+## 面试题 1：什么是 Subsystem？
 
-## **2. Subsystem 为什么不需要手动创建？**
+★★★★★
 
-因为引擎初始化 SubsystemCollection 时，会通过反射系统发现已经加载的子系统派生类，检查创建条件，调用 `NewObject()` 实例化，再保存至集合并调用 `Initialize()`。
+**参考回答：**
 
-## **3. Subsystem 是单例吗？**
+Subsystem 是 UE 提供的一套基于 UObject 的自动实例化和生命周期管理机制。
 
-是作用域单例，而不是严格意义上的进程全局单例。
+它能够依附于 Engine、Editor、GameInstance、World 和 LocalPlayer 等对象存在。
 
-同一个 World 通常只有一个具体类型的 WorldSubsystem 实例，不同 World 可以拥有各自独立的实例。
+底层通过 SubsystemCollection 管理子系统实例，并利用反射系统发现符合条件的派生类，通过 NewObject 创建实例，存储在映射容器中。
 
-## **4. GameInstanceSubsystem 和 WorldSubsystem 有什么区别？**
+主要用于实现模块解耦、管理器功能和统一生命周期管理。
 
-GameInstanceSubsystem 跟随 GameInstance 生命周期，适合跨地图的数据和服务。
+---
 
-WorldSubsystem 跟随 UWorld 生命周期，适合战斗、怪物、场景交互等与游戏世界绑定的系统。
+## 面试题 2：Subsystem 是单例吗？
 
-## **5. 切换地图时 Subsystem 会不会销毁？**
+★★★★★
 
-取决于类型和地图切换方式。
+从设计模式角度可以理解为作用域单例。
 
-普通地图切换时，GameInstanceSubsystem 和 LocalPlayerSubsystem 通常保留，旧 WorldSubsystem 会反初始化，新 World 创建自己的实例。
+同一个 World 中，同一个具体类型的 WorldSubsystem 通常只有一个由集合管理的实例。
 
-Level Streaming 只加载或卸载子关卡时，不会因此重新创建 WorldSubsystem。
+假设有三个独立游戏 World，就可能存在三个同类型的 WorldSubsystem 实例。
 
-## **6. Subsystem 为什么不会被 GC 回收？**
+因此必须结合宿主对象和作用域来判断实例数量。
 
-因为 SubsystemCollection 通过 UE 的 GC 引用收集机制维护子系统实例的可达性。
+---
 
-集合解除引用后，如果对象不再可达，才会被后续 GC 回收。
+## 面试题 3：GameInstanceSubsystem 和 WorldSubsystem 有什么区别？
 
-## **7. 如何控制 Subsystem 是否创建？**
+★★★★★
 
-重写：
+核心区别是生命周期。
 
-```
-ShouldCreateSubsystem(UObject* Outer) const
-```
+GameInstanceSubsystem 跟随游戏实例，可以跨地图保存状态，适合管理资源、存档、配置、账号等功能。
 
-对于 WorldSubsystem，也可以重写：
+WorldSubsystem 跟随当前世界，在世界清理时进行反初始化，适合管理怪物、战斗单位、投射物和场景对象池。
 
-```
-DoesSupportWorldType(EWorldType::Type WorldType) const
-```
+---
 
-根据宿主对象、运行环境和项目配置控制创建条件。
+## 面试题 4：Subsystem 是如何自动创建的？
 
-## **8. ShouldCreateSubsystem 是在什么对象上调用的？**
+★★★★★
 
-在 CDO 上调用，因为此时实际子系统实例尚未创建。
+主要过程如下。
 
-## **9. 如何保证多个 Subsystem 的初始化顺序？**
+1. 宿主对象初始化自己的 SubsystemCollection。
+2. 通过反射系统查找已加载的子系统派生类。
+3. 排除抽象类等不符合条件的类型。
+4. 通过 CDO 调用 ShouldCreateSubsystem。
+5. 使用 NewObject 创建实例。
+6. 将实例加入 SubsystemMap。
+7. 调用 Initialize 完成初始化。
 
-在 `Initialize()` 中使用：
+---
 
-```
-Collection.InitializeDependency<UMySubsystem>();
-```
+## 面试题 5：GetSubsystem 每次都会创建新对象吗？
 
-保证同一 Collection 中的目标依赖先完成初始化。
-
-## **10. Subsystem 可以 Tick 吗？**
-
-普通 Subsystem 默认没有 Tick。
-
-WorldSubsystem 可以通过继承 `UTickableWorldSubsystem` 实现每帧更新。
-
-其他生命周期的 Subsystem 可以根据需要使用定时器、Ticker 或自行接入 `FTickableGameObject` 等机制，但需要正确管理执行时机和生命周期。
-
-## **11. Subsystem 可以进行网络同步吗？**
-
-默认不支持自动属性复制与 RPC。
-
-通常通过 GameState、PlayerState、PlayerController 或其他 Actor 承担网络通信，再通知对应的 Subsystem。
-
-## **12. Subsystem 与 ActorComponent 如何选择？**
-
-ActorComponent 用于单个 Actor 自身的状态和能力。
-
-Subsystem 用于某个作用域下多个对象共享的服务、管理与调度。
-
-例如角色血量使用 Component 或 AttributeSet，所有敌人的查询管理使用 WorldSubsystem。
-
-## **13. GetSubsystem 每次都会创建对象吗？**
+★★★★★
 
 不会。
 
-GetSubsystem 主要从 SubsystemCollection 中查询已有实例，并返回对应的对象指针。
+正常情况下，子系统在对应集合初始化时已经创建完成。
 
-如果该对象没有创建或已经从集合移除，则可能返回 nullptr。
+`GetSubsystem()` 主要负责通过类型查询已有实例，对于具体类型通常通过 TMap 进行查找，平均时间复杂度为 O(1)。
 
-## **14. Subsystem 的 Initialize 和构造函数有什么区别？**
+如果子系统没有创建，可能返回 nullptr。
 
-|构造函数|Initialize|
+---
+
+## 面试题 6：Subsystem 为什么不会被 GC 回收？
+
+★★★★★
+
+因为所属的 SubsystemCollection 会维护子系统实例引用，并通过 GC 引用收集机制让这些对象保持可达。
+
+当集合清理并释放引用，且不存在其他有效强引用时，子系统对象才可能在后续 GC 中被回收。
+
+通常不需要手动 AddToRoot。
+
+---
+
+## 面试题 7：如何控制 Subsystem 的初始化顺序？
+
+★★★★★
+
+通过：
+
+```cpp
+Collection.InitializeDependency<UConfigSubsystem>();
+```
+
+确保依赖的同集合子系统先完成初始化。
+
+需要避免循环依赖，并且额外处理异步资源是否已经加载完成的问题。
+
+---
+
+## 面试题 8：普通 Subsystem 如何实现 Tick？
+
+★★★★★
+
+对于 WorldSubsystem，可以继承：
+
+```cpp
+UTickableWorldSubsystem
+```
+
+并根据需要重写：
+
+```cpp
+Tick()
+
+IsTickable()
+
+GetStatId()
+```
+
+其他类型的子系统也可以根据需求结合 `FTickableGameObject`、Ticker 或 TimerManager 实现周期性调度。
+
+如果只是低频任务，还应考虑事件或者定时器驱动。
+
+---
+
+## 面试题 9：Subsystem 能直接进行网络同步吗？
+
+★★★★★
+
+普通 Subsystem 默认没有 Actor 的复制通道与网络所有权。
+
+通常由 Subsystem 负责业务逻辑和数据管理，通过 PlayerController、GameState、PlayerState、ActorComponent 或 GAS 的复制机制完成同步。
+
+---
+
+## 面试题 10：为什么 ShouldCreateSubsystem 中不能依赖实例状态？
+
+★★★★☆
+
+因为该方法在实际子系统实例创建之前，通过 CDO 调用。
+
+此时不能假设 `this` 已经是具有正确游戏世界上下文的实际实例。
+
+应该使用传入的 Outer 获取宿主信息。
+
+---
+
+## 面试题 11：World Partition 加载新区域会重新创建 WorldSubsystem 吗？
+
+★★★★★
+
+通常不会。
+
+World Partition 将一个持续存在的世界划分为多个可以动态加载和卸载的区域。只要对应的 UWorld 没有被替换，原来的 WorldSubsystem 就会继续存在。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/world-partition-in-unreal-engine?lang=es-MX\&utm_source=chatgpt.com)
+
+因此需要处理区域对象的动态注册与注销。
+
+---
+
+## 面试题 12：Subsystem 和 ActorComponent 如何选择？
+
+★★★★★
+
+如果功能属于单个角色，例如装备、连招、角色受击、角色技能，优先考虑 ActorComponent。
+
+如果功能需要统一管理多个角色，例如怪物查询、战斗调度、场景对象池，优先考虑 WorldSubsystem。
+
+如果业务需要跨地图保存，则进一步考虑 GameInstanceSubsystem。
+
+---
+
+# 二十三、最后总结
+
+实际开发时，可以按照下面的流程选择。
+
+```mermaid
+flowchart TD
+    A["需要实现一个功能"]
+    A --> B{"是否属于单个 Actor"}
+
+    B -->|是| C["ActorComponent"]
+    B -->|否| D{"是否属于本地玩家"}
+
+    D -->|是| E["LocalPlayerSubsystem"]
+    D -->|否| F{"是否依赖当前 World"}
+
+    F -->|是| G["WorldSubsystem"]
+    F -->|否| H{"是否为游戏实例级业务"}
+
+    H -->|是| I["GameInstanceSubsystem"]
+    H -->|否| J{"是否为编辑器工具"}
+
+    J -->|是| K["EditorSubsystem"]
+    J -->|否| L["考虑 EngineSubsystem 或其他模块"]
+```
+
+对于 UE5 游戏客户端面试，最应该记住以下内容。
+
+| 核心知识点 | 重要程度 |
 |---|---|
-|UObject 构造阶段执行|子系统初始化阶段执行|
-|CDO 也会执行|针对实际子系统实例|
-|设置默认属性|初始化业务逻辑|
-|不应依赖完整游戏环境|可以访问合适的宿主对象|
-|不适合复杂业务依赖初始化|支持 InitializeDependency|
+| 五种 Subsystem 的生命周期 | ★★★★★ |
+| GameInstanceSubsystem 与 WorldSubsystem 区别 | ★★★★★ |
+| SubsystemCollection 底层原理 | ★★★★★ |
+| SubsystemMap 与 GetSubsystem 查询 | ★★★★★ |
+| InitializeDependency 初始化依赖 | ★★★★★ |
+| Subsystem 和 GC 引用关系 | ★★★★★ |
+| Subsystem 与网络复制 | ★★★★★ |
+| UTickableWorldSubsystem | ★★★★★ |
+| ShouldCreateSubsystem 与 CDO | ★★★★★ |
+| World Partition 与子系统生命周期 | ★★★★☆ |
+| 多人 PIE 与作用域隔离 | ★★★★☆ |
+| 异步资源生命周期管理 | ★★★★★ |
 
-但 Initialize 同样不能保证所有游戏 Actor 和其他异步资源都已经准备完成。
+**一句话总结：GameInstanceSubsystem 管跨地图业务，WorldSubsystem 管当前世界，LocalPlayerSubsystem 管本地玩家，ActorComponent 管单个实体。**
 
-## **15. Subsystem 有哪些缺点？**
-
-Subsystem 并不是万能架构。
-
-其主要问题包括：容易过度全局化、模块之间产生隐式依赖、初始化顺序需要管理、默认不支持网络同步、没有自动线程安全保证，以及长生命周期对象容易积累无效引用。
-
-大型项目中应该按照生命周期、职责、数据归属和网络权威关系合理划分，而不是把所有管理器都改成 Subsystem。
-
-# **十五、如何快速选择 Subsystem 类型？**
-
-# **十六、核心知识总结**
-
-|关键词|核心知识|
-|---|---|
-|Subsystem|引擎自动管理的模块化服务对象|
-|USubsystem|所有子系统的基础类|
-|SubsystemCollection|保存和管理子系统实例|
-|UClass|类型发现与实例查询|
-|CDO|创建前的条件判断|
-|NewObject|实例化子系统|
-|Initialize|业务初始化|
-|Deinitialize|业务反初始化|
-|InitializeDependency|同一集合内的初始化依赖|
-|ShouldCreateSubsystem|控制是否创建|
-|GetSubsystem|查询已存在的实例|
-|TickableWorldSubsystem|支持每帧更新|
-|GC|管理 UObject 最终回收|
-|Scoped Singleton|作用域单例|
-|Replication|默认不支持，需要额外网络载体|
-
-
-**对于 UE 动作游戏客户端岗位，最重要的是理解 Subsystem 的生命周期选择、初始化依赖、反射自动实例化原理、GC 引用管理，以及它与 GAS、ActorComponent、GameMode 和网络同步模块之间的职责划分。** 这些才是项目架构设计和高级客户端面试中最有价值的内容。
+以上 C++ 为教学实现，尚未在实际 UE 工程中编译。配套交互演示已验证各操作的实例变化逻辑，采用模拟生命周期，未连接真实 UE 引擎。
