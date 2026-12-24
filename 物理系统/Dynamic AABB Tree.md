@@ -1,1732 +1,2393 @@
-# Dynamic AABB Tree 原理详解（动态包围盒树）
+# Dynamic AABB Tree（动态轴对齐包围盒树）详解
 
-Dynamic AABB Tree（动态轴对齐包围盒树）是游戏物理引擎中非常重要的一种空间加速数据结构，主要用于碰撞检测的 Broad Phase（粗检测阶段）。
+Dynamic AABB Tree 是游戏物理引擎中非常重要的一种**动态空间加速结构**，主要应用于 Broad Phase（碰撞粗检测阶段），也可以用来加速射线检测、范围查询、形状扫掠等操作。
 
-它可以看成一种专门为动态物体优化的 BVH（Bounding Volume Hierarchy，层次包围体结构）。
+它本质上是 **BVH（Bounding Volume Hierarchy，层次包围体）的一种动态实现**，使用 AABB 作为包围体，并且支持运行时快速插入、删除和更新物体。
 
-它的核心思想是：
+结合 UE5 动作游戏客户端开发，重点需要掌握以下内容。
 
-把场景中大量物体的 AABB 组织成一棵二叉树，利用父节点包围子节点的空间层次关系，快速排除不可能发生碰撞的物体，同时允许物体移动后高效更新树结构。
+| 核心知识点 | 主要作用 | 面试重要性 |
+|---|---|---|
+| AABB 相交检测 | 快速排除不可能碰撞的物体 | ★★★★★ |
+| 树的层次结构 | 一次排除大量物体 | ★★★★★ |
+| Query 查询与剪枝 | 提高碰撞查询效率 | ★★★★★ |
+| Fat AABB（膨胀包围盒） | 减少物体移动导致的树更新 | ★★★★★ |
+| 插入与删除 | 动态维护空间结构 | ★★★★★ |
+| SAH（表面积启发式） | 选择合适的插入位置 | ★★★★ |
+| Tree Rotation（树旋转） | 避免树退化，优化空间分组 | ★★★★ |
+| 碰撞对管理 | 避免重复检测和漏检 | ★★★★★ |
+| Raycast / Sweep | 射线与武器攻击检测 | ★★★★★ |
 
-它与普通静态 BVH 最大的区别，不是树节点的数据结构，而是它对频繁插入、删除和移动物体的优化。
+下面以三维游戏为背景讲解，部分示意图使用二维或者单轴投影来降低理解难度。
 
-例如，Box2D 就使用 Dynamic AABB Tree 组织碰撞形状，支持 AABB 查询、射线检测等操作。
+---
 
-下面以 游戏物理碰撞检测为主线，结合 C++ 和 UE 开发场景详细解释。
+# 一、为什么需要 Dynamic AABB Tree？
 
-## 一、为什么需要 Dynamic AABB Tree？
+假设一个开放世界动作游戏的场景中有以下物体。
 
-### 1. 普通碰撞检测的问题
+- 1 个玩家
+- 1,000 个怪物
+- 5,000 个场景障碍物
+- 2,000 个可破坏物体
+- 1,999 个其他碰撞体
 
-假设游戏场景中有 10000 个物体：
+总计 10,000 个碰撞体。
 
-- 100 个玩家和 NPC
-    
-- 300 个可以移动的物理物体
-    
-- 9600 个静态场景碰撞体
-    
+## 1.1 暴力碰撞检测
 
-如果要判断所有物体之间是否发生碰撞，最直接的方法是两两遍历：
+最简单的实现就是两两遍历。
 
-```
-for (int i = 0; i < Objects.size(); ++i)
+```cpp
+for (int i = 0; i < ObjectCount; ++i)
 {
-    for (int j = i + 1; j < Objects.size(); ++j)
+    for (int j = i + 1; j < ObjectCount; ++j)
     {
-        // 判断两个物体是否可能发生碰撞
-        if (CheckCollision(Objects[i], Objects[j]))
-        {
-            // 处理碰撞
-        }
+        // 检测两个物体是否发生碰撞
+        CheckCollision(Objects[i], Objects[j]);
     }
 }
 ```
 
-复杂度为：
+需要检测的次数为：
 
-$$
+\[
+C_n^2=\frac{n(n-1)}{2}
+\]
+
+当物体数量达到 10,000 时：
+
+\[
+\frac{10000\times9999}{2}
+=49,995,000
+\]
+
+假设每秒执行 60 次物理模拟，每秒接近 **30 亿次碰撞检测**。
+
+这还是没有考虑复杂碰撞体的情况下。
+
+时间复杂度为：
+
+\[
 O(N^2)
-$$
+\]
 
-10000 个物体需要进行：
+显然，大部分碰撞检测都是没有意义的。
 
-$$
-\frac{10000\times9999}{2}=49,995,000
-$$
+例如玩家在地图东边攻击怪物，完全没有必要检测地图西边的一棵树。
 
-即约 5000 万次物体对检查。
+## 1.2 引入 Broad Phase 和 Narrow Phase
 
-但实际上，大多数物体相隔很远，根本没有发生碰撞的可能。
+现代物理引擎通常将碰撞检测分为两个主要阶段。
 
-因此，物理引擎一般将碰撞检测分为两个阶段：
-
-Broad Phase（粗检测）
-
-通过 Dynamic AABB Tree 等空间结构，快速找到可能碰撞的物体对
-
-Potential Collision Pairs（候选碰撞对）
-
-例如：A-B、A-C、D-E
-
-Narrow Phase（精检测）
-
-使用 GJK、SAT、接触生成等算法判断实际碰撞情况
-
-Dynamic AABB Tree 主要解决第一阶段的问题。
-
-需要注意：
-
-Dynamic AABB Tree 不负责精确判断两个物体是否碰撞，它只负责快速生成可能发生碰撞的候选物体对。
-
-## 二、Dynamic AABB Tree 的基本结构
-
-### 1. 先理解 AABB
-
-AABB（Axis-Aligned Bounding Box，轴对齐包围盒）是一个始终与世界坐标轴平行的包围盒。
-
-二维 AABB 可以由两个坐标确定：
-
+```mermaid
+flowchart TD
+    A["场景中的全部碰撞体"] --> B["Broad Phase<br/>粗检测"]
+    B --> C["筛选可能碰撞的物体对"]
+    C --> D["Narrow Phase<br/>精检测"]
+    D --> E["确认实际接触情况"]
+    E --> F["接触点、法线、穿透深度"]
+    F --> G["物理求解或游戏逻辑"]
 ```
-struct AABB
+
+| 阶段 | 中文名称 | 常用算法 | 主要目标 |
+|---|---|---|---|
+| Broad Phase | 粗检测 | Dynamic AABB Tree、SAP、空间哈希 | 快速排除 |
+| Narrow Phase | 精检测 | GJK、SAT、解析几何检测 | 精确判断相交 |
+| 接触信息计算 | 接触生成 | EPA、裁剪算法等 | 计算接触信息 |
+| Solver | 物理解算 | 约束求解、冲量求解 | 处理物理响应 |
+
+Dynamic AABB Tree 主要负责第一阶段。
+
+**它允许产生误判候选，但在包围盒正确维护、查询条件正确的前提下，不能漏掉真正可能碰撞的物体。**
+
+---
+
+# 二、什么是 AABB？
+
+AABB 全称为 Axis-Aligned Bounding Box，中文叫做**轴对齐包围盒**。
+
+它的所有边都平行于当前坐标系的坐标轴。
+
+在三维世界中，一个 AABB 只需要两个三维向量就可以表示。
+
+```cpp
+struct FAABB
 {
-    Vector2 Min; // 包围盒左下角
-    Vector2 Max; // 包围盒右上角
+    FVector Min;  // 最小坐标点
+    FVector Max;  // 最大坐标点
 };
 ```
 
-三维 AABB 则包含：
+例如：
 
+```cpp
+Min = FVector(0, 0, 0);
+Max = FVector(100, 80, 200);
 ```
-struct AABB
+
+表示一个长 100、宽 80、高 200 的长方体。
+
+UE 中可以使用 `FBox` 表示这种包围盒。
+
+## 2.1 AABB 为什么适合粗检测？
+
+| 包围体 | 中文名称 | 检测成本 | 包裹紧密程度 |
+|---|---|---|---|
+| Sphere | 包围球 | 很低 | 取决于物体形状 |
+| AABB | 轴对齐包围盒 | 很低 | 较好 |
+| OBB | 有向包围盒 | 较高 | 通常更紧密 |
+| Convex Hull | 凸包 | 高 | 通常很紧密 |
+| Triangle Mesh | 三角网格 | 很高 | 取决于网格精度 |
+
+AABB 的优点主要有：
+
+- 相交检测简单。
+- 合并两个包围盒非常简单。
+- 容易计算表面积。
+- 容易进行 SIMD 向量化优化。
+- 容易构建层次包围结构。
+
+缺点是物体旋转后，世界空间 AABB 可能发生明显变化，产生较多空白区域。
+
+例如一把细长的剑旋转 45° 后，轴对齐包围盒可能包含大量剑身以外的空间。
+
+## 2.2 两个 AABB 如何判断相交？
+
+假设存在包围盒 A 和 B。
+
+只要它们在 X、Y、Z 三个坐标轴上的投影全部存在重叠，就说明两个 AABB 相交。
+
+```cpp
+bool Intersects(const FAABB& A, const FAABB& B)
 {
-    FVector Min; // X/Y/Z 最小值
-    FVector Max; // X/Y/Z 最大值
-};
-```
-
-二维下，两个 AABB 是否重叠可以直接通过坐标判断：
-
-```
-bool Overlap(const AABB& A, const AABB& B)
-{
-    // X轴上没有重叠
+    // X 轴完全分离
     if (A.Max.X < B.Min.X || A.Min.X > B.Max.X)
         return false;
 
-    // Y轴上没有重叠
+    // Y 轴完全分离
     if (A.Max.Y < B.Min.Y || A.Min.Y > B.Max.Y)
         return false;
 
+    // Z 轴完全分离
+    if (A.Max.Z < B.Min.Z || A.Min.Z > B.Max.Z)
+        return false;
+
+    // 三个轴都没有分离
     return true;
 }
 ```
 
-三维情况下再增加 Z 轴判断即可。
+这里将边界接触也视为相交。
 
-AABB 的优势是判断简单、计算成本低。
+时间复杂度为：
 
-### 2. Dynamic AABB Tree 是二叉树
+\[
+O(1)
+\]
 
-一个典型的 Dynamic AABB Tree 如下：
+不需要开方，也不需要复杂的几何运算。
 
-<img width="737" height="498" alt="image" src="https://github.com/user-attachments/assets/a2ee6547-22f2-4f78-bdab-97bf6fd4a2d6" />
+## 2.3 如何合并两个 AABB？
 
+这是 Dynamic AABB Tree 最核心的基础操作之一。
 
-假设 A、B、C、D 是四个物体：
+假设两个包围盒分别为：
 
-- 叶子节点 A：保存物体 A 的 AABB。
-    
-- 叶子节点 B：保存物体 B 的 AABB。
-    
-- 内部节点 AB：保存能同时包围 A 和 B 的最小 AABB。
-    
-- 根节点：保存能包围全部四个物体的 AABB。
-    
+```cpp
+A.Min = (0, 0, 0);
+A.Max = (2, 2, 2);
 
-这里最关键的关系是：
-
-$$
-AABB_{Parent}=Union(AABB_{Left},AABB_{Right})
-$$
-
-Union（合并包围盒）不是简单相加，而是寻找能够同时包含两个包围盒的最小 AABB。
-
+B.Min = (5, 1, 0);
+B.Max = (8, 4, 3);
 ```
-AABB Union(const AABB& A, const AABB& B)
+
+合并后的包围盒为：
+
+```cpp
+C.Min = (0, 0, 0);
+C.Max = (8, 4, 3);
+```
+
+计算公式：
+
+\[
+C_{min}=\min(A_{min},B_{min})
+\]
+
+\[
+C_{max}=\max(A_{max},B_{max})
+\]
+
+其中 Min 和 Max 分别对每个坐标分量进行计算。
+
+```cpp
+FAABB Merge(const FAABB& A, const FAABB& B)
 {
-    AABB Result;
+    FAABB Result;
 
-    // 最小边界取两个包围盒中更小的坐标
-    Result.Min.X = std::min(A.Min.X, B.Min.X);
-    Result.Min.Y = std::min(A.Min.Y, B.Min.Y);
+    // 分别计算 XYZ 的最小值
+    Result.Min = A.Min.ComponentMin(B.Min);
 
-    // 最大边界取两个包围盒中更大的坐标
-    Result.Max.X = std::max(A.Max.X, B.Max.X);
-    Result.Max.Y = std::max(A.Max.Y, B.Max.Y);
+    // 分别计算 XYZ 的最大值
+    Result.Max = A.Max.ComponentMax(B.Max);
 
     return Result;
 }
 ```
 
-### 3. 内部节点与叶子节点的区别
+合并出来的结果是能够同时包裹 A 和 B 的最小轴对齐包围盒。
 
-|节点类型|保存内容|作用|
-|---|---|---|
-|根节点 Root|整棵树的 AABB|快速排除整棵树|
-|内部节点 Internal|两个子节点 AABB 的并集|加速分支剪枝|
-|叶子节点 Leaf|单个物体的代理 AABB、物体 ID|产生候选碰撞对象|
+**整棵 Dynamic AABB Tree 就是通过不断合并 AABB 构建出来的。**
 
-这里还有一个非常重要的特点：
+---
 
-Dynamic AABB Tree 不要求不同子树的 AABB 完全不重叠。
+# 三、Dynamic AABB Tree 的数据结构
 
-因为 AABB 是物体空间的近似包围结构，不是严格的空间分区。
+## 3.1 树的基本结构
 
-这也意味着：
+假设场景中有 8 个物体，分别为 A、B、C、D、E、F、G、H。
 
-- 它不需要像 KD-Tree 那样使用切分平面。
-    
-- 一个物体通常只需要一个叶子节点代理（Proxy）。
-    
-- 各层 AABB 可以重叠。
-    
-- 查询一个空间区域时，可能需要同时遍历多个子树。
-    
+将空间位置相近的物体进行分组。
 
-## 三、Dynamic AABB Tree 最关键的优化：Fat AABB
+```mermaid
+flowchart TD
+    R["Root<br/>ABCDEFGH"] --> N1["ABCD"]
+    R --> N2["EFGH"]
 
-这是理解 Dynamic AABB Tree 动态性能的关键。
+    N1 --> N3["AB"]
+    N1 --> N4["CD"]
 
-### 1. 普通 AABB 的问题
+    N2 --> N5["EF"]
+    N2 --> N6["GH"]
 
-假设一个物体不断移动：
+    N3 --> A["A"]
+    N3 --> B["B"]
+    N4 --> C["C"]
+    N4 --> D["D"]
 
-<img width="737" height="296" alt="image" src="https://github.com/user-attachments/assets/880cc9af-9fc4-48af-9066-67665dc380fb" />
+    N5 --> E["E"]
+    N5 --> F["F"]
+    N6 --> G["G"]
+    N6 --> H["H"]
 
-如果叶子节点保存的是完全紧贴物体的 AABB，那么物体每次移动：
-
-1. 叶子节点的 AABB 发生改变。
-    
-2. 父节点 AABB 可能需要扩大或缩小。
-    
-3. 祖先节点可能都要更新。
-    
-4. 当前树结构可能不再适合新位置。
-    
-
-假设游戏运行在 60 FPS，有数百个物体持续运动，树结构的维护成本就可能非常高。
-
-### 2. Fat AABB 的解决方案
-
-Fat AABB（膨胀包围盒）是在真实 AABB 外面额外扩展一定空间。
-
-<img width="740" height="403" alt="image" src="https://github.com/user-attachments/assets/e18e620f-4a05-4b1a-81dd-b60caeaec7fc" />
-
-
-假设：
-
-- 真实 AABB 的 X 范围为 [10, 12]。
-    
-- 真实 AABB 的 Y 范围为 [5, 7]。
-    
-- 向四周额外扩展 1 个单位。
-    
-
-那么：
-
-```
-// 真实包围盒
-RealAABB.Min = {10, 5};
-RealAABB.Max = {12, 7};
-
-// Fat AABB
-FatAABB.Min = {9, 4};
-FatAABB.Max = {13, 8};
+    style R fill:#7456ae,color:#fff
+    style N1 fill:#387cb4,color:#fff
+    style N2 fill:#387cb4,color:#fff
+    style A fill:#23866b,color:#fff
+    style B fill:#23866b,color:#fff
+    style C fill:#23866b,color:#fff
+    style D fill:#23866b,color:#fff
+    style E fill:#23866b,color:#fff
+    style F fill:#23866b,color:#fff
+    style G fill:#23866b,color:#fff
+    style H fill:#23866b,color:#fff
 ```
 
-只要移动后的真实 AABB 仍然完全包含在原 Fat AABB 内，就不需要更新树节点，更不需要修改树结构。
+整棵树由三种角色组成。
 
+### ① Root Node（根节点）
+
+包裹整棵树管理的所有碰撞体。
+
+```cpp
+Root.Bounds = Merge(ABCD.Bounds, EFGH.Bounds);
 ```
-bool Contains(const AABB& Outer, const AABB& Inner)
+
+### ② Internal Node（内部节点）
+
+负责包裹其子节点。
+
+```cpp
+AB.Bounds = Merge(A.Bounds, B.Bounds);
+
+CD.Bounds = Merge(C.Bounds, D.Bounds);
+
+ABCD.Bounds = Merge(AB.Bounds, CD.Bounds);
+```
+
+内部节点通常只负责管理空间范围。
+
+### ③ Leaf Node（叶子节点）
+
+保存具体物体对应的碰撞代理。
+
+```cpp
+A.Bounds = MonsterA.Bounds;
+B.Bounds = MonsterB.Bounds;
+```
+
+在经典的二叉 Dynamic AABB Tree 实现中，一个叶子节点对应一个碰撞代理，一个内部节点拥有两个子节点。Box2D 的动态树就是这种典型结构。[GitHub](https://github.com/erincatto/box2d/blob/main/docs/collision.md?utm_source=chatgpt.com)
+
+注意，一个碰撞代理不一定对应一个 Actor。
+
+例如一个 Boss 可能拥有多个独立碰撞代理。
+
+- 头部碰撞体
+- 身体碰撞体
+- 左手碰撞体
+- 右手碰撞体
+- 武器碰撞体
+
+具体代理粒度由物理引擎和游戏系统决定。
+
+---
+
+## 3.2 节点的 C++ 数据结构
+
+下面使用 UE 风格的 C++ 编写一个教学版数据结构。
+
+```cpp
+struct FTreeNode
 {
-    return
-        Outer.Min.X <= Inner.Min.X &&
-        Outer.Min.Y <= Inner.Min.Y &&
-        Outer.Max.X >= Inner.Max.X &&
-        Outer.Max.Y >= Inner.Max.Y;
-}
-```
+    // 当前节点的包围盒
+    FBox Bounds = FBox(ForceInit);
 
-这样，一个物体连续移动很多次，都可能不触发树结构更新。
+    // 父节点索引
+    int32 Parent = INDEX_NONE;
 
-### 3. 还可以利用速度预测膨胀方向
+    // 左子节点索引
+    int32 Left = INDEX_NONE;
 
-如果物体正在向右移动，可以让 Fat AABB 向右扩大更多。
+    // 右子节点索引
+    int32 Right = INDEX_NONE;
 
-常见思路为：
+    // 当前节点的高度
+    // 叶子节点高度为 0
+    int32 Height = 0;
 
-$$
-Displacement=Velocity\times\Delta t
-$$
+    // 关联的碰撞代理ID
+    // 内部节点不关联具体物体
+    int32 ProxyID = INDEX_NONE;
 
-再按照移动方向扩展包围盒。
+    // 碰撞分类掩码
+    uint32 CategoryBits = 0;
 
-```
-AABB CreateFatAABB(
-    const AABB& RealBox,
-    const Vector2& Displacement)
-{
-    constexpr float Margin = 0.1f;
-    constexpr float PredictFactor = 2.0f;
-
-    AABB Fat = RealBox;
-
-    // 第一阶段：各方向固定膨胀
-    Fat.Min.X -= Margin;
-    Fat.Min.Y -= Margin;
-    Fat.Max.X += Margin;
-    Fat.Max.Y += Margin;
-
-    // 第二阶段：沿运动方向预测膨胀
-    Vector2 D = Displacement * PredictFactor;
-
-    if (D.X < 0)
-        Fat.Min.X += D.X;
-    else
-        Fat.Max.X += D.X;
-
-    if (D.Y < 0)
-        Fat.Min.Y += D.Y;
-    else
-        Fat.Max.Y += D.Y;
-
-    return Fat;
-}
-```
-
-注意：这是经典动态树的一种常见实现策略，不代表所有引擎都使用相同的膨胀系数。
-
-### 4. Fat AABB 的代价
-
-Fat AABB 不是越大越好。
-
-|Fat AABB 大小|优点|缺点|
-|---|---|---|
-|较小|检测更加精确，误报少|更新频繁|
-|较大|更新次数少|候选碰撞对增加|
-|适中|平衡更新成本与查询成本|需要根据场景调整|
-
-例如两个实际相隔较远的物体，如果 Fat AABB 发生重叠，Broad Phase 也可能认为它们是候选碰撞对。
-
-但这不会直接导致错误的物理碰撞结果，因为后续仍然需要准确的碰撞检测。
-
-Fat AABB 的本质是以一定的空间精度换取动态更新性能。 Box2D 2.4 的动态树文档也明确描述了通过膨胀代理 AABB 避免微小移动引起重新插入的机制。
-
-## 四、Dynamic AABB Tree 如何插入新物体？
-
-Dynamic AABB Tree 的插入算法是面试中比较重要的知识点。
-
-它与普通二叉搜索树不同：
-
-- 二叉搜索树根据 Key 大小决定插入左子树还是右子树。
-    
-- Dynamic AABB Tree 根据 插入后包围盒的空间代价，决定新物体应该放在哪里。
-    
-
-### 1. 插入过程
-
-假设当前树中有 A、B、C、D 四个物体，现在需要插入 E。
-
-<img width="739" height="499" alt="image" src="https://github.com/user-attachments/assets/62eef397-8765-43bd-b602-87cc8c779af0" />
-
-
-插入的核心过程分为四步：
-
-1. 从根节点开始，寻找最合适的兄弟节点（Sibling）。
-    
-2. 创建一个新的内部父节点，包含新叶子 E 和找到的兄弟节点。
-    
-3. 将新父节点连接到原树中。
-    
-4. 从插入位置向根节点回溯，更新 AABB 并进行必要的树旋转。
-    
-
-### 2. 如何确定插入位置？
-
-核心策略通常称为：
-
-SAH（Surface Area Heuristic，表面积启发式）或基于包围盒周长、面积的代价启发式。
-
-它希望让树中包围盒的总体空间代价尽可能小，从而减少未来碰撞查询需要访问的节点数量。
-
-假设有两个 AABB：
-
-$$
-AABB_A,\ AABB_B
-$$
-
-合并后：
-
-$$
-AABB_C=Union(AABB_A,AABB_B)
-$$
-
-二维情况下，可以使用周长衡量合并代价：
-
-$$
-P(AABB)=2(W+H)
-$$
-
-其中 W、H 分别表示包围盒的宽和高。
-
-例如：
-
-原来 AABB 的尺寸是 \(2\times2\)，周长为 8。
-
-与新 AABB 合并后尺寸变为 \(3\times2\)，周长为 10。
-
-那么：
-
-$$
-\Delta P=10-8=2
-$$
-
-相比之下，如果另一分支合并后周长增加 20，那么通常优先考虑前一个分支。
-
-为什么使用周长或表面积？
-
-因为一个包围盒越大，它与随机查询对象相交的可能性通常也越高。通过控制树中包围盒的面积或周长，可以降低查询时访问无关节点的概率。
-
-不过需要注意：
-
-- 二维经典 Box2D 动态树中常用 AABB 周长作为代价指标。
-    
-- 三维 BVH 中常用表面积作为 SAH 代价指标。
-    
-- 不能简单认为所有实现都只比较当前节点扩大的面积。
-    
-
-实际插入算法还会考虑新建父节点的代价，以及向下遍历引起的祖先包围盒扩大成本。
-
-### 3. 插入代价的详细计算
-
-经典 Box2D 风格的贪心插入，假设：
-
-- N 是当前内部节点。
-    
-- A、B 是 N 的两个子节点。
-    
-- E 是需要插入的新叶子节点。
-    
-
-需要比较三个选择：
-
-<img width="738" height="285" alt="image" src="https://github.com/user-attachments/assets/83bd0f33-f3d6-4af6-a804-c8773a73da9c" />
-
-<img width="1151" height="1518" alt="image" src="https://github.com/user-attachments/assets/e07ce621-0cb9-4ef0-b5b0-627103ea5f0e" />
-
-<img width="1100" height="429" alt="image" src="https://github.com/user-attachments/assets/c4f3e43e-1de3-4cc9-9987-29abed2fb9b0" />
-
-<img width="1138" height="1476" alt="image" src="https://github.com/user-attachments/assets/ca837d71-1f6d-459b-a3b6-9ef4e04d6462" />
-
-<img width="1117" height="407" alt="image" src="https://github.com/user-attachments/assets/1fa4ed27-6d03-4c97-a3af-f85e3557c41b" />
-
-就停止搜索，把当前节点作为新叶子的兄弟节点。
-
-否则选择代价更小的子树继续下降。
-
-这是一种局部贪心优化，并不保证最终获得全局最优 BVH。
-
-### 4. C++ 插入核心代码
-
-下面采用二维 AABB 演示，实际三维代码只需要调整包围盒计算及对应代价函数。
-
-```
-// 节点结构
-struct TreeNode
-{
-    AABB Box;
-
-    int Parent = -1;
-    int Left = -1;
-    int Right = -1;
-
-    int Height = 0;
-
-    // 只有叶子节点使用此字段
-    int ObjectId = -1;
-
+    // 判断是否为叶子节点
     bool IsLeaf() const
     {
-        return Left == -1;
+        return Left == INDEX_NONE;
     }
 };
+```
 
-// 以下为核心伪代码：
-// Nodes 是节点池，Root 为根节点索引。
-// AllocateNode / Balance / Perimeter / Union 为辅助函数。
+树本身可以这样管理：
 
-void InsertLeaf(int Leaf)
+```cpp
+class FDynamicAABBTree
 {
-    // 1. 空树：直接将新叶子设为根节点
-    if (Root == -1)
+private:
+
+    // 所有节点存储在连续数组中
+    TArray<FTreeNode> Nodes;
+
+    // 根节点索引
+    int32 Root = INDEX_NONE;
+
+    // 空闲节点，用于节点复用
+    TArray<int32> FreeNodes;
+
+public:
+
+    // 插入叶子
+    void InsertLeaf(int32 LeafIndex);
+
+    // 移除叶子
+    void RemoveLeaf(int32 LeafIndex);
+
+    // 更新物体包围盒
+    bool UpdateProxy(int32 LeafIndex, const FBox& Bounds);
+
+    // 范围查询
+    void Query(const FBox& Bounds, TArray<int32>& Results);
+};
+```
+
+### 为什么很多物理引擎使用数组索引，而不是直接使用指针？
+
+```cpp
+// 指针方式
+FTreeNode* Left;
+FTreeNode* Right;
+```
+
+```cpp
+// 索引方式
+int32 Left;
+int32 Right;
+```
+
+使用索引有以下优势。
+
+- 减少单独申请小块内存的次数。
+- 方便使用对象池。
+- 降低内存碎片。
+- 连续存储有利于缓存访问。
+- 数组扩容后，节点索引仍然有效。
+- 在 64 位平台上，32 位索引通常比指针更节省空间。
+
+不过，如果节点被回收并重新使用，还需要考虑旧索引失效问题。商业项目中可以通过 Generation（代数编号）验证句柄是否有效。
+
+## 3.3 一棵树需要多少个节点？
+
+经典的满二叉结构中，假设每个内部节点都有两个子节点。
+
+当叶子数量为 \(N\) 时：
+
+\[
+内部节点数量=N-1
+\]
+
+\[
+总节点数量=2N-1
+\]
+
+| 碰撞代理数量 | 内部节点数量 | 总节点数量 |
+|---:|---:|---:|
+| 8 | 7 | 15 |
+| 100 | 99 | 199 |
+| 1,000 | 999 | 1,999 |
+| 10,000 | 9,999 | 19,999 |
+
+空间复杂度为：
+
+\[
+O(N)
+\]
+
+---
+
+# 四、核心原理一：Query 查询与剪枝
+
+这是 Dynamic AABB Tree 能够提高碰撞检测效率的根本原因。
+
+## 4.1 交互演示
+
+下面将三维空间简化为 X 轴投影，假设所有物体在另外两个轴上都存在重叠。
+
+拖动查询框 Q，观察哪些节点会被访问。再切换「相邻分组」和「交错分组」，比较两棵高度相同的树的查询效率。
+
+
+
+
+
+
+
+可以看到，树的高度相同，空间分组方式不同，查询效率也可能相差很大。
+
+## 4.2 查询过程详解
+
+假设玩家释放一个范围技能，攻击范围只与物体 D 相交。
+
+### 第一步：检测根节点
+
+```cpp
+Intersects(QueryBox, Root.Bounds);
+```
+
+如果相交，继续检测左右子树。
+
+如果不相交，整棵树都不需要继续检测。
+
+### 第二步：检测左右子树
+
+```cpp
+Intersects(QueryBox, ABCD.Bounds);  // true
+Intersects(QueryBox, EFGH.Bounds);  // false
+```
+
+因为查询框与 EFGH 不相交，所以直接跳过 E、F、G、H 及其中间节点。
+
+### 第三步：继续向下检测
+
+```cpp
+Intersects(QueryBox, AB.Bounds);  // false
+Intersects(QueryBox, CD.Bounds);  // true
+```
+
+继续排除 A、B。
+
+### 第四步：检测叶子节点
+
+```cpp
+Intersects(QueryBox, C.Bounds);  // false
+Intersects(QueryBox, D.Bounds);  // true
+```
+
+最终得到候选物体 D。
+
+## 4.3 为什么可以直接排除整棵子树？
+
+因为 Dynamic AABB Tree 必须始终满足一个重要条件：
+
+\[
+Bounds_{Child}\subseteq Bounds_{Parent}
+\]
+
+也就是父节点必须完整包含子节点。
+
+如果：
+
+\[
+Q\cap Parent=\varnothing
+\]
+
+一定可以推出：
+
+\[
+Q\cap Child=\varnothing
+\]
+
+因此一次父节点检测就可能排除成百上千个物体。
+
+这种操作称为 **Pruning（剪枝）**。
+
+反过来，查询框与父节点相交，并不能保证与任何子节点相交，因为父节点内部可能存在空白区域。
+
+---
+
+## 4.4 Query 的 C++ 实现
+
+实际开发中经常使用显式栈进行 DFS（深度优先搜索）。
+
+```cpp
+void FDynamicAABBTree::Query(
+    const FBox& QueryBox,
+    TArray<int32>& Results)
+{
+    Results.Reset();
+
+    // 空树直接返回
+    if (Root == INDEX_NONE)
     {
-        Root = Leaf;
-        Nodes[Leaf].Parent = -1;
         return;
     }
 
-    // 2. 寻找代价最小的兄弟节点
-    int Index = Root;
-    AABB LeafBox = Nodes[Leaf].Box;
+    // 使用栈进行深度优先遍历
+    // 少量元素优先使用栈内内存
+    TArray<int32, TInlineAllocator<64>> Stack;
 
-    while (!Nodes[Index].IsLeaf())
+    // 根节点入栈
+    Stack.Add(Root);
+
+    while (!Stack.IsEmpty())
     {
-        int Left  = Nodes[Index].Left;
-        int Right = Nodes[Index].Right;
+        // 取出栈顶节点
+        const int32 NodeIndex = Stack.Pop();
 
-        float OldCost = Perimeter(Nodes[Index].Box);
+        const FTreeNode& Node = Nodes[NodeIndex];
 
-        AABB MergedBox =
-            Union(Nodes[Index].Box, LeafBox);
-
-        float NewCost = Perimeter(MergedBox);
-
-        // 当前节点与新叶子成为兄弟
-        float StopCost = 2.0f * NewCost;
-
-        // 向下插入将导致上层 AABB 扩大的额外代价
-        float InheritanceCost =
-            2.0f * (NewCost - OldCost);
-
-        // 计算继续进入某个子节点的代价
-        auto ChildCost = [&](int Child)
+        // 关键优化：剪枝
+        if (!Node.Bounds.Intersect(QueryBox))
         {
-            AABB Combined =
-                Union(Nodes[Child].Box, LeafBox);
-
-            if (Nodes[Child].IsLeaf())
-            {
-                // 叶子节点需要增加一个新的父节点
-                return Perimeter(Combined)
-                     + InheritanceCost;
-            }
-
-            // 内部节点只计算 AABB 扩大带来的增量
-            return Perimeter(Combined)
-                 - Perimeter(Nodes[Child].Box)
-                 + InheritanceCost;
-        };
-
-        float LeftCost = ChildCost(Left);
-        float RightCost = ChildCost(Right);
-
-        // 在当前节点插入更便宜
-        if (StopCost < LeftCost &&
-            StopCost < RightCost)
-        {
-            break;
-        }
-
-        // 否则继续进入代价更小的子树
-        Index = (LeftCost < RightCost)
-              ? Left : Right;
-    }
-
-    // 3. 已找到合适的兄弟节点
-    int Sibling = Index;
-
-    // 记录原父节点
-    int OldParent = Nodes[Sibling].Parent;
-
-    // 分配新的内部父节点
-    int NewParent = AllocateNode();
-
-    Nodes[NewParent].Parent = OldParent;
-    Nodes[NewParent].Left = Sibling;
-    Nodes[NewParent].Right = Leaf;
-
-    Nodes[NewParent].Box =
-        Union(Nodes[Sibling].Box, LeafBox);
-
-    Nodes[NewParent].Height =
-        Nodes[Sibling].Height + 1;
-
-    // 将兄弟节点和新叶子挂到新父节点下面
-    Nodes[Sibling].Parent = NewParent;
-    Nodes[Leaf].Parent = NewParent;
-
-    // 4. 把新父节点接回原树
-    if (OldParent == -1)
-    {
-        Root = NewParent;
-    }
-    else
-    {
-        if (Nodes[OldParent].Left == Sibling)
-            Nodes[OldParent].Left = NewParent;
-        else
-            Nodes[OldParent].Right = NewParent;
-    }
-
-    // 5. 自底向上更新并平衡
-    Index = NewParent;
-
-    while (Index != -1)
-    {
-        // 旋转操作可能会改变本子树的根节点
-        Index = Balance(Index);
-
-        int L = Nodes[Index].Left;
-        int R = Nodes[Index].Right;
-
-        // 更新父节点包围盒
-        Nodes[Index].Box =
-            Union(Nodes[L].Box, Nodes[R].Box);
-
-        // 更新树高
-        Nodes[Index].Height =
-            1 + std::max(
-                Nodes[L].Height,
-                Nodes[R].Height
-            );
-
-        Index = Nodes[Index].Parent;
-    }
-}
-```
-
-这个函数省略了节点内存池和 `Balance()` 的具体实现，但保留了完整的核心插入流程。
-
-## 五、Dynamic AABB Tree 如何删除物体？
-
-删除过程比插入简单。
-
-假设树是：
-
-```
-          Root
-         /    \
-        P      C
-       / \
-      A   B
-```
-
-现在要删除 A。
-
-### 1. 删除步骤
-
-首先找到 A 的父节点 P，以及 A 的兄弟节点 B。
-
-然后：
-
-1. 删除叶子节点 A。
-    
-2. 删除原父节点 P。
-    
-3. 将兄弟节点 B 直接连接到 P 的父节点 Root。
-    
-4. 从 Root 开始向上更新 AABB 和树高。
-    
-5. 根据需要进行旋转平衡。
-    
-
-删除后：
-
-```
-          Root
-         /    \
-        B      C
-```
-
-为什么需要同时删除 P？
-
-因为 Dynamic AABB Tree 通常要求每个内部节点都有两个子节点。
-
-如果只删除 A，P 将只剩 B 一个子节点，此时 P 就变得多余。
-
-### 2. C++ 删除核心代码
-
-```
-void RemoveLeaf(int Leaf)
-{
-    // 如果删除的是唯一的根节点
-    if (Leaf == Root)
-    {
-        Root = -1;
-        Nodes[Leaf].Parent = -1;
-        return;
-    }
-
-    int Parent = Nodes[Leaf].Parent;
-    int GrandParent = Nodes[Parent].Parent;
-
-    // 找到当前叶子的兄弟节点
-    int Sibling =
-        (Nodes[Parent].Left == Leaf)
-        ? Nodes[Parent].Right
-        : Nodes[Parent].Left;
-
-    if (GrandParent != -1)
-    {
-        // 将兄弟节点直接挂到祖父节点下
-        if (Nodes[GrandParent].Left == Parent)
-            Nodes[GrandParent].Left = Sibling;
-        else
-            Nodes[GrandParent].Right = Sibling;
-
-        Nodes[Sibling].Parent = GrandParent;
-
-        // 删除已经不需要的内部父节点
-        FreeNode(Parent);
-
-        // 从祖父节点开始，向上更新
-        int Index = GrandParent;
-
-        while (Index != -1)
-        {
-            Index = Balance(Index);
-
-            int L = Nodes[Index].Left;
-            int R = Nodes[Index].Right;
-
-            Nodes[Index].Box =
-                Union(Nodes[L].Box, Nodes[R].Box);
-
-            Nodes[Index].Height =
-                1 + std::max(
-                    Nodes[L].Height,
-                    Nodes[R].Height
-                );
-
-            Index = Nodes[Index].Parent;
-        }
-    }
-    else
-    {
-        // 原父节点就是根
-        // 兄弟节点直接成为新的根节点
-        Root = Sibling;
-        Nodes[Sibling].Parent = -1;
-
-        FreeNode(Parent);
-    }
-
-    Nodes[Leaf].Parent = -1;
-}
-```
-
-这里的 `RemoveLeaf` 只是把叶子从树结构中摘下来，不一定会释放叶子自身。
-
-这是刻意设计的，因为后续物体移动时，还需要重新把同一个叶子插回树中。
-
-真正销毁物体时，通常还需要另外释放叶子节点对应的 Proxy。
-
-## 六、物体移动时 Dynamic AABB Tree 如何更新？
-
-这是动态树最重要的实际功能之一。
-
-### 1. 物体移动并不意味着立即修改树
-
-假设原来的 Fat AABB 为：
-
-```
-X: [0, 10]
-Y: [0, 10]
-```
-
-物体真实 AABB 原本为：
-
-```
-X: [3, 5]
-Y: [3, 5]
-```
-
-移动后变成：
-
-```
-X: [4, 6]
-Y: [3, 5]
-```
-
-因为移动后的真实 AABB 仍然被 Fat AABB 包含，所以不需要修改树。
-
-但是如果移动后变为：
-
-```
-X: [9, 11]
-Y: [3, 5]
-```
-
-新的真实 AABB 超出了 Fat AABB 的右边界。
-
-这时就需要更新。
-
-### 2. 超出 Fat AABB 后怎么办？
-
-经典策略并不是将所有祖先节点的包围盒简单扩大。
-
-因为物体可能已经从原来的空间区域移动到了另一个很远的位置。
-
-继续保留原来的树结构，可能导致大量内部包围盒被异常拉大。
-
-因此，通常采用：
-
-<img width="741" height="254" alt="image" src="https://github.com/user-attachments/assets/87639b44-72ee-4626-8a1a-7e994f5678a6" />
-
-
-核心代码：
-
-```
-bool MoveProxy(
-    int ProxyId,
-    const AABB& NewRealAABB,
-    const Vector2& Displacement)
-{
-    TreeNode& Node = Nodes[ProxyId];
-
-    // 仍在原来的 Fat AABB 内
-    // 不需要重新插入
-    if (Contains(Node.Box, NewRealAABB))
-    {
-        return false;
-    }
-
-    // 1. 从树中移除叶子
-    RemoveLeaf(ProxyId);
-
-    // 2. 计算新的 Fat AABB
-    Nodes[ProxyId].Box =
-        CreateFatAABB(
-            NewRealAABB,
-            Displacement
-        );
-
-    // 3. 在新位置重新寻找最优插入位置
-    InsertLeaf(ProxyId);
-
-    return true;
-}
-```
-
-这类机制通常叫作：
-
-Reinsertion（重新插入）
-
-注意，重新插入的是叶子节点，不一定重新分配物体或叶子内存。
-
-另外，具体 API 会因版本不同而变化。例如经典 Box2D 2.4 的 `MoveProxy` 会检查是否需要重新插入，而当前 Box2D 3.2 的 `b2DynamicTree_MoveProxy` 文档描述的是直接执行移除和重新插入；调用方可以在外部组织更新策略。
-
-## 七、Dynamic AABB Tree 如何保持平衡？
-
-如果只考虑插入和删除，而不进行平衡操作，树可能逐渐退化。
-
-### 1. 为什么树的高度很重要？
-
-理想情况下，具有 N 个叶子节点的树高度接近：
-
-$$
-H=O(\log_2 N)
-$$
-
-例如 N=1024：
-
-$$
-\log_2 1024=10
-$$
-
-如果树结构平衡，查询通常可以沿较短的树路径找到对应区域。
-
-但如果树退化：
-
-```
-       A
-        \
-         B
-          \
-           C
-            \
-             D
-              \
-               E
-                \
-                 F
-```
-
-树高可能接近 N。
-
-此时搜索一条深层路径就可能需要访问大量节点。
-
-不过这里需要区分：
-
-树平衡能改善查询效率，但即使高度为 O(log N)，也不能保证每次碰撞区域查询都是 O(log N)。
-
-因为查询可能同时命中多个分支，访问数量还取决于包围盒的重叠程度。
-
-### 2. 使用 Rotation（树旋转）
-
-Dynamic AABB Tree 可以通过局部树旋转改善平衡。
-
-例如：
-
-<img width="738" height="365" alt="image" src="https://github.com/user-attachments/assets/25b37382-be51-40fa-a2d1-e16d9047d6cb" />
-
-
-旋转前：
-
-```
-        A
-       / \
-      B   C
-         / \
-        F   G
-```
-
-旋转后：
-
-```
-        C
-       / \
-      A   G
-     / \
-    B   F
-```
-
-两棵树包含的叶子节点完全相同。
-
-改变的是：
-
-- 内部节点之间的父子关系。
-    
-- 节点的树高。
-    
-- 内部节点对应的 AABB。
-    
-- 后续查询需要访问的节点数量。
-    
-
-### 3. 旋转后为什么需要更新 AABB？
-
-旋转前：
-
-$$
-AABB_A=Union(AABB_B,AABB_C)
-$$
-
-旋转后：
-
-$$
-AABB_A'=Union(AABB_B,AABB_F)
-$$
-
-同时：
-
-$$
-AABB_C'=Union(AABB_A',AABB_G)
-$$
-
-所以每次旋转后，都需要重新计算受到影响的内部节点 AABB。
-
-否则父节点就无法准确包围其子节点。
-
-### 4. 旋转判断条件
-
-一种经典做法是计算两个子树的高度差：
-
-$$
-Balance=Height(Right)-Height(Left)
-$$
-
-例如：
-
-```
-int Balance = RightHeight - LeftHeight;
-
-if (Balance > 1)
-{
-    // 右子树明显更高
-    // 尝试左旋
-}
-else if (Balance < -1)
-{
-    // 左子树明显更高
-    // 尝试右旋
-}
-```
-
-但这里有一个重要区别：
-
-普通 AVL 树主要考虑高度。
-
-而 Dynamic AABB Tree 的旋转，除了高度，还可能考虑旋转前后包围盒的面积或周长。
-
-因为两个高度相同的树，其空间查询效率可能完全不同。
-
-例如：
-
-- 树 A：左右子树的 AABB 空间重叠很少。
-    
-- 树 B：左右子树的 AABB 大量重叠。
-    
-
-即使两棵树高度一样，树 A 在很多查询情况下仍然更高效。
-
-因此更进一步的空间优化策略是比较旋转前后的空间代价：
-
-$$
-Cost_{\text{before}} \quad \text{与} \quad Cost_{\text{after}}
-$$
-
-只执行有利于所选优化目标的局部变换。
-
-经典高度平衡策略和面积优化策略是可以结合使用的不同手段，不应将它们理解为所有动态树实现都完全相同。
-
-## 八、Dynamic AABB Tree 如何进行碰撞查询？
-
-这是整个算法在 Broad Phase 中最核心的应用。
-
-假设我们已经构建了一棵包含 A、B、C、D 的树：
-
-```
-               Root
-              /    \
-            Node1  Node2
-            /  \    /  \
-           A    B  C    D
-```
-
-现在物体 E 需要查找可能碰撞的物体。
-
-### 1. 从根节点开始遍历
-
-首先检查：
-
-$$
-Overlap(AABB_E,AABB_{Root})
-$$
-
-如果没有重叠：
-
-整棵树都不需要继续搜索。
-
-因为 Root 包含了树中全部叶子的 AABB。
-
-如果重叠，则继续检查 Node1、Node2。
-
-例如：
-
-- E 与 Node1 不重叠：A、B 可以全部排除。
-    
-- E 与 Node2 重叠：继续检查 C、D。
-    
-- E 与 C 重叠：把 C 加入候选碰撞结果。
-    
-- E 与 D 不重叠：直接跳过 D。
-    
-
-最终只需要进一步检测 E 与 C。
-
-这就是 BVH 树最重要的剪枝机制：
-
-父节点不相交，则整个子树一定不相交。
-
-反过来则不成立：
-
-父节点相交，并不意味着它的叶子节点一定相交。
-
-### 2. C++ 查询实现
-
-实际中一般使用显式栈进行遍历，避免深层递归开销。
-
-```
-template<typename Callback>
-void Query(
-    const AABB& QueryBox,
-    Callback&& OnHit)
-{
-    if (Root == -1)
-        return;
-
-    // 使用栈保存待检查的节点
-    std::vector<int> Stack;
-    Stack.push_back(Root);
-
-    while (!Stack.empty())
-    {
-        int Index = Stack.back();
-        Stack.pop_back();
-
-        const TreeNode& Node = Nodes[Index];
-
-        // 如果查询区域与当前节点 AABB 不重叠
-        // 那么整个子树都可以跳过
-        if (!Overlap(QueryBox, Node.Box))
-        {
+            // 当前节点不相交
+            // 整棵子树都不需要检测
             continue;
         }
 
         if (Node.IsLeaf())
         {
             // 找到一个候选碰撞物体
-            // 注意：不是已经确定发生真实碰撞
-            OnHit(Node.ObjectId);
+            Results.Add(Node.ProxyID);
         }
         else
         {
-            // 当前是内部节点
-            // 继续检查两个子节点
-            Stack.push_back(Node.Left);
-            Stack.push_back(Node.Right);
+            // 内部节点相交
+            // 继续检测两个子节点
+            Stack.Add(Node.Left);
+            Stack.Add(Node.Right);
         }
     }
 }
 ```
 
-这段代码非常重要，它体现了 Dynamic AABB Tree 的主要加速原理。
+这里使用 `TInlineAllocator<64>`，可以减少常见查询过程中的堆内存申请。
 
-对于一个空间分布比较合理的场景，查询通常只需要访问一小部分节点。
+如果树很深，数组仍然可以扩容。
 
-不过返回的候选结果仍然可能包括 Fat AABB 重叠、真实碰撞体不重叠的情况。
+## 4.5 查询时间复杂度
 
-## 九、如何利用 Dynamic AABB Tree 生成碰撞对？
+假设：
 
-前面介绍了对单个 AABB 进行查询，那么物理引擎每帧如何利用它找出所有潜在的碰撞对？
+- \(N\) 为总物体数量。
+- \(K\) 为返回的候选物体数量。
 
-### 1. Move Buffer（移动缓冲区）
+对于结构良好、空间重叠较少的树，局部查询通常可以接近：
 
-一种经典设计是维护一个发生了有效代理更新的物体列表。
+\[
+O(\log N+K)
+\]
+
+最坏情况下：
+
+\[
+O(N)
+\]
 
 例如：
 
-```
-std::vector<int> MoveBuffer;
+- 所有物体都堆积在同一个位置。
+- 查询范围覆盖整个地图。
+- 大量内部节点的包围盒互相重叠。
+- 树退化成链表。
+
+**面试中不要简单回答 Dynamic AABB Tree 的查询复杂度一定是 \(O(\log N)\)。**
+
+更准确地说，查询成本取决于实际访问的节点数量。
+
+---
+
+# 五、核心原理二：如何插入一个新物体？
+
+假设当前已经有 A、B、C、D 四个物体。
+
+```mermaid
+flowchart TD
+    R["Root"] --> AB["AB"]
+    R --> CD["CD"]
+    AB --> A["A"]
+    AB --> B["B"]
+    CD --> C["C"]
+    CD --> D["D"]
 ```
 
-当物体新建、或运动超出了原来的 Fat AABB，需要重新插入时，可以把代理 ID 加入 MoveBuffer：
+现在场景中生成一个新的怪物 E，并且 E 的位置离 D 很近。
 
+应该把 E 插入到哪个位置？
+
+## 5.1 插入的基本过程
+
+Dynamic AABB Tree 的插入一般分为三个步骤。
+
+1. 寻找合适的兄弟节点（Sibling）。
+2. 创建新的父节点，将新叶子和兄弟节点放在一起。
+3. 从新父节点向根节点更新包围盒，并根据需要进行平衡调整。
+
+假设选择 D 作为 E 的兄弟节点。
+
+插入之后：
+
+```mermaid
+flowchart TD
+    R["Root"] --> AB["AB"]
+    R --> CD["CDE"]
+    AB --> A["A"]
+    AB --> B["B"]
+    CD --> C["C"]
+    CD --> DE["新父节点 DE"]
+    DE --> D["D"]
+    DE --> E["新物体 E"]
+
+    style DE fill:#387cb4,color:#fff
+    style E fill:#23866b,color:#fff
+    style CD fill:#c88828,color:#fff
+    style R fill:#c88828,color:#fff
 ```
-void UpdateObject(
-    int ProxyId,
-    const AABB& NewBox,
-    const Vector2& Displacement)
+
+此时需要重新计算：
+
+```cpp
+DE.Bounds = Merge(D.Bounds, E.Bounds);
+
+CDE.Bounds = Merge(C.Bounds, DE.Bounds);
+
+Root.Bounds = Merge(AB.Bounds, CDE.Bounds);
+```
+
+A、B 对应的整棵子树不需要修改。
+
+这就是增量更新的优势。
+
+---
+
+# 六、核心原理三：SAH 表面积启发式
+
+这是 Dynamic AABB Tree 中比较重要的进阶原理，也是中高级面试容易深入追问的内容。
+
+## 6.1 为什么不能直接选择距离最近的物体？
+
+最容易想到的方案是：
+
+```cpp
+Distance = FVector::Distance(
+    NewObject.Center,
+    ExistingObject.Center
+);
+```
+
+选择中心点距离最近的物体作为兄弟节点。
+
+但是中心点距离没有充分考虑：
+
+- 物体自身大小。
+- 物体的长宽比例。
+- 新父节点增加的空间范围。
+- 上层祖先节点增加的空间范围。
+- 子树之间的空间重叠。
+
+因此通常需要更合理的代价函数。
+
+SAH 全称为 Surface Area Heuristic，即**表面积启发式算法**。
+
+它通过估算插入后包围盒表面积的变化，寻找查询成本相对较低的树结构。
+
+## 6.2 如何计算 AABB 的表面积？
+
+假设一个包围盒的长宽高分别为：
+
+\[
+x,y,z
+\]
+
+表面积为：
+
+\[
+S=2(xy+xz+yz)
+\]
+
+代码实现：
+
+```cpp
+double GetSurfaceArea(const FBox& Box)
 {
-    bool Reinserted =
-        MoveProxy(ProxyId, NewBox, Displacement);
+    // 计算包围盒长宽高
+    const FVector Size = Box.Max - Box.Min;
 
-    if (Reinserted)
-    {
-        // 记录需要重新搜索候选碰撞对的代理
-        MoveBuffer.push_back(ProxyId);
-    }
-}
-```
-
-每次物理更新，可以对这些代理执行空间查询。
-
-```
-void UpdatePairs()
-{
-    std::vector<std::pair<int, int>> PairBuffer;
-
-    // 查询本次需要更新的代理
-    for (int ProxyId : MoveBuffer)
-    {
-        AABB QueryBox = Nodes[ProxyId].Box;
-
-        Query(QueryBox, [&](int OtherId)
-        {
-            // 跳过自己
-            if (OtherId == ProxyId)
-                return;
-
-            // 对物体 ID 排序，统一碰撞对表示
-            int A = std::min(ProxyId, OtherId);
-            int B = std::max(ProxyId, OtherId);
-
-            PairBuffer.emplace_back(A, B);
-        });
-    }
-
-    // 对候选碰撞对排序
-    std::sort(PairBuffer.begin(), PairBuffer.end());
-
-    // 去除重复的碰撞对
-    PairBuffer.erase(
-        std::unique(PairBuffer.begin(), PairBuffer.end()),
-        PairBuffer.end()
+    return 2.0 * (
+        Size.X * Size.Y +
+        Size.X * Size.Z +
+        Size.Y * Size.Z
     );
-
-    // 将候选对交给后续碰撞管理系统
-    for (const auto& Pair : PairBuffer)
-    {
-        ProcessPotentialPair(Pair.first, Pair.second);
-    }
-
-    MoveBuffer.clear();
 }
 ```
 
-以上是 Broad Phase 的简化示例，完整物理系统还需要碰撞过滤、代理有效性检查、持续接触管理等功能。
+在二维动态树中，类似的启发式通常使用矩形周长。
 
-### 2. 为什么可以不对所有物体重新进行两两查询？
+\[
+P=2(w+h)
+\]
 
-因为 Dynamic AABB Tree 中保存的是膨胀后的包围盒。
+## 6.3 为什么要使用表面积，而不是体积？
 
-例如 A、B 的 Fat AABB 已经重叠，但真实碰撞体还没有相交。
+对于一定分布假设下的随机射线，包围盒被射线击中的概率与其表面积有关。
 
-此时系统就可以提前建立或保留一个潜在碰撞关系。
+表面积越大，射线进入该包围盒并继续遍历子树的概率通常越高。
 
-之后即使 A、B 在各自的 Fat AABB 内移动，也可以通过持续维护的碰撞关系检查实际接触，而不一定每帧重新从树中发现这一对物体。
+另外，某些物体非常扁平。
 
-这里必须注意一个容易混淆的地方：
+例如地板的尺寸为：
 
-Move Buffer 是增量发现候选碰撞对的优化手段，并不意味着 Narrow Phase 只检查 Move Buffer 中的物体。
-
-实际系统还需要维护 Persistent Contact（持续接触）或者 Pair Cache（碰撞对缓存）。
-
-否则仅依靠重新插入时的查询，可能导致接触状态无法正确更新。
-
-### 3. 实际物理引擎中的完整流程
-
-```
-                  每帧物理更新
-                       |
-                       v
-                更新物体 Transform
-                       |
-                       v
-                计算最新真实 AABB
-                       |
-                       v
-              更新 Dynamic AABB Tree
-                       |
-                       v
-              查询需要更新的代理
-                       |
-                       v
-                生成候选碰撞对
-                       |
-                       v
-                 碰撞过滤处理
-          （Layer、Mask、忽略关系等）
-                       |
-                       v
-               更新碰撞对/接触缓存
-                       |
-                       v
-                   Narrow Phase
-              （SAT / GJK 等算法）
-                       |
-                       v
-                  生成接触信息
-                       |
-                       v
-                  物理约束求解
+```cpp
+(1000, 1000, 0)
 ```
 
-这里的重点是 Dynamic AABB Tree 只是碰撞检测流水线中的一环。
+体积为：
 
-它既不需要知道复杂碰撞体的具体几何结构，也不直接负责碰撞响应。
+\[
+V=0
+\]
 
-## 十、Dynamic AABB Tree 如何加速 Raycast？
+但它覆盖了非常大的空间范围。
 
-Dynamic AABB Tree 不仅可以做物理粗检测，也适合空间查询。
+表面积仍然为：
+
+\[
+S=2,000,000
+\]
+
+因此表面积可以为这类包围盒提供更有用的评价。
+
+当然，SAH 仍然是一种启发式算法，对于特定方向的射线、大范围技能查询等负载，表面积最小的树不一定是实际性能最好的树。
+
+## 6.4 插入代价如何计算？
+
+假设需要插入新物体 E。
+
+可以选择节点 A 或节点 B 作为兄弟节点。
+
+### 方案一：插入 A
+
+假设 A 和 E 合并后的尺寸为：
+
+```cpp
+(4, 2, 2)
+```
+
+表面积为：
+
+\[
+S=2(4\times2+4\times2+2\times2)=40
+\]
+
+### 方案二：插入 B
+
+假设 B 和 E 合并后的尺寸为：
+
+```cpp
+(12, 2, 2)
+```
+
+表面积为：
+
+\[
+S=2(12\times2+12\times2+2\times2)=104
+\]
+
+在两个方案对祖先节点影响相同的情况下，应该选择 A。
+
+因为产生的新父包围盒更小。
+
+## 6.5 还需要考虑祖先节点的代价
+
+只计算新父节点表面积仍然不够。
+
+假设两个方案的代价为：
+
+| 插入位置 | 新父节点表面积 | 祖先表面积增加量 | 总代价 |
+|---|---:|---:|---:|
+| A | 40 | 100 | 140 |
+| B | 60 | 10 | 70 |
+
+虽然 A 对应的新父节点更小，但是会导致整条祖先路径的包围盒显著扩大。
+
+因此 B 才是更合适的选择。
+
+一种经典的插入代价模型为：
+
+\[
+Cost=S(B\cup E)+
+\sum_{i\in Ancestors(B)}
+[S(i\cup E)-S(i)]
+\]
+
+其中：
+
+- \(B\) 为候选兄弟节点。
+- \(E\) 为新插入的包围盒。
+- \(S\) 为表面积。
+- 第一项为 Direct Cost（直接代价）。
+- 第二项为 Inherited Cost（继承代价）。
+
+Erin Catto 在 GDC 2019 的 Dynamic BVH 分享中详细介绍了这种代价模型，以及如何通过分支限界减少搜索开销。[box2d.org](https://box2d.org/files/ErinCatto_DynamicBVH_GDC2019.pdf?utm_source=chatgpt.com)
+
+## 6.6 选择兄弟节点的简化代码
+
+下面是一种便于理解的贪心实现。
+
+```cpp
+int32 FindSibling(const FBox& NewBox)
+{
+    int32 Index = Root;
+
+    while (!Nodes[Index].IsLeaf())
+    {
+        const int32 Left = Nodes[Index].Left;
+        const int32 Right = Nodes[Index].Right;
+
+        const FBox& LeftBox = Nodes[Left].Bounds;
+        const FBox& RightBox = Nodes[Right].Bounds;
+
+        // 与左子树合并后，表面积增加多少
+        double LeftCost =
+            GetSurfaceArea(LeftBox + NewBox)
+            - GetSurfaceArea(LeftBox);
+
+        // 与右子树合并后，表面积增加多少
+        double RightCost =
+            GetSurfaceArea(RightBox + NewBox)
+            - GetSurfaceArea(RightBox);
+
+        // 选择增加量较小的子树
+        if (LeftCost < RightCost)
+        {
+            Index = Left;
+        }
+        else
+        {
+            Index = Right;
+        }
+    }
+
+    return Index;
+}
+```
+
+这段代码只演示局部表面积增量的思路。
+
+完整实现还可以加入：
+
+- 祖先节点的继承代价。
+- 当前节点直接成为兄弟节点的代价。
+- 子树搜索的最低可能代价。
+- 提前结束搜索。
+- Branch and Bound（分支限界）。
+
+**兄弟节点也可以是一个内部节点，不一定必须是叶子节点。**
+
+Box2D 也介绍了能够在任意层级停止的单路径贪心插入策略。[box2d.org](https://box2d.org/posts/2025/03/dynamic-tree-improvements/?utm_source=chatgpt.com)
+
+---
+
+# 七、核心原理四：物体移动后如何更新？
+
+这是 Dynamic AABB Tree 最重要的知识点之一。
+
+假设现在存在 1,000 个正在移动的怪物。
+
+每一帧它们的世界坐标都会变化，相应的 AABB 也会变化。
+
+难道需要每一帧重新构建整棵树吗？
+
+通常不需要。
+
+常见方案有三种。
+
+| 更新方案 | 原理 | 特点 |
+|---|---|---|
+| Refit | 保持树结构，更新包围盒 | 更新简单，长期可能降低树质量 |
+| Remove + Reinsert | 移除后重新寻找插入位置 | 可以改善空间分组，更新成本较高 |
+| Fat AABB | 预留一定移动空间 | 减少频繁更新 |
+
+---
+
+## 7.1 方案一：Refit（重新拟合）
+
+假设 D 移动了一小段距离。
+
+```mermaid
+flowchart TD
+    R["Root<br/>重新计算"] --> AB["AB<br/>保持不变"]
+    R --> CD["CD<br/>重新计算"]
+    AB --> A["A"]
+    AB --> B["B"]
+    CD --> C["C"]
+    CD --> D["D<br/>发生移动"]
+
+    style R fill:#c88828,color:#fff
+    style CD fill:#c88828,color:#fff
+    style D fill:#b84e46,color:#fff
+```
+
+只需要修改 D，然后逐层向上更新祖先节点。
+
+```cpp
+void Refit(int32 Index)
+{
+    while (Index != INDEX_NONE)
+    {
+        FTreeNode& Node = Nodes[Index];
+
+        if (!Node.IsLeaf())
+        {
+            const FTreeNode& Left = Nodes[Node.Left];
+            const FTreeNode& Right = Nodes[Node.Right];
+
+            // 合并左右子节点的包围盒
+            Node.Bounds = Left.Bounds + Right.Bounds;
+
+            // 更新当前节点高度
+            Node.Height = 1 + FMath::Max(
+                Left.Height,
+                Right.Height
+            );
+
+            // 合并碰撞分类
+            Node.CategoryBits =
+                Left.CategoryBits | Right.CategoryBits;
+        }
+
+        // 继续向父节点更新
+        Index = Node.Parent;
+    }
+}
+```
+
+如果树高为 \(H\)，复杂度为：
+
+\[
+O(H)
+\]
+
+对于高度合理的树，通常接近：
+
+\[
+O(\log N)
+\]
+
+### Refit 的问题
+
+假设 D 原本在地图东边，C 也在地图东边，所以它们被分到了一组。
+
+此时 D 突然传送到了地图西边。
+
+如果仅仅更新 CD 的包围盒，那么 CD 可能需要横跨整张地图。
+
+这样任何位于地图中间的查询，都可能进入 CD 子树。
+
+随着时间推移，树的空间结构会越来越差。
+
+因此需要适时重新插入或者重建子树。
+
+---
+
+# 八、核心原理五：Fat AABB（膨胀包围盒）★★★★★
+
+这是 Dynamic AABB Tree 最经典的优化技巧之一。
+
+## 8.1 基本思想
+
+物体实际的包围盒称为：
+
+**Tight AABB（紧包围盒）**
+
+在实际包围盒的基础上向外扩张一定距离，得到：
+
+**Fat AABB（膨胀包围盒）**
+
+例如一个角色当前的真实包围盒为：
+
+```cpp
+Min = (100, 100, 0);
+Max = (200, 200, 200);
+```
+
+假设向外扩张 20 cm。
+
+```cpp
+FatMin = (80, 80, -20);
+FatMax = (220, 220, 220);
+```
+
+代码非常简单。
+
+```cpp
+FBox FatBox = TightBox.ExpandBy(20.0);
+```
+
+然后将 Fat AABB 存储在树的叶子节点中。
+
+只要真实包围盒仍然被原来的 Fat AABB 完整包含，就可以暂时不更新树。
+
+这种方式利用了游戏物体运动的 Temporal Coherence（时间连续性）。Box2D 也使用类似的包围盒余量来减少小幅移动造成的树调整。[box2d.org](https://box2d.org/documentation/group__constants.html?utm_source=chatgpt.com)
+
+## 8.2 实际移动过程
+
+为了方便理解，只考虑 X 轴。
+
+初始状态：
+
+- Tight AABB 为 `[100, 200]`
+- Fat AABB 为 `[80, 220]`
+
+| 帧数 | 角色累计位移 | 当前真实 AABB | 是否超出原 Fat AABB | 是否需要更新树 |
+|---|---:|---|---|---|
+| 第 0 帧 | 0 cm | [100, 200] | 否 | 初始化 |
+| 第 1 帧 | 5 cm | [105, 205] | 否 | 不需要 |
+| 第 2 帧 | 10 cm | [110, 210] | 否 | 不需要 |
+| 第 3 帧 | 15 cm | [115, 215] | 否 | 不需要 |
+| 第 4 帧 | 20 cm | [120, 220] | 否 | 不需要 |
+| 第 5 帧 | 25 cm | [125, 225] | 是 | 需要 |
+
+第 5 帧时，真实包围盒的最大值为 225，已经超过旧包围盒的最大值 220。
+
+于是重新计算 Fat AABB。
+
+```cpp
+NewFatMin = 125 - 20; // 105
+NewFatMax = 225 + 20; // 245
+```
+
+新的 Fat AABB 为 `[105, 245]`。
+
+在这个例子中，连续移动 5 帧，只触发了一次树更新。
+
+## 8.3 如何判断有效包含？
+
+```cpp
+bool Contains(
+    const FBox& Outer,
+    const FBox& Inner)
+{
+    return
+        Outer.Min.X <= Inner.Min.X &&
+        Outer.Min.Y <= Inner.Min.Y &&
+        Outer.Min.Z <= Inner.Min.Z &&
+
+        Outer.Max.X >= Inner.Max.X &&
+        Outer.Max.Y >= Inner.Max.Y &&
+        Outer.Max.Z >= Inner.Max.Z;
+}
+```
+
+注意，这里使用的是 **Contains（完全包含）**。
+
+不能使用 `Intersect`（相交）代替。
+
+因为即使两个包围盒仍然相交，真实包围盒也可能有一部分已经超出树中记录的范围，导致漏检。
+
+## 8.4 Fat AABB 更新代码
+
+下面采用经典的移除再插入方案。
+
+```cpp
+bool FDynamicAABBTree::UpdateProxy(
+    int32 LeafIndex,
+    const FBox& NewTightBox)
+{
+    const FBox& OldFatBox = Nodes[LeafIndex].Bounds;
+
+    // 真实包围盒仍然在旧的膨胀包围盒内
+    if (Contains(OldFatBox, NewTightBox))
+    {
+        // 不需要修改树结构
+        return false;
+    }
+
+    // 只从树中摘除叶子
+    // 保留叶子本身的存储和ID
+    RemoveLeaf(LeafIndex);
+
+    // 重新生成膨胀包围盒
+    Nodes[LeafIndex].Bounds =
+        NewTightBox.ExpandBy(20.0);
+
+    // 重新寻找合适的插入位置
+    InsertLeaf(LeafIndex);
+
+    return true;
+}
+```
+
+实际引擎也可能采用扩大祖先包围盒、批量 Refit、局部重建等方式，具体实现有所不同。
+
+---
+
+## 8.5 进一步优化：根据速度进行方向性扩张
+
+假设一个角色正以 1,200 cm/s 的速度向 X 正方向冲刺。
+
+每帧时间为：
+
+\[
+\Delta t=\frac{1}{60}s
+\]
+
+每帧位移为：
+
+\[
+d=v\Delta t=20cm
+\]
+
+如果固定扩张 20 cm，那么它可能仍然需要频繁更新树。
+
+可以根据运动方向和预测位移扩张包围盒。
+
+```cpp
+FBox BuildFatBox(
+    const FBox& TightBox,
+    const FVector& Velocity,
+    float DeltaTime)
+{
+    // 基础扩张距离
+    constexpr double Margin = 10.0;
+
+    // 预测未来两帧的位移
+    constexpr double PredictionScale = 2.0;
+
+    FVector Displacement =
+        Velocity * DeltaTime * PredictionScale;
+
+    FBox FatBox = TightBox.ExpandBy(Margin);
+
+    // 根据速度方向进行单侧扩张
+    for (int32 Axis = 0; Axis < 3; ++Axis)
+    {
+        if (Displacement[Axis] < 0)
+        {
+            FatBox.Min[Axis] += Displacement[Axis];
+        }
+        else
+        {
+            FatBox.Max[Axis] += Displacement[Axis];
+        }
+    }
+
+    return FatBox;
+}
+```
+
+假设物体原来的 X 轴范围为：
+
+```cpp
+[100, 200]
+```
+
+基础扩张距离为 10 cm，预测向右移动 40 cm。
+
+最终范围为：
+
+```cpp
+[90, 250]
+```
+
+这样可以减少连续同方向运动带来的树更新。
+
+不过，这里的预测倍数只是教学示例，需要根据实际场景调整。
+
+## 8.6 Fat AABB 是不是越大越好？
+
+当然不是。
+
+| 扩张范围 | 树更新频率 | 候选碰撞数量 | 精检测压力 |
+|---|---|---|---|
+| 不扩张 | 高 | 少 | 小 |
+| 适当扩张 | 较低 | 适中 | 适中 |
+| 扩张过大 | 很低 | 很多 | 大 |
+| 极端扩张 | 极低 | 极多 | 极大 |
+
+假设某个怪物的真实半径只有 50 cm，但是人为扩张了 500 cm。
+
+那么大量距离怪物很远的物体也可能成为候选碰撞对象。
+
+最终导致大量无效精检测。
+
+**Fat AABB 的本质是在树维护成本和碰撞查询成本之间进行权衡。**
+
+还有一个容易忽略的问题。当高速移动的角色突然停止时，需要考虑收缩之前预测得到的巨大 Fat AABB，避免它长期占用过大的空间范围。
+
+---
+
+# 九、核心原理六：如何删除节点？
+
+假设场景中的怪物 E 被击杀，需要移除其碰撞代理。
+
+删除前：
+
+```mermaid
+flowchart TD
+    R["Root"] --> AB["AB"]
+    R --> CDE["CDE"]
+    AB --> A["A"]
+    AB --> B["B"]
+    CDE --> C["C"]
+    CDE --> DE["DE"]
+    DE --> D["D"]
+    DE --> E["E"]
+
+    style E fill:#b84e46,color:#fff
+    style DE fill:#b84e46,color:#fff
+```
+
+需要找到三个节点。
+
+- Parent（父节点）为 DE。
+- Sibling（兄弟节点）为 D。
+- GrandParent（祖父节点）为 CDE。
+
+删除过程：
+
+1. 将 D 直接连接到祖父节点。
+2. 删除原来的父节点 DE。
+3. 摘除 E。
+4. 从祖父节点向上重新计算包围盒。
+5. 必要时执行平衡调整。
+
+删除后：
+
+```mermaid
+flowchart TD
+    R["Root"] --> AB["AB"]
+    R --> CD["CD"]
+    AB --> A["A"]
+    AB --> B["B"]
+    CD --> C["C"]
+    CD --> D["D"]
+
+    style CD fill:#387cb4,color:#fff
+    style D fill:#23866b,color:#fff
+```
+
+核心代码如下。
+
+```cpp
+void FDynamicAABBTree::RemoveLeaf(int32 Leaf)
+{
+    // 特殊情况：删除的是根节点
+    if (Leaf == Root)
+    {
+        Root = INDEX_NONE;
+        Nodes[Leaf].Parent = INDEX_NONE;
+        return;
+    }
+
+    int32 Parent = Nodes[Leaf].Parent;
+    int32 GrandParent = Nodes[Parent].Parent;
+
+    // 找到兄弟节点
+    int32 Sibling =
+        Nodes[Parent].Left == Leaf
+        ? Nodes[Parent].Right
+        : Nodes[Parent].Left;
+
+    if (GrandParent != INDEX_NONE)
+    {
+        // 将兄弟节点提升到原父节点的位置
+        if (Nodes[GrandParent].Left == Parent)
+        {
+            Nodes[GrandParent].Left = Sibling;
+        }
+        else
+        {
+            Nodes[GrandParent].Right = Sibling;
+        }
+
+        Nodes[Sibling].Parent = GrandParent;
+    }
+    else
+    {
+        // 父节点原来是根节点
+        Root = Sibling;
+        Nodes[Sibling].Parent = INDEX_NONE;
+    }
+
+    Nodes[Leaf].Parent = INDEX_NONE;
+
+    // 回收已经无用的内部节点
+    FreeNode(Parent);
+
+    // 向上更新
+    Refit(GrandParent);
+}
+```
+
+这里需要区分两个操作。
+
+| 操作 | 作用 |
+|---|---|
+| RemoveLeaf | 将叶子从树中摘除，可以继续复用 |
+| DestroyProxy | 摘除叶子并回收叶子节点本身 |
+
+物体移动时一般只需要摘除并重新插入。
+
+物体彻底销毁时，还需要释放对应的碰撞代理并清理相关碰撞对。
+
+---
+
+# 十、核心原理七：Tree Rotation（树旋转）
+
+## 10.1 为什么树会退化？
+
+假设沿着 X 轴从左向右依次生成怪物。
+
+```cpp
+A = (0,   0, 0);
+B = (100, 0, 0);
+C = (200, 0, 0);
+D = (300, 0, 0);
+E = (400, 0, 0);
+```
+
+如果每次都直接选择最近的叶子作为兄弟节点，而不执行平衡操作，就可能形成如下结构。
+
+```mermaid
+flowchart TD
+    R["ABCDE"] --> A["A"]
+    R --> N1["BCDE"]
+    N1 --> B["B"]
+    N1 --> N2["CDE"]
+    N2 --> C["C"]
+    N2 --> N3["DE"]
+    N3 --> D["D"]
+    N3 --> E["E"]
+```
+
+此时整棵树已经接近链表。
+
+如果有 10,000 个物体：
+
+| 树的状态 | 树高 |
+|---|---:|
+| 理想平衡二叉树 | 约 14 |
+| 严重退化的树 | 最高可达 9,999 |
+
+顺序加载开放世界中的物体时，就可能出现类似问题。Box2D 的作者也专门讨论过这种输入顺序导致的树退化问题。[box2d.org](https://box2d.org/posts/2014/08/balancing-dynamic-trees/?utm_source=chatgpt.com)
+
+## 10.2 如何通过旋转优化？
+
+以四个物体为例。
+
+旋转前：
+
+```mermaid
+flowchart TD
+    R["ABCD"] --> A["A"]
+    R --> N1["BCD"]
+    N1 --> B["B"]
+    N1 --> N2["CD"]
+    N2 --> C["C"]
+    N2 --> D["D"]
+```
+
+交换 A 和 CD 子树，并重新计算内部节点包围盒。
+
+旋转后：
+
+```mermaid
+flowchart TD
+    R["ABCD"] --> N1["AB"]
+    R --> N2["CD"]
+    N1 --> A["A"]
+    N1 --> B["B"]
+    N2 --> C["C"]
+    N2 --> D["D"]
+
+    style N1 fill:#387cb4,color:#fff
+    style N2 fill:#387cb4,color:#fff
+```
+
+树高降低，同时空间分组也更加合理。
+
+这里的旋转改变的是节点之间的父子关系，场景中真实物体的位置不会变化。
+
+## 10.3 如何判断是否需要旋转？
+
+### 方法一：根据树高差
+
+类似 AVL 平衡树，计算左右子树的高度差：
+
+```cpp
+int32 Balance =
+    Nodes[Right].Height -
+    Nodes[Left].Height;
+
+if (Balance > 1)
+{
+    // 右子树过高
+    // 尝试进行旋转
+}
+
+if (Balance < -1)
+{
+    // 左子树过高
+    // 尝试进行反方向旋转
+}
+```
+
+### 方法二：根据表面积代价
+
+比较旋转前后的受影响内部节点的总表面积。
+
+```cpp
+if (AreaAfterRotation < AreaBeforeRotation)
+{
+    // 旋转后预计查询成本更低
+    ApplyRotation();
+}
+```
+
+这种方法更加关注树的空间质量。
+
+GDC 2019 的 Dynamic BVH 分享中，也介绍了通过局部旋转减小表面积、改善有序输入导致的退化问题。[box2d.org](https://box2d.org/files/ErinCatto_DynamicBVH_GDC2019.pdf?utm_source=chatgpt.com)
+
+## 10.4 为什么树平衡了，查询仍然可能很慢？
+
+普通二叉搜索树主要关注高度。
+
+Dynamic AABB Tree 还需要关注空间重叠程度。
+
+例如前面交互演示中的两种分组：
+
+```cpp
+// 空间上相邻的物体分组
+(A, B), (C, D), (E, F), (G, H)
+
+// 空间上相距很远的物体分组
+(A, E), (B, F), (C, G), (D, H)
+```
+
+这两棵树完全可以拥有相同的高度。
+
+但第二种分组生成的父包围盒更大，互相重叠更多，会降低剪枝效率。
+
+因此一棵高质量的动态树需要同时考虑：
+
+- 树的高度。
+- 内部节点表面积。
+- 子树之间的重叠程度。
+- 实际查询访问节点数量。
+- 更新与重建成本。
+
+---
+
+# 十一、Dynamic AABB Tree 如何生成碰撞对？
+
+前面主要介绍了主动进行一次范围查询。
+
+但是对于物理引擎，还需要解决另一个重要问题。
+
+**如何找出场景中所有可能发生碰撞的物体对？**
+
+## 11.1 最简单的方案
+
+让每一个物体都查询一次动态树。
+
+```cpp
+for (const FProxy& Proxy : AllProxies)
+{
+    TArray<int32> Candidates;
+
+    Tree.Query(Proxy.Bounds, Candidates);
+
+    for (int32 OtherID : Candidates)
+    {
+        // 排除自己，同时消除对称重复
+        if (Proxy.ID >= OtherID)
+        {
+            continue;
+        }
+
+        AddCollisionPair(Proxy.ID, OtherID);
+    }
+}
+```
+
+因为：
+
+```cpp
+A 查询到 B
+B 查询到 A
+```
+
+实际上它们是同一组碰撞对。
+
+所以当所有代理都参与查询时，可以使用 ID 大小关系去重。
+
+## 11.2 优化方案：Move Buffer（移动代理缓冲区）
+
+在实际场景中，大部分物体可能没有变化。
 
 例如：
 
-- 武器射线检测。
-    
-- 鼠标点击选中物体。
-    
-- AI 视线检测。
-    
-- 查询某个区域内的物体。
-    
-- Shape Cast（形状扫掠查询）。
-    
+- 地板
+- 墙壁
+- 建筑物
+- 静止的石头
+- 休眠的刚体
 
-### 1. 射线检测为什么能加速？
+如果每帧都重新查询所有物体，会造成大量浪费。
 
-假设场景中有 10000 个物体。
+可以记录新增、包围盒发生变化或者需要重新检测的代理。
 
-普通做法：
-
+```cpp
+TArray<int32> MoveBuffer;
 ```
-for (const auto& Object : Objects)
+
+当代理需要重新寻找候选碰撞对时：
+
+```cpp
+if (Tree.UpdateProxy(ProxyID, NewBounds))
 {
-    Raycast(Object);
+    MoveBuffer.Add(ProxyID);
 }
 ```
 
-需要考虑所有物体。
+然后只查询这些代理。
 
-使用 Dynamic AABB Tree 后：
+```cpp
+for (int32 ProxyID : MoveBuffer)
+{
+    // 使用树中维护的膨胀包围盒
+    FBox QueryBox = Tree.GetFatBounds(ProxyID);
 
-1. 从根节点开始判断射线是否与 AABB 相交。
-    
-2. 如果不相交，直接跳过整个子树。
-    
-3. 如果相交，继续检查子节点。
-    
-4. 当射线与叶子 AABB 相交时，再执行真正的几何射线检测。
-    
+    TArray<int32> Candidates;
 
-这样可以大幅减少对实际碰撞形状进行精确检测的次数。
+    Tree.Query(QueryBox, Candidates);
 
-Box2D 也提供了对应的树级射线查询和扫掠盒查询接口。
+    for (int32 OtherID : Candidates)
+    {
+        if (ProxyID == OtherID)
+        {
+            continue;
+        }
 
-### 2. 射线与 AABB 相交：Slab Method
+        // 将碰撞对统一为小ID在前
+        int32 A = FMath::Min(ProxyID, OtherID);
+        int32 B = FMath::Max(ProxyID, OtherID);
 
-通常使用 Slab Method（平板法）判断射线是否与 AABB 相交。
+        // 使用集合去重
+        PairSet.Add(FIntPoint(A, B));
+    }
+}
 
-射线公式：
+MoveBuffer.Reset();
+```
 
-$$
-P(t)=Origin+t\cdot Direction
-$$
+这里不能直接使用之前的：
 
-对每个坐标轴分别计算射线进入和离开包围盒的参数。
+```cpp
+if (ProxyID >= OtherID)
+{
+    continue;
+}
+```
+
+因为现在只有部分代理会执行查询。
+
+例如 ID 为 100 的物体发生移动，ID 为 10 的物体静止。如果直接跳过 `100 >= 10`，这一对碰撞就可能被遗漏。
+
+---
+
+# 十二、非常重要：Fat AABB 不更新，为什么不会漏掉碰撞？
+
+这是一个非常有价值的中高级面试问题。
+
+假设场景中存在 A 和 B 两个角色。
+
+初始状态：
+
+```cpp
+A 的真实范围 = [0, 10]
+B 的真实范围 = [18, 28]
+
+A 的膨胀范围 = [-5, 15]
+B 的膨胀范围 = [13, 33]
+```
+
+此时：
+
+- 真实包围盒不相交。
+- 膨胀包围盒已经相交。
+- A、B 已经成为候选碰撞对。
+- 当前精检测结果为没有接触。
+
+下一帧，两个角色互相靠近。
+
+```cpp
+A 的真实范围 = [5, 15]
+B 的真实范围 = [13, 23]
+```
+
+这时候：
+
+- 两个真实包围盒已经相交。
+- 两个真实包围盒都没有超出原来的 Fat AABB。
+- Dynamic AABB Tree 不需要更新。
+- Move Buffer 中可能没有 A 和 B。
+
+那么这一帧的碰撞如何被发现？
+
+## 12.1 核心答案：Pair Cache（碰撞对缓存）
+
+物理引擎可以维护持续有效的候选碰撞对。
+
+```cpp
+struct FCollisionPair
+{
+    int32 ProxyA;
+    int32 ProxyB;
+
+    // 上一次是否发生实际接触
+    bool bTouching;
+
+    // 接触点等缓存信息
+    FContactManifold Manifold;
+};
+```
+
+虽然 A、B 在第一帧没有实际接触，但由于膨胀包围盒已经相交，可以保留该候选关系。
+
+下一帧真实物体运动时，对现有候选碰撞对继续进行必要的精检测或接触更新。
+
+```mermaid
+flowchart TD
+    A["Fat AABB 相交"] --> B["建立候选碰撞对"]
+    B --> C["执行精检测"]
+    C --> D{"真实形状相交？"}
+    D -->|是| E["更新接触信息"]
+    D -->|否| F["保留候选关系"]
+    E --> G{"候选关系仍有效？"}
+    F --> G
+    G -->|是| H["后续物理步继续更新"]
+    H --> C
+    G -->|否| I["移除碰撞对"]
+```
+
+Box2D 中的 Contact（接触对象）也可以在两个形状尚未真实接触时存在，用来持续跟踪形状之间的碰撞状态。[box2d.org](https://box2d.org/documentation/index.html?utm_source=chatgpt.com)
+
+当然，也可以采用其他策略，例如每个活跃物体使用真实包围盒重新查询树。
+
+但如果采用的是 **仅在 Fat AABB 变化时生成新碰撞对** 的方案，就必须正确维护持续候选关系，或者提供等价的重新检测机制。
+
+这是整个动态树实现中非常容易出现漏检的地方。
+
+---
+
+# 十三、Dynamic AABB Tree 如何进行 Raycast 射线检测？
+
+例如射击游戏中的子弹射线、动作游戏中的视野检测。
+
+射线可以表示为：
+
+\[
+P(t)=O+tD
+\]
+
+其中：
+
+- \(O\) 为射线起点。
+- \(D\) 为射线方向。
+- \(t\) 为射线参数。
+
+## 13.1 射线与 AABB 相交
+
+通常可以使用 Slab Method（平板法）。
+
+将 AABB 在 X、Y、Z 三个轴上分别看成一个区间。
 
 以 X 轴为例：
 
-$$
-t_1=\frac{MinX-OriginX}{DirectionX}
-$$
+\[
+t_1=\frac{Min_x-O_x}{D_x}
+\]
 
-$$
-t_2=\frac{MaxX-OriginX}{DirectionX}
-$$
+\[
+t_2=\frac{Max_x-O_x}{D_x}
+\]
 
-然后对 X、Y、Z 三个轴得到的时间区间求交集。
+计算射线进入和离开该轴区间的时间。
+
+\[
+t_{enterX}=\min(t_1,t_2)
+\]
+
+\[
+t_{exitX}=\max(t_1,t_2)
+\]
+
+三个轴全部计算之后：
+
+\[
+t_{enter}=\max(t_{enterX},t_{enterY},t_{enterZ})
+\]
+
+\[
+t_{exit}=\min(t_{exitX},t_{exitY},t_{exitZ})
+\]
 
 如果：
 
-$$
-t_{\text{Enter}}\le t_{\text{Exit}}
-$$
+\[
+t_{enter}\leq t_{exit}
+\]
 
-且相交区间与有效射线参数区间有交集，就认为射线与 AABB 相交。
+并且与有效射线参数范围存在交集，说明射线与 AABB 相交。
 
-对于接近零的方向分量，需要额外处理平行情况，避免除以零。
+实际实现中还需要处理方向分量为 0 的平行情形。
 
-### 3. 进一步优化
+## 13.2 射线如何遍历动态树？
 
-如果目标是寻找距离最近的命中物体，就可以维护目前最近的碰撞距离：
-
+```mermaid
+flowchart TD
+    A["射线检测根节点"] --> B{"射线与 AABB 相交？"}
+    B -->|否| C["剪枝整棵子树"]
+    B -->|是| D{"是否为叶子节点？"}
+    D -->|否| E["检测两个子节点"]
+    E --> B
+    D -->|是| F["射线与真实碰撞形状检测"]
+    F --> G["更新最近命中距离"]
 ```
-float ClosestDistance = MaxDistance;
+
+## 13.3 最近命中的优化
+
+假设射线最大检测距离为 1,000 cm。
+
+首先检测到了一个距离 200 cm 的有效阻挡物。
+
+那么如果只需要寻找最近阻挡命中，后续查询可以缩短为：
+
+```cpp
+MaxDistance = 200.0;
 ```
 
-当找到一个更近的命中点后，缩短允许的射线长度。
+对于最早进入距离大于 200 cm 的子树，可以直接剪枝。
 
-这样，后续那些只与射线更远部分相交的 AABB 就可以被跳过。
+此外，还可以优先遍历射线更早进入的子节点。
 
-如果对子节点按预计进入距离从近到远进行遍历，还能提高这种剪枝的效果。
+```cpp
+if (LeftEntryDistance < RightEntryDistance)
+{
+    // 显式栈后进先出
+    Stack.Add(Right);
+    Stack.Add(Left);
+}
+else
+{
+    Stack.Add(Left);
+    Stack.Add(Right);
+}
+```
 
-## 十一、Dynamic AABB Tree 的时间复杂度
+这种优化称为 Near-First Traversal（近端优先遍历）。
 
-这里要特别注意：树的高度复杂度不等于查询的严格时间复杂度。
+注意，缩短射线距离需要依据有效的真实命中结果。如果需要收集整条射线上的所有命中，则不能随意提前截断。
 
-|操作|平衡良好时的典型情况|最坏情况|
+---
+
+# 十四、Dynamic AABB Tree 如何应用于武器攻击检测？
+
+结合鸣潮类动作游戏，假设角色挥动一把长剑攻击怪物。
+
+## 14.1 武器攻击检测的整体流程
+
+```mermaid
+flowchart TD
+    A["动画更新骨骼姿势"] --> B["获取武器 Socket 位置"]
+    B --> C["上一帧位置与当前帧位置"]
+    C --> D["构造扫掠范围"]
+    D --> E["空间加速结构粗检测"]
+    E --> F["候选角色与场景碰撞体"]
+    F --> G["Sphere Sweep 等精确检测"]
+    G --> H["阵营过滤与命中去重"]
+    H --> I["伤害与受击处理"]
+```
+
+假设剑尖的位置为：
+
+```cpp
+上一帧位置 = (0, 0, 100);
+当前帧位置 = (200, 50, 100);
+```
+
+检测球的半径为：
+
+```cpp
+Radius = 10.0f;
+```
+
+## 14.2 构造 Swept AABB（扫掠包围盒）
+
+可以将上一帧和当前帧的位置包围起来，再向外扩张球体半径。
+
+```cpp
+FBox BuildSweptAABB(
+    const FVector& Start,
+    const FVector& End,
+    float Radius)
+{
+    FBox SweptBox(ForceInit);
+
+    // 包含起点
+    SweptBox += Start;
+
+    // 包含终点
+    SweptBox += End;
+
+    // 扩张球体半径
+    return SweptBox.ExpandBy(Radius);
+}
+```
+
+得到：
+
+```cpp
+Min = (-10, -10, 90);
+Max = (210, 60, 110);
+```
+
+然后使用该包围盒查询动态树，得到可能发生碰撞的物体。
+
+```cpp
+Tree.Query(SweptBox, Candidates);
+```
+
+最后对候选碰撞体执行精确的球体扫掠检测。
+
+## 14.3 为什么 Fat AABB 不能替代 CCD？
+
+这是另一个高频问题。
+
+| 技术 | 中文名称 | 主要目的 |
 |---|---|---|
-|插入物体|O(log N)|O(N)|
-|删除物体|O(log N)|O(N)|
-|更新物体（仍在 Fat AABB 内）|O(1)|O(1)|
-|更新物体（需要重新插入）|O(log N)|O(N)|
-|单次 AABB 查询|与访问节点数及结果数有关|O(N)|
-|单次 Raycast|与访问节点数及命中数有关|O(N)|
+| Fat AABB | 膨胀包围盒 | 减少动态树更新 |
+| Swept AABB | 扫掠包围盒 | 覆盖一段运动过程的空间范围 |
+| CCD | 连续碰撞检测 | 检测时间区间内实际发生的碰撞 |
+| TOI | 首次碰撞时间 | 计算首次接触时刻 |
 
-其中 N 是物体代理数量。
+假设一颗子弹一帧移动 1,000 cm，中间穿过一堵厚度只有 10 cm 的墙。
 
-查询速度主要取决于：
+即使动态树成功将墙壁筛选为候选碰撞对象，如果精检测只判断子弹最终位置，仍然有可能穿墙。
 
-- 树的高度。
-    
-- 各个内部节点 AABB 的重叠程度。
-    
-- 查询区域大小。
-    
-- 实际返回的候选物体数量。
-    
+需要结合 Sweep 或 CCD 才能解决。
 
-例如查询区域覆盖整棵树，即使树非常平衡，仍然需要访问全部叶子节点。
+此外，武器挥砍具有明显的旋转运动。
 
-另外，若查询产生 K 个候选结果，那么仅输出结果本身就至少需要 O(K) 的工作。
+剑尖真实运动轨迹可能是一段圆弧，而上一帧到当前帧的两点连线只是一条弦。
 
-因此，不能简单说 Dynamic AABB Tree 查询必然为 O(log N)。
+因此高速挥剑通常还需要：
 
-### 节点的空间复杂度
+- 多个武器 Socket 采样点。
+- 时间子步采样。
+- 根据旋转角度自适应增加采样。
+- 对相邻采样点执行 Sphere Sweep。
+- 保证粗检测包围盒覆盖实际采样轨迹。
+- 按攻击实例进行命中去重。
 
-对于每个内部节点恰好有两个子节点的二叉树：
+单纯合并旋转物体起始和结束时的 AABB，不能保证覆盖完整旋转轨迹。
 
-假设有 N 个叶子：
+---
 
-$$
-InternalNodes=N-1
-$$
+# 十五、UE5 中的 Dynamic AABB Tree
 
-所以总节点数量为：
+UE5 使用 Chaos 物理系统，其中提供了 AABB Tree 等空间加速相关实现。
 
-$$
-TotalNodes=2N-1
-$$
+可以重点阅读以下源码文件。
 
-整个树结构的空间复杂度为：
-
-$$
-O(N)
-$$
-
-除了节点存储外，通常还需要少量额外空间保存空闲节点链表、查询栈、移动缓冲区等。
-
-## 十二、Dynamic AABB Tree 与其他空间加速结构有什么区别？
-
-这是游戏引擎和物理引擎面试中非常常见的对比题。
-
-|算法|核心思路|动态更新|典型适用场景|
-|---|---|---|---|
-|普通静态 BVH|层次包围盒|更新代价可能较高|静态模型、静态几何查询|
-|Dynamic AABB Tree|动态层次 AABB、局部更新及旋转|较好|动态物理物体粗检测|
-|KD-Tree|使用轴对齐平面递归切分|通常不擅长频繁大范围变化|静态场景空间查询|
-|Octree（八叉树）|递归八分空间|中等，取决于实现|大范围三维空间管理|
-|Uniform Grid（均匀网格）|固定大小空间单元|通常较好|密度较均匀、物体尺寸接近的场景|
-|Sweep and Prune（扫描与裁剪）|轴向区间排序与重叠检测|对运动连续的场景较好|物理 Broad Phase|
-
-### 1. 与普通 BVH 的区别
-
-Dynamic AABB Tree 本身就是 BVH 的一种。
-
-不能理解为两种完全独立的数据结构。
-
-区别主要在构建及维护方式：
-
-静态 BVH
-
-通常侧重：
-
-- 构建高质量树结构。
-    
-- 尽量减少节点 AABB 的重叠。
-    
-- 提高长期静态查询效率。
-    
-
-Dynamic AABB Tree
-
-通常侧重：
-
-- 支持实时插入与删除。
-    
-- 利用 Fat AABB 降低更新频率。
-    
-- 通过局部旋转维护树结构质量。
-    
-- 避免每次移动都全量重建树。
-    
-
-所以 Dynamic AABB Tree 可以理解为针对高动态性而设计的 BVH。
-
-### 2. 与 KD-Tree 的区别
-
-KD-Tree 是空间划分结构，它使用分割平面划分空间。
-
-例如：
-
-```
-空间
- |
- |--- X轴切分
- |      |
- |      |--- Y轴切分
- |      |
- |      |--- Y轴切分
+```cpp
+Engine/Source/Runtime/Experimental/Chaos/
+    Public/Chaos/AABBTree.h
 ```
 
-而 Dynamic AABB Tree 不依靠固定切分平面，而是根据物体的 AABB 进行分组。
+主要关注：
 
-两者最关键的区别：
-
-KD-Tree 更偏向空间划分，而 Dynamic AABB Tree 更偏向物体分组。
-
-对于经常移动的游戏物理对象，Dynamic AABB Tree 可以通过重新插入一个叶子来调整空间组织方式。
-
-KD-Tree 如果采用传统静态构建方案，频繁移动可能需要更新大量分组关系，甚至重新构建局部或整个树。
-
-但这也不意味着所有动态 KD-Tree 都不能处理移动物体，而是经典静态 KD-Tree 通常不是这类物理 Broad Phase 的首选。
-
-### 3. 与 Sweep and Prune 的区别
-
-SAP（Sweep and Prune）通过对物体在某条坐标轴上的投影区间进行排序，寻找重叠区间。
-
-例如：
-
-```
-X轴：
-
-A:  [------]
-B:      [------]
-C:                   [------]
-D:                      [------]
+```cpp
+Chaos::TAABBTree
 ```
 
-可以快速知道：
+以及：
 
-- A 和 B 的 X 轴区间重叠。
-    
-- C 和 D 的 X 轴区间重叠。
-    
-- A 与 C、D 不重叠。
-    
-
-随后再检查其他坐标轴。
-
-SAP 对物体运动连续、排序变化比较小的场景通常很有效。
-
-而 Dynamic AABB Tree 更依赖空间包围盒层次，适用于需要频繁执行局部空间查询、物体动态插入删除的情况。
-
-二者没有绝对的优劣，需要根据物体数量、大小差异、运动特征及空间分布进行选择。
-
-## 十三、实际游戏项目中的优化方向
-
-Dynamic AABB Tree 虽然适合动态场景，但仍然有几个值得注意的优化点。
-
-### 1. 静态与动态物体分开管理
-
-在有大量静态场景物体和少量动态角色的游戏中，可以将它们分别组织。
-
-例如：
-
-```
-             Broad Phase
-                  |
-         -------------------
-         |                 |
-     Static Tree       Dynamic Tree
-         |                 |
-    静态环境物体          玩家、怪物
-    地形、墙壁            动态物理物体
-    静态障碍物            投射物
+```cpp
+Chaos::ISpatialAcceleration
 ```
 
-这样可以减少动态对象更新对静态场景数据的影响。
+Chaos 的 `TAABBTree` 支持空间查询，相关查询类型包括 Raycast、Sweep 和 Overlap，同时也存在能够容纳多个元素的叶子结构。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/Chaos/Chaos__EAABBQueryType?utm_source=chatgpt.com)
 
-但这只是常见架构选择，并不代表所有引擎都会严格使用两棵 Dynamic AABB Tree。
+| 接口或类型 | 作用 |
+|---|---|
+| `TAABBTree` | AABB 树空间加速结构 |
+| `ISpatialAcceleration` | 空间加速结构接口 |
+| `TAABBTreeLeafArray` | 叶子元素存储结构 |
+| `Raycast` | 射线查询 |
+| `Sweep` | 形状扫掠查询 |
+| `Overlap` | 重叠检测 |
 
-一些实现可能对静态碰撞、运动学物体和动态物理体采用不同的加速结构。
+需要注意，前面讲解的是经典动态二叉 AABB Tree 的算法模型。Chaos 的具体实现可能包含多元素叶子、不同更新策略及其他空间加速结构，不能直接将教学代码等同于 Chaos 源码。
 
-### 2. 合理选择 Fat AABB 膨胀系数
+## 15.1 UE5 中的实际调用
 
-Fat AABB 较大，更新次数会减少，但误报可能增加。
+例如武器的球体扫掠：
 
-Fat AABB 较小，误报减少，但重插入可能增加。
+```cpp
+TArray<FHitResult> HitResults;
 
-因此膨胀系数通常需要结合以下因素调节：
+// 查询参数
+FCollisionQueryParams Params;
 
-- 物体尺寸。
-    
-- 最大运动速度。
-    
-- 物理步长。
-    
-- 物体是否具有较高的运动连续性。
-    
+// 忽略攻击者自己
+Params.AddIgnoredActor(GetOwner());
 
-例如，对于高速飞行的子弹，单纯使用很大的 Fat AABB 并不是理想方案。
+// 使用简单碰撞
+Params.bTraceComplex = false;
 
-更重要的是结合 Swept AABB（扫掠包围盒）或 CCD（Continuous Collision Detection，连续碰撞检测），避免物体穿透。
+// 执行球体扫掠
+GetWorld()->SweepMultiByChannel(
+    HitResults,
 
-### 3. 避免过大的内部节点 AABB
+    // 上一帧武器位置
+    PreviousSocketLocation,
 
-假设某个内部节点原本只包含一小片区域内的物体。
+    // 当前帧武器位置
+    CurrentSocketLocation,
 
-如果新插入一个特别远的物体，就可能导致这个节点的 AABB 跨越整个场景。
+    // 球体不需要考虑旋转
+    FQuat::Identity,
 
-这样的包围盒在查询时很容易与不相关区域发生重叠，降低剪枝效果。
+    // 项目配置的攻击检测通道
+    ECC_GameTraceChannel1,
 
-因此插入策略不能只考虑：
+    // 构造半径为10cm的球体
+    FCollisionShape::MakeSphere(10.0f),
 
-- 树是否平衡。
-    
-- 左右节点数量是否接近。
-    
-
-还要考虑空间面积、周长和整体重叠。
-
-### 4. 使用节点内存池
-
-游戏物理中频繁创建和销毁物体是很常见的。
-
-如果每次插入节点都调用：
-
-```
-new TreeNode();
-```
-
-每次删除都调用：
-
-```
-delete Node;
-```
-
-可能带来频繁的堆分配和内存碎片问题。
-
-因此通常可以使用：
-
-```
-std::vector<TreeNode> Nodes;
-```
-
-配合：
-
-```
-std::vector<int> FreeNodes;
-```
-
-维护节点池。
-
-查询和树旋转使用节点索引，而不是依赖不稳定的指针。
-
-这样也有利于实现更紧凑的内存布局和提高缓存命中率。
-
-Box2D 的动态树同样使用节点池和索引管理节点。
-
-### 5. 监控树结构质量
-
-实际调优时，可以关注三个指标：
-
-Tree Height（树高）
-
-用来判断树是否明显退化。
-
-Area Ratio（面积比）
-
-常见定义是：
-
-$$
-AreaRatio= \frac{\sum Area(Node_i)} {Area(Root)}
-$$
-
-它可以用于观察树中包围盒面积的累计开销。具体统计节点范围和面积定义应以实际实现为准。
-
-数值越高通常说明空间组织成本越高，但不是唯一的性能判断标准。
-
-Node Visits（查询访问节点数）
-
-统计一次查询到底访问了多少内部节点。
-
-这个指标对判断树查询是否高效通常非常直观。
-
-与之配合，还可以统计每帧：
-
-- 代理重新插入数量。
-    
-- 候选碰撞对数量。
-    
-- 被 Narrow Phase 排除的候选对数量。
-    
-- Broad Phase 总耗时。
-    
-
-## 十四、结合 UE 游戏客户端开发理解
-
-如果把这些原理放到 UE 类动作游戏的开发场景中，可以用以下示例理解。
-
-场景中存在：
-
-- 一个玩家角色。
-    
-- 50 个 AI 怪物。
-    
-- 200 个动态物理道具。
-    
-- 数千个静态场景碰撞体。
-    
-
-玩家释放范围技能时，需要获取附近可能受到攻击的物体。
-
-一个基于 AABB 树的简化处理流程可以是：
-
-```
-// 1. 技能范围，例如球形攻击范围
-FVector SkillCenter = PlayerLocation;
-float SkillRadius = 500.0f;
-
-// 2. 用球形攻击范围生成查询 AABB
-FVector Extent(SkillRadius);
-
-FBox QueryBounds(
-    SkillCenter - Extent,
-    SkillCenter + Extent
+    Params
 );
 
-// 3. 使用空间树查询候选对象
-DynamicTree.Query(QueryBounds, [&](int ObjectId)
+// 遍历有效命中结果
+for (const FHitResult& Hit : HitResults)
 {
-    // 4. 获取真正的目标信息
-    auto* Target = FindObject(ObjectId);
+    AActor* Target = Hit.GetActor();
 
-    if (!Target)
-        return;
+    if (!IsValid(Target))
+    {
+        continue;
+    }
 
-    // 5. 判断目标是否在球形攻击范围内
-    float DistanceSquared =
-        FVector::DistSquared(
-            Target->GetLocation(),
-            SkillCenter
-        );
+    // 同一次攻击避免重复伤害
+    if (HitActors.Contains(Target))
+    {
+        continue;
+    }
 
-    if (DistanceSquared > SkillRadius * SkillRadius)
-        return;
+    HitActors.Add(Target);
 
-    // 6. 继续判断阵营、碰撞形状等
-    // 然后交给技能战斗逻辑
-    ProcessSkillTarget(Target);
-});
+    // 执行项目中的伤害逻辑
+    ApplyAttackDamage(Target);
+}
 ```
 
-这里是为了说明原理而写的伪代码，`DynamicTree.Query` 不是 UE 原生 API。
+其中 `HitActors` 应该根据攻击窗口或者攻击实例管理生命周期。
 
-在 UE5 中，通常应优先使用引擎提供的物理查询接口，例如：
+还有一个 UE 面试细节需要注意。
 
-- `UWorld::OverlapMultiByChannel`
-    
-- `UWorld::SweepMultiByChannel`
-    
-- `UWorld::LineTraceMultiByChannel`
-    
+`SweepMultiByChannel` 会返回沿途的重叠命中以及最近的阻挡命中，到达该阻挡后停止继续检测。它的布尔返回值表示是否存在阻挡命中，因此即使返回 `false`，`HitResults` 中也可能存在有效的重叠结果。[Epic Developer Community](https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/Engine/Engine/UWorld/SweepMultiByChannel?application_version=5.5\&utm_source=chatgpt.com)
 
-UE5 的 Chaos 物理系统内部有自己的空间加速与碰撞检测实现，具体使用何种加速结构、如何组合静态和动态数据，取决于对应系统及引擎版本。
+因此在设计可以同时攻击多个敌人的技能时，必须正确配置敌人和墙壁的碰撞响应。
 
-不要直接认为 UE5 所有碰撞查询都通过同一棵经典 Box2D 风格的 Dynamic AABB Tree 完成。
+---
 
-## 十五、面试重点总结
+# 十六、Dynamic AABB Tree 与其他空间划分算法的区别
 
-如果面试官问：
+## 16.1 常用 Broad Phase 算法对比
 
-“Dynamic AABB Tree 的原理是什么？为什么它适合动态场景？”
+| 对比项 | Dynamic AABB Tree | Octree | Uniform Grid | SAP |
+|---|---|---|---|---|
+| 中文名称 | 动态包围盒树 | 八叉树 | 均匀网格 | 扫描与裁剪 |
+| 核心思想 | 对物体分层包围 | 对空间递归划分 | 空间划分成固定网格 | 对轴投影区间排序 |
+| 动态物体 | 适合 | 取决于实现 | 适合 | 适合运动连续的场景 |
+| 尺寸差异大 | 较适合 | 较适合 | 容易出现问题 | 取决于投影重叠 |
+| 射线检测 | 高效 | 高效 | 可通过网格遍历实现 | 通常不占优势 |
+| 大量均匀小物体 | 较好 | 较好 | 通常很好 | 取决于分布 |
+| 空间分布不均匀 | 较适合 | 较适合 | 可能较差 | 取决于分布 |
+| 主要问题 | 树维护和节点重叠 | 空间层级和跨区处理 | 网格尺寸选择 | 大量区间重叠和排序变化 |
 
-可以这样回答：
+## 16.2 Dynamic AABB Tree 和 Octree 的本质区别
 
-Dynamic AABB Tree 是一种动态 BVH，主要用于碰撞检测 Broad Phase。
+### Octree（八叉树）
 
-它通过二叉树组织物体的 AABB，其中叶子节点代表物体，内部节点保存子节点 AABB 的并集。
+核心思想是划分空间。
 
-它的核心优化有四点：
+一个立方体空间递归划分为 8 个子空间，然后将物体分配到合适的空间节点中。
 
-1. 空间层次剪枝：如果查询 AABB 与某个内部节点不相交，就可以直接排除整个子树，避免大量无意义的碰撞检测。
-    
-2. Fat AABB：对真实物体包围盒进行适当膨胀，让物体在一定范围内移动时不需要更新树结构。
-    
-3. 动态重新插入：如果物体超出 Fat AABB，就从原位置移除叶子，根据包围盒合并代价重新选择插入位置。
-    
-4. 树旋转与局部优化：维护树的高度与包围盒空间质量，避免大量动态操作导致查询效率下降。
-    
+需要考虑：
 
-它的优点是动态插入、删除、更新相对高效，支持碰撞区域查询与 Raycast，并且不需要每帧全量重建。
+- 物体位于多个子空间怎么办？
+- 物体超过子空间尺寸怎么办？
+- 物体频繁跨越区域怎么办？
 
-缺点是需要额外维护树结构；大量高速移动物体会增加重新插入开销；Fat AABB 和内部节点重叠又会带来一定的候选碰撞误报。
+### Dynamic AABB Tree
 
-最值得记住的一句话：Dynamic AABB Tree 的优化目标不是让树单纯地保持平衡，而是在动态维护成本和空间查询效率之间取得平衡。
+核心思想是对物体进行层次分组。
 
-如果继续深入源码实现，最值得重点研究的三个函数是 `InsertLeaf()`、`Balance()` 和 `MoveProxy()`。理解了它们，基本就掌握了经典 Dynamic AABB Tree 的核心算法。
+假设附近有三个怪物，那么可以直接构建一个能够包裹这三个怪物的父 AABB。
+
+父节点的大小由物体的位置和尺寸决定。
+
+它没有必须均匀划分世界空间的要求，并且不同子树的空间范围允许相互重叠。
+
+## 16.3 Dynamic AABB Tree 和普通 BVH 的区别
+
+| 对比项 | 静态 BVH | Dynamic AABB Tree |
+|---|---|---|
+| 主要对象 | 静态几何、三角形 | 动态碰撞代理 |
+| 构建方式 | 常见为批量构建 | 支持增量插入 |
+| 插入和删除 | 通常不是重点 | 核心功能 |
+| 物体移动 | Refit 或重建 | 增量更新、重新插入等 |
+| 优化目标 | 查询效率和构建质量 | 查询效率与维护成本平衡 |
+| 典型用途 | 静态网格查询、光线追踪 | 物理粗检测、动态场景查询 |
+
+BVH 是更宽泛的数据结构类别，Dynamic AABB Tree 属于其中一种实现。
+
+---
+
+# 十七、商业动作游戏中如何优化 Dynamic AABB Tree？
+
+## 17.1 静态物体和动态物体分离
+
+可以分别维护不同的空间加速结构。
+
+```mermaid
+flowchart TD
+    A["场景碰撞系统"] --> B["静态空间结构"]
+    A --> C["动态空间结构"]
+
+    B --> D["地形与建筑"]
+    B --> E["固定障碍物"]
+
+    C --> F["玩家与怪物"]
+    C --> G["投射物"]
+    C --> H["动态刚体"]
+
+    I["场景查询"] --> B
+    I --> C
+```
+
+静态物体可以使用构建质量更高、查询效率更好的静态 BVH。
+
+动态物体使用更适合频繁更新的动态结构。
+
+物理碰撞对生成时，通常也可以跳过没有必要的静态物体之间的相互检测。
+
+## 17.2 使用碰撞分类提前剪枝
+
+假设每个碰撞代理都拥有一个分类。
+
+```cpp
+enum ECollisionCategory : uint32
+{
+    Player     = 1 << 0,
+    Monster    = 1 << 1,
+    Weapon     = 1 << 2,
+    World      = 1 << 3,
+    Projectile = 1 << 4
+};
+```
+
+内部节点保存所有子节点分类的按位或结果。
+
+```cpp
+Parent.CategoryBits =
+    Left.CategoryBits |
+    Right.CategoryBits;
+```
+
+假设玩家释放一个只攻击怪物的技能：
+
+```cpp
+uint32 QueryMask = Monster;
+```
+
+查询时：
+
+```cpp
+// 当前子树中不存在需要检测的分类
+if ((Node.CategoryBits & QueryMask) == 0)
+{
+    // 整棵子树直接排除
+    continue;
+}
+```
+
+即使查询范围和该节点的包围盒相交，也可以直接排除。
+
+这种方式可以显著减少不必要的遍历。
+
+不过类别掩码只适合做保守过滤，复杂的双向碰撞响应、阵营关系等仍然需要进一步判断。
+
+## 17.3 其他常用优化
+
+| 优化方法 | 作用 |
+|---|---|
+| Fat AABB | 减少频繁更新 |
+| 速度方向扩张 | 减少连续移动产生的更新 |
+| 节点对象池 | 减少内存分配 |
+| 数组索引 | 改善存储局部性 |
+| SIMD | 加速 AABB 检测 |
+| Move Buffer | 减少重复寻找碰撞对 |
+| Pair Cache | 复用持续的候选关系 |
+| Tree Rotation | 改善树结构 |
+| Partial Rebuild | 重建质量较差的子树 |
+| 静态动态分离 | 降低整体维护成本 |
+| Collision Mask | 提前过滤无关子树 |
+| Sleeping | 减少静止物体的模拟工作 |
+
+## 17.4 如何判断动态树是否需要优化？
+
+实际项目中，建议重点统计以下指标。
+
+| 性能指标 | 意义 |
+|---|---|
+| Tree Height | 树是否出现严重退化 |
+| Node Visits | 每次查询访问多少节点 |
+| Leaf Visits | 每次查询检测多少叶子 |
+| Area Ratio | 内部包围盒空间质量 |
+| Reinsertion Count | 每帧重新插入多少物体 |
+| Candidate Pairs | 产生多少候选碰撞对 |
+| Actual Contacts | 实际发生多少接触 |
+| Broad Phase Time | 粗检测耗时 |
+| Narrow Phase Time | 精检测耗时 |
+
+例如某个技能：
+
+```cpp
+场景总物体数量        = 10000
+访问树节点数量        = 3000
+返回候选碰撞体数量    = 1500
+实际命中物体数量      = 5
+```
+
+这时就需要重点排查：
+
+- Fat AABB 是否过大。
+- 树的空间分组是否不合理。
+- 查询框是否过大。
+- 碰撞通道是否正确过滤。
+- 是否存在大量巨型代理。
+
+这些数据是说明问题的假设示例，并非实际 UE 性能测试结果。
+
+---
+
+# 十八、Dynamic AABB Tree 时间复杂度总结
+
+设树高为 \(H\)，物体数量为 \(N\)，返回候选数量为 \(K\)。
+
+| 操作 | 常见情况 | 最坏情况 |
+|---|---|---|
+| AABB 相交检测 | \(O(1)\) | \(O(1)\) |
+| 合并 AABB | \(O(1)\) | \(O(1)\) |
+| 判断 Fat AABB 包含 | \(O(1)\) | \(O(1)\) |
+| 单路径贪心插入 | \(O(\log N)\) | \(O(N)\) |
+| 已知叶子索引的删除 | \(O(\log N)\) | \(O(N)\) |
+| 单个叶子 Refit | \(O(\log N)\) | \(O(N)\) |
+| 未超出 Fat AABB 的维护 | \(O(1)\) | \(O(1)\) |
+| 局部范围查询 | 接近 \(O(\log N+K)\) | \(O(N)\) |
+| 射线查询 | 取决于访问节点数量 | \(O(N)\) |
+| 单次局部旋转 | \(O(1)\) | \(O(1)\) |
+| 全部碰撞对生成 | 受候选对数量影响 | \(O(N^2)\) |
+| 空间复杂度，不含碰撞对缓存 | \(O(N)\) | \(O(N)\) |
+
+如果所有物体全部相互重叠，那么真实候选碰撞对本身就有：
+
+\[
+\frac{N(N-1)}{2}
+\]
+
+任何需要显式输出所有碰撞对的算法，都无法避免这种二次方级别的输出成本。
+
+---
+
+# 十九、高频面试题及参考答案
+
+## 1. 什么是 Dynamic AABB Tree？★★★★★
+
+Dynamic AABB Tree 是一种支持动态更新的层次包围体结构，通常使用二叉树组织碰撞代理。
+
+叶子节点保存物体的包围盒和代理信息，内部节点保存能够包裹其全部子节点的 AABB。
+
+查询时从根节点开始，如果某个节点的包围盒与查询范围不相交，就可以直接排除整个子树，从而减少碰撞检测次数。
+
+---
+
+## 2. 为什么 Dynamic AABB Tree 比暴力检测快？★★★★★
+
+因为它利用了空间局部性和包围盒的层次包含关系。
+
+暴力检测需要逐个检查物体，动态树可以通过一次内部节点相交检测排除大量物体。
+
+在空间分布合理的情况下，局部查询通常可以接近 \(O(\log N+K)\)。
+
+---
+
+## 3. 物体每帧都在移动，是否需要每帧重建树？★★★★★
+
+通常不需要。
+
+可以使用 Fat AABB 为物体预留一定移动空间。
+
+当真实 AABB 仍然被膨胀包围盒包含时，不需要修改树结构。
+
+当真实 AABB 超出范围时，可以通过重新插入、更新祖先包围盒或批量重建等方式维护树。
+
+---
+
+## 4. Fat AABB 为什么不能设置得特别大？★★★★★
+
+因为膨胀范围过大会导致：
+
+- 子树重叠增加。
+- 剪枝效率降低。
+- 候选碰撞对象增加。
+- Narrow Phase 的计算压力增大。
+
+需要在树更新成本与查询成本之间进行权衡。
+
+---
+
+## 5. 如何选择新物体的插入位置？★★★★
+
+可以使用 SAH 表面积启发式算法，估算新物体与候选兄弟节点合并产生的新父节点表面积，以及祖先节点表面积的增加量。
+
+优先选择总代价较小的位置，使树的包围盒更加紧密，提高后续查询的剪枝效率。
+
+---
+
+## 6. Dynamic AABB Tree 为什么需要旋转？★★★★
+
+当物体按照一定顺序不断插入时，树可能退化成接近链表的结构。
+
+通过局部交换子树，可以降低树高，减少内部节点包围盒表面积，改善查询性能。
+
+动态树的平衡还需要考虑空间分组质量。
+
+---
+
+## 7. Fat AABB 没有更新，两个物体发生碰撞会不会漏检？★★★★★
+
+如果系统只在 Fat AABB 发生更新时寻找新碰撞对，同时没有维护之前的候选碰撞关系，就可能漏检。
+
+解决方法是维护持续有效的碰撞对缓存，对已经存在的候选碰撞对继续进行必要的精检测。
+
+也可以采用对活跃物体重新查询等其他策略。
+
+---
+
+## 8. Dynamic AABB Tree 能否解决高速物体穿透？★★★★★
+
+不能单独解决。
+
+Dynamic AABB Tree 负责筛选潜在碰撞对象。
+
+高速物体需要结合 Swept AABB 覆盖运动路径，并使用 Sweep、CCD、TOI 等技术进一步判断运动过程中是否发生碰撞。
+
+对于高速旋转武器，还需要考虑实际旋转轨迹。
+
+---
+
+## 9. Dynamic AABB Tree 和八叉树有什么区别？★★★★★
+
+八叉树以固定规则递归划分空间。
+
+Dynamic AABB Tree 根据物体的实际包围盒进行层次分组，父节点的空间范围由子节点决定。
+
+动态树通常更容易适应物体尺寸差异大、空间分布不均匀、频繁移动的场景。
+
+---
+
+## 10. 如果有上万只怪物同屏，是否应该全部使用 Dynamic AABB Tree？★★★★★
+
+需要根据怪物的实际运动方式和碰撞需求选择。
+
+如果怪物体型接近、数量巨大，并且主要进行邻域查询，那么 Uniform Grid（均匀网格）或者 Spatial Hash（空间哈希）可能具有更好的缓存效率和维护性能。
+
+如果怪物体型差异大，需要复杂的范围查询、射线检测和形状扫掠，则动态树具有较好的通用性。
+
+商业项目也可以组合使用多种空间结构：
+
+- 大量普通怪物使用空间哈希。
+- Boss、精英怪和复杂刚体使用动态树。
+- 静态场景使用静态 BVH。
+- 远距离怪物降低碰撞更新频率。
+
+具体选择需要结合性能分析结果。
+
+---
+
+# 二十、面试时建议这样完整回答
+
+> Dynamic AABB Tree 是一种用于碰撞粗检测和空间查询的动态 BVH 结构。
+>
+> 它通过二叉树组织碰撞代理，叶子节点存储物体的包围盒，内部节点存储能够包裹左右子树的 AABB。查询时利用父节点对子节点的包含关系进行剪枝，一次排除大量不可能发生碰撞的物体。
+>
+> 对于动态物体，可以使用 Fat AABB 预留一定移动空间，减少频繁更新。当真实包围盒超出原有范围时，可以重新插入叶子或者更新树的包围盒。
+>
+> 插入过程中可以通过 SAH 表面积启发式选择合适的兄弟节点，并结合树旋转和局部重建避免结构退化。
+>
+> 在碰撞对管理方面，可以结合 Move Buffer 和 Pair Cache 减少重复查询，同时保证持续候选碰撞关系得到正确更新。
+>
+> 最终筛选出的候选碰撞体还需要交给 Narrow Phase，使用 GJK、SAT、几何扫掠等算法进行实际碰撞判断。
+
+**最需要理解的五个核心思想：**
+
+1. **层次包围**，通过父节点管理大量子节点。
+2. **空间剪枝**，一次排除大量不可能碰撞的物体。
+3. **Fat AABB**，利用运动连续性减少更新。
+4. **SAH 与树旋转**，维护树的空间质量。
+5. **碰撞对缓存**，减少重复工作并保证检测正确性。
